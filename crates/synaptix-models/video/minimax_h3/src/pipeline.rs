@@ -534,18 +534,19 @@ fn sparse_cfg_for_step(
     if prep.layout.seq_len < 8192 || total_steps < 2 {
         return None;
     }
+    let veda = crate::veda::is_active();
     let dense_steps = std::env::var("SYN_H3_SPARSE_DENSE_STEPS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| ((total_steps as f32 * 0.25).ceil() as usize).max(1));
+        .unwrap_or_else(|| if veda { 0 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) });
     if step < dense_steps {
         return None;
     }
     let keep_ratio = std::env::var("SYN_H3_SPARSE_KEEP")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(0.40)
-        .clamp(0.15, 1.0);
+        .unwrap_or(if veda { 0.15 } else { 0.25 })
+        .clamp(0.08, 1.0);
     if keep_ratio >= 0.999 {
         return None;
     }
@@ -557,6 +558,10 @@ fn sparse_cfg_for_step(
         q_offset: 0,
         keep_ratio,
         frame_tokens: prep.layout.frame_rows,
+        veda_pq: 0,
+        veda_pqs: 0,
+        veda_pk: 0,
+        veda_pks: 0,
     })
 }
 
@@ -1189,10 +1194,16 @@ fn run_denoise_range(
         let rest = cur.narrow(3, pt, g.audio_t - pt)?.contiguous()?;
         Tensor::cat(&[pref, &rest], 3)
     };
+    let _veda_guard = crate::veda::VedaGuard::new(crate::veda::VedaPredictor::auto_discover(
+        dit.source_path(),
+        dit.variant(),
+        dit.device(),
+    ));
     if let Some(sp) = sparse_cfg_for_step(range.end.saturating_sub(1), total_steps, prep) {
         let dense_n = range.clone().take_while(|&s| sparse_cfg_for_step(s, total_steps, prep).is_none()).count();
+        let kind = if crate::veda::is_active() { "Veda-Sparse" } else { "Sol" };
         eprintln!(
-            "[h3] разреженное FP8-внимание (Sol): плотных шагов {dense_n}, далее keep={:.2}, защита 0..{} + ±{} ток.",
+            "[h3] разреженное FP8-внимание ({kind}): плотных шагов {dense_n}, далее keep={:.2}, защита 0..{} + ±{} ток.",
             sp.keep_ratio, sp.protected_prefix, sp.frame_tokens
         );
     }

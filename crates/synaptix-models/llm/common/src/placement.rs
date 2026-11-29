@@ -118,7 +118,9 @@ impl PlacementProbe {
         let (ram_bytes, ram_target_bytes) = match self.mirror_budget {
             Some(budget) => {
                 let ready = synaptix_core::device::cuda::offload_pin_cache_progress().map(|(r, _)| r as u64).unwrap_or(0);
-                (ready.min(budget), budget)
+                // Досборка зеркала ([`crate::expert_mirror::host_mirror_top_up`])
+                // поднимает его выше стартового бюджета.
+                (ready.min(self.total_bytes), budget.max(ready))
             }
             None => (0, 0),
         };

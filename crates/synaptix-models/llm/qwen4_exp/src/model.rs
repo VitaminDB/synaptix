@@ -110,6 +110,39 @@ impl ModelCache {
         Ok(())
     }
 
+    /// Откатить состояние после многотокенной спекулятивной верификации
+    /// (`forward_spec`) к ровно `accepted` принятым токенам (`1 <= accepted < s`).
+    pub fn restore_spec(&mut self, snaps: &SpecSnapshots, accepted: usize) -> Result<(), ModelError> {
+        if accepted == 0 || accepted > snaps.steps {
+            return Err(ModelError::Forward(format!(
+                "откат спекуляции: accepted={accepted} вне 1..={}",
+                snaps.steps
+            )));
+        }
+        let step = accepted - 1;
+        let mut lin_i = 0usize;
+        for layer in self.layers.iter_mut() {
+            match layer {
+                LayerState::Linear(s) => {
+                    if let Some(saved) = snaps.linear.get(lin_i).and_then(|v| v.get(step)) {
+                        saved.restore(s)?;
+                    }
+                    lin_i += 1;
+                }
+                LayerState::Qsa(b) => {
+                    b.1.rewind_last_push(accepted)?;
+                }
+            }
+        }
+        for (dst, saved_list) in self.ple.iter_mut().zip(&snaps.ple) {
+            if let Some(src) = saved_list.get(step) {
+                dst.restore_from(src)?;
+            }
+        }
+        self.seq_len = snaps.past + accepted;
+        Ok(())
+    }
+
     /// Расширить кэш до `max_seq` позиций без потери содержимого: KV и ключи
     /// индексатора дорастают нулями, рекуррентное состояние и PLE от длины
     /// не зависят. Позиции и снимки, снятые до роста, остаются годными.
@@ -585,6 +618,13 @@ impl CacheSnapshot {
     }
 }
 
+pub struct SpecSnapshots {
+    past: usize,
+    steps: usize,
+    linear: Vec<Vec<GdnSnap>>,
+    ple: Vec<Vec<PleState>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trace {
     Off,
@@ -596,6 +636,7 @@ enum Trace {
 struct RunOpts<'a> {
     trace: Trace,
     split: Option<usize>,
+    multi_snap: bool,
     rope: RopePositions<'a>,
 }
 
@@ -1085,17 +1126,18 @@ impl Qwen4ExpModel {
         let opts = RunOpts {
             trace: if trace { Trace::Full } else { Trace::Off },
             split: None,
+            multi_snap: false,
             rope: RopePositions::Sequential,
         };
-        let (out, traced, _) = self.run(tokens, media, cache, opts)?;
+        let (out, traced, _, _) = self.run(tokens, media, cache, opts)?;
         Ok((out, traced))
     }
 
     /// Пара «токен + драфт» с послойной трассировкой (отладка расхождений
     /// парного шага с декодом по одному токену, пример `pair_trace`).
     pub fn forward_pair_traced(&self, tokens: &[u32], cache: &mut ModelCache) -> Result<(Tensor, Vec<(String, Tensor)>), ModelError> {
-        let opts = RunOpts { trace: Trace::Full, split: Some(1), rope: RopePositions::Sequential };
-        let (out, traced, _) = self.run(tokens, &[], cache, opts)?;
+        let opts = RunOpts { trace: Trace::Full, split: Some(1), multi_snap: false, rope: RopePositions::Sequential };
+        let (out, traced, _, _) = self.run(tokens, &[], cache, opts)?;
         Ok((out, traced))
     }
 
@@ -1111,11 +1153,31 @@ impl Qwen4ExpModel {
         if tokens.len() < 2 {
             return Err(ModelError::Forward("пара короче двух токенов".into()));
         }
-        let opts = RunOpts { trace: Trace::Stream, split: Some(1), rope: pos };
-        let (out, traced, snap) = self.run(tokens, &[], cache, opts)?;
+        let opts = RunOpts { trace: Trace::Stream, split: Some(1), multi_snap: false, rope: pos };
+        let (out, traced, snap, _) = self.run(tokens, &[], cache, opts)?;
         let stream = pick_stream(traced)?;
         let snap = snap.ok_or_else(|| ModelError::Forward("снимок пары не снят".into()))?;
         Ok((out, stream, snap))
+    }
+
+    /// Многотокенная спекулятивная верификация окна `[токен, драфт_0, …, драфт_{K-1}]`
+    /// (`s >= 2`) за один проход. Возвращает скрытые состояния всех `s` позиций,
+    /// поток последнего слоя `[s, hc·H]` и снимки на всех внутренних границах
+    /// `1..s` для точного отката (`cache.restore_spec(&snaps, accepted)`).
+    pub fn forward_spec(
+        &self,
+        tokens: &[u32],
+        cache: &mut ModelCache,
+        pos: RopePositions,
+    ) -> Result<(Tensor, Tensor, SpecSnapshots), ModelError> {
+        if tokens.len() < 2 {
+            return Err(ModelError::Forward("окно верификации короче двух токенов".into()));
+        }
+        let opts = RunOpts { trace: Trace::Stream, split: None, multi_snap: true, rope: pos };
+        let (out, traced, _, spec) = self.run(tokens, &[], cache, opts)?;
+        let stream = pick_stream(traced)?;
+        let spec = spec.ok_or_else(|| ModelError::Forward("снимки верификации не сняты".into()))?;
+        Ok((out, stream, spec))
     }
 
     /// Префилл слой за слоем: внешний цикл идёт по слоям, внутренний — по
@@ -1182,6 +1244,9 @@ impl Qwen4ExpModel {
             }
             // Слой за слоем: на график службы — доля токенов за слой.
             synaptix_llm_common::prefill_progress::add(s * (l + 1) / n_layers - s * l / n_layers);
+            if let Some(ec) = &self.expert_cache {
+                ec.refit_if_short();
+            }
             let ple_here = block.ple.as_ref().map(|ple| (ple, ple_slot));
             if ple_here.is_some() {
                 ple_slot += 1;
@@ -1295,6 +1360,7 @@ impl Qwen4ExpModel {
 
     /// Слой линейного внимания целиком (HC, GDN, HC, MoE) — без трассировки,
     /// проб и упреждения: то, что пишется в CUDA-граф.
+    #[allow(clippy::too_many_arguments)]
     fn gdn_layer(
         &self,
         l: usize,
@@ -1302,8 +1368,10 @@ impl Qwen4ExpModel {
         state: &mut LayerState,
         s: usize,
         split: Option<usize>,
+        multi_snap: bool,
         snaps: &mut Vec<crate::linear_attn::GdnSnap>,
-        pair_buf: Option<&(Tensor, Tensor)>,
+        multi_snaps: &mut Vec<Vec<crate::linear_attn::GdnSnap>>,
+        snap_bufs: Option<&[Option<(Tensor, Tensor)>]>,
     ) -> Result<Tensor, ModelError> {
         let block = &self.blocks[l];
         let (Mixer::Linear(la), LayerState::Linear(state)) = (&block.mixer, state) else {
@@ -1311,12 +1379,19 @@ impl Qwen4ExpModel {
         };
         let no_inject = || ModelError::Forward(format!("слой {l}: hc без inject"));
         let mixed = block.attn_hc.forward(hidden)?;
-        let out = match split {
-            None => la.forward(&mixed.mixed, state, s)?,
-            Some(k) => {
-                let (out, snap) = la.forward_split(&mixed.mixed, state, s, k, pair_buf)?;
-                snaps.push(snap);
-                out
+        let out = if multi_snap && s >= 2 {
+            let (out, s_vec) = la.forward_multi_snap(&mixed.mixed, state, s, snap_bufs)?;
+            multi_snaps.push(s_vec);
+            out
+        } else {
+            match split {
+                None => la.forward(&mixed.mixed, state, s)?,
+                Some(k) => {
+                    let pair_buf = snap_bufs.and_then(|bs| bs.first()).and_then(|o| o.as_ref());
+                    let (out, snap) = la.forward_split(&mixed.mixed, state, s, k, pair_buf)?;
+                    snaps.push(snap);
+                    out
+                }
             }
         };
         let hidden = block.attn_hc.inject(&mixed.hyper, &out, mixed.inject_weights.as_ref().ok_or_else(no_inject)?)?;
@@ -1337,11 +1412,19 @@ impl Qwen4ExpModel {
         cache: &mut ModelCache,
         s: usize,
         split: Option<usize>,
+        multi_snap: bool,
         snaps: &mut Vec<crate::linear_attn::GdnSnap>,
+        multi_snaps: &mut Vec<Vec<crate::linear_attn::GdnSnap>>,
     ) -> Result<Option<Tensor>, ModelError> {
         use crate::seg_graph::{capture, copy_into_fixed, like_fixed, SegGraph, SegSlot};
         let Device::Cuda(ord) = self.device else { return Ok(None) };
-        let pair = split.is_some();
+        let need_snaps = if multi_snap && s >= 2 {
+            s - 1
+        } else if split.is_some() {
+            1
+        } else {
+            0
+        };
         for l in l0..l1 {
             let block = &self.blocks[l];
             let (Mixer::Linear(la), LayerState::Linear(st)) = (&block.mixer, &cache.layers[l]) else { return Ok(None) };
@@ -1350,44 +1433,62 @@ impl Qwen4ExpModel {
             }
         }
         let addr = |t: &Tensor| t.cuda_region().map(|r| r.0).unwrap_or(0);
-        if pair {
-            if cache.seg.pair.len() < self.blocks.len() {
-                cache.seg.pair.resize_with(self.blocks.len(), || None);
+        if need_snaps > 0 {
+            if cache.seg.multi.len() < self.blocks.len() {
+                cache.seg.multi.resize_with(self.blocks.len(), Vec::new);
             }
             for l in l0..l1 {
                 let LayerState::Linear(st) = &cache.layers[l] else { return Ok(None) };
                 let (Some(c), Some(ss)) = (st.conv_state_dev.as_ref(), st.ssm_state_dev.as_ref()) else { return Ok(None) };
-                let fresh = match &cache.seg.pair[l] {
-                    Some((bc, bs)) => bc.dims() != c.dims() || bs.dims() != ss.dims(),
-                    None => true,
-                };
-                if fresh {
-                    cache.seg.pair[l] = Some((like_fixed(c)?, like_fixed(ss)?));
+                let row = &mut cache.seg.multi[l];
+                if row.len() < need_snaps {
+                    row.resize_with(need_snaps, || None);
+                }
+                for step in 0..need_snaps {
+                    let fresh = match &row[step] {
+                        Some((bc, bs)) => bc.dims() != c.dims() || bs.dims() != ss.dims(),
+                        None => true,
+                    };
+                    if fresh {
+                        row[step] = Some((like_fixed(c)?, like_fixed(ss)?));
+                    }
                 }
             }
         }
-        let mut stamp: Vec<u64> = Vec::with_capacity(4 * (l1 - l0) + 2);
+        let mut stamp: Vec<u64> = Vec::with_capacity((2 + 2 * need_snaps) * (l1 - l0) + 3);
         for l in l0..l1 {
             let LayerState::Linear(st) = &cache.layers[l] else { return Ok(None) };
             stamp.push(st.conv_state_dev.as_ref().map(addr).unwrap_or(0));
             stamp.push(st.ssm_state_dev.as_ref().map(addr).unwrap_or(0));
-            if pair {
-                let (bc, bs) = cache.seg.pair[l].as_ref().expect("создан выше");
+            for step in 0..need_snaps {
+                let (bc, bs) = cache.seg.multi[l][step].as_ref().expect("создан выше");
                 stamp.push(addr(bc));
                 stamp.push(addr(bs));
             }
         }
         stamp.push(synaptix_llm_common::moe_zc::ZC_GENERATION.load(std::sync::atomic::Ordering::Relaxed));
         stamp.push(l1 as u64);
+        stamp.push(u64::from(multi_snap));
 
         let key = (l0, s);
         let mut slot = cache.seg.slots.remove(&key).unwrap_or_default();
         if slot.stamp != stamp {
             slot = SegSlot { stamp, ..Default::default() };
         }
-        let push_pair_snaps = |cache: &ModelCache, snaps: &mut Vec<crate::linear_attn::GdnSnap>| {
-            for l in l0..l1 {
-                snaps.push(crate::linear_attn::GdnSnap::from_bufs(cache.seg.pair[l].as_ref().expect("создан выше")));
+        let push_snaps = |cache: &ModelCache,
+                          snaps: &mut Vec<crate::linear_attn::GdnSnap>,
+                          multi_snaps: &mut Vec<Vec<crate::linear_attn::GdnSnap>>| {
+            if multi_snap && need_snaps > 0 {
+                for l in l0..l1 {
+                    let v = (0..need_snaps)
+                        .map(|step| crate::linear_attn::GdnSnap::from_bufs(cache.seg.multi[l][step].as_ref().expect("создан выше")))
+                        .collect();
+                    multi_snaps.push(v);
+                }
+            } else if split.is_some() {
+                for l in l0..l1 {
+                    snaps.push(crate::linear_attn::GdnSnap::from_bufs(cache.seg.multi[l][0].as_ref().expect("создан выше")));
+                }
             }
         };
         let launch = |g: &SegGraph| -> Result<(), ModelError> {
@@ -1398,9 +1499,7 @@ impl Qwen4ExpModel {
             launch(g)?;
             crate::seg_graph::LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let out = g.output.clone();
-            if pair {
-                push_pair_snaps(cache, snaps);
-            }
+            push_snaps(cache, snaps, multi_snaps);
             cache.seg.slots.insert(key, slot);
             return Ok(Some(out));
         }
@@ -1415,13 +1514,14 @@ impl Qwen4ExpModel {
         let output = like_fixed(hidden)?;
         copy_into_fixed(&input, hidden)?;
         let captured = {
-            let (layers, pairs) = (&mut cache.layers, &cache.seg.pair);
+            let (layers, multi) = (&mut cache.layers, &cache.seg.multi);
             let mut scratch = Vec::new();
+            let mut scratch_m = Vec::new();
             capture(ord, || {
                 let mut h = input.clone();
                 for l in l0..l1 {
-                    let buf = if pair { pairs[l].as_ref() } else { None };
-                    h = self.gdn_layer(l, &h, &mut layers[l], s, split, &mut scratch, buf)?;
+                    let bufs = if need_snaps > 0 { Some(multi[l].as_slice()) } else { None };
+                    h = self.gdn_layer(l, &h, &mut layers[l], s, split, multi_snap, &mut scratch, &mut scratch_m, bufs)?;
                 }
                 copy_into_fixed(&output, &h)
             })
@@ -1433,9 +1533,7 @@ impl Qwen4ExpModel {
                 crate::seg_graph::CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let out = g.output.clone();
                 slot.graph = Some(g);
-                if pair {
-                    push_pair_snaps(cache, snaps);
-                }
+                push_snaps(cache, snaps, multi_snaps);
                 cache.seg.slots.insert(key, slot);
                 Ok(Some(out))
             }
@@ -1454,7 +1552,7 @@ impl Qwen4ExpModel {
         media: &[(u32, Tensor)],
         cache: &mut ModelCache,
         opts: RunOpts,
-    ) -> Result<(Tensor, Vec<(String, Tensor)>, Option<CacheSnapshot>), ModelError> {
+    ) -> Result<(Tensor, Vec<(String, Tensor)>, Option<CacheSnapshot>, Option<SpecSnapshots>), ModelError> {
         let s = tokens.len();
         if s == 0 {
             return Err(ModelError::Forward("пустой вход".into()));
@@ -1465,6 +1563,7 @@ impl Qwen4ExpModel {
             }
             other => other,
         };
+        let multi_snap = opts.multi_snap && s >= 2;
         let trace = opts.trace == Trace::Full;
         let past = cache.seq_len;
         let embeds = self.embed_with_media(tokens, media)?;
@@ -1483,11 +1582,15 @@ impl Qwen4ExpModel {
         let mut snap_linear = Vec::new();
         let mut snap_qsa = Vec::new();
         let mut snap_ple = Vec::new();
+        let mut multi_linear: Vec<Vec<crate::linear_attn::GdnSnap>> = Vec::new();
+        let mut multi_ple: Vec<Vec<PleState>> = Vec::new();
         let mut pending_prefetch: Option<synaptix_llm_common::moe::AsyncPrefetch> = None;
         let seg_ok = crate::seg_graph::enabled()
             && matches!(self.device, Device::Cuda(_))
             && self.compute == DType::F16
-            && ((s == 1 && split.is_none()) || (s == 2 && split == Some(1)))
+            && ((s == 1 && split.is_none() && !multi_snap)
+                || (s == 2 && split == Some(1) && !multi_snap)
+                || (multi_snap && s <= 8))
             && opts.trace != Trace::Full
             && !crate::norm::profiling()
             && !predict_probe::on()
@@ -1502,21 +1605,41 @@ impl Qwen4ExpModel {
             if let Some(ple) = &block.ple {
                 let state = &mut cache.ple[ple_slot];
                 ple_slot += 1;
-                let delta = stage("ple", || match split {
-                    None => ctx(ple.forward(&hidden, tokens, state), &format!("слой {l} ple")),
-                    Some(k) => {
-                        let head = coerr(coerr(hidden.narrow(0, 0, k))?.contiguous())?;
-                        let first = ctx(
-                            ple.forward(&head, &tokens[..k], state),
-                            &format!("слой {l} ple"),
-                        )?;
-                        snap_ple.push(state.snapshot()?);
-                        let tail = coerr(coerr(hidden.narrow(0, k, s - k))?.contiguous())?;
-                        let second = ctx(
-                            ple.forward(&tail, &tokens[k..], state),
-                            &format!("слой {l} ple"),
-                        )?;
-                        coerr(Tensor::cat(&[&first, &second], 0))
+                let delta = stage("ple", || {
+                    if multi_snap {
+                        let mut parts: Vec<Tensor> = Vec::with_capacity(s);
+                        let mut snaps_l: Vec<PleState> = Vec::with_capacity(s - 1);
+                        for r in 0..s {
+                            let row_h = coerr(coerr(hidden.narrow(0, r, 1))?.contiguous())?;
+                            parts.push(ctx(
+                                ple.forward(&row_h, &tokens[r..r + 1], state),
+                                &format!("слой {l} ple"),
+                            )?);
+                            if r + 1 < s {
+                                snaps_l.push(state.snapshot()?);
+                            }
+                        }
+                        multi_ple.push(snaps_l);
+                        let refs: Vec<&Tensor> = parts.iter().collect();
+                        coerr(Tensor::cat(&refs, 0))
+                    } else {
+                        match split {
+                            None => ctx(ple.forward(&hidden, tokens, state), &format!("слой {l} ple")),
+                            Some(k) => {
+                                let head = coerr(coerr(hidden.narrow(0, 0, k))?.contiguous())?;
+                                let first = ctx(
+                                    ple.forward(&head, &tokens[..k], state),
+                                    &format!("слой {l} ple"),
+                                )?;
+                                snap_ple.push(state.snapshot()?);
+                                let tail = coerr(coerr(hidden.narrow(0, k, s - k))?.contiguous())?;
+                                let second = ctx(
+                                    ple.forward(&tail, &tokens[k..], state),
+                                    &format!("слой {l} ple"),
+                                )?;
+                                coerr(Tensor::cat(&[&first, &second], 0))
+                            }
+                        }
                     }
                 })?;
                 hidden = coerr(hidden.add(&delta))?;
@@ -1525,7 +1648,7 @@ impl Qwen4ExpModel {
             // Отрезок слоёв линейного внимания — одним CUDA-графом.
             if seg_ok && matches!(block.mixer, Mixer::Linear(_)) {
                 let end = self.segment_end(l);
-                if let Some(h) = self.run_segment(l, end, &hidden, cache, s, split, &mut snap_linear)? {
+                if let Some(h) = self.run_segment(l, end, &hidden, cache, s, split, multi_snap, &mut snap_linear, &mut multi_linear)? {
                     hidden = h;
                     l = end;
                     continue;
@@ -1537,15 +1660,24 @@ impl Qwen4ExpModel {
             })?;
             let out = match (&block.mixer, &mut cache.layers[l]) {
                 (Mixer::Linear(la), LayerState::Linear(state)) => stage("linear_attn", || {
-                    match split {
-                        None => ctx(la.forward(&mixed.mixed, state, s), &format!("слой {l} linear_attn")),
-                        Some(k) => {
-                            let (out, snap) = ctx(
-                                la.forward_split(&mixed.mixed, state, s, k, None),
-                                &format!("слой {l} linear_attn"),
-                            )?;
-                            snap_linear.push(snap);
-                            Ok(out)
+                    if multi_snap {
+                        let (out, s_vec) = ctx(
+                            la.forward_multi_snap(&mixed.mixed, state, s, None),
+                            &format!("слой {l} linear_attn"),
+                        )?;
+                        multi_linear.push(s_vec);
+                        Ok(out)
+                    } else {
+                        match split {
+                            None => ctx(la.forward(&mixed.mixed, state, s), &format!("слой {l} linear_attn")),
+                            Some(k) => {
+                                let (out, snap) = ctx(
+                                    la.forward_split(&mixed.mixed, state, s, k, None),
+                                    &format!("слой {l} linear_attn"),
+                                )?;
+                                snap_linear.push(snap);
+                                Ok(out)
+                            }
                         }
                     }
                 })?,
@@ -1673,7 +1805,13 @@ impl Qwen4ExpModel {
             qsa_tails: None,
             ple: snap_ple,
         });
-        Ok((out, traced, snap))
+        let spec = multi_snap.then(|| SpecSnapshots {
+            past,
+            steps: s - 1,
+            linear: multi_linear,
+            ple: multi_ple,
+        });
+        Ok((out, traced, snap, spec))
     }
 
     /// Скрытое состояние под голову словаря и поток последнего слоя `[T, hc·H]`
@@ -1683,8 +1821,8 @@ impl Qwen4ExpModel {
         tokens: &[u32],
         cache: &mut ModelCache,
     ) -> Result<(Tensor, Tensor), ModelError> {
-        let opts = RunOpts { trace: Trace::Stream, split: None, rope: RopePositions::Sequential };
-        let (out, traced, _) = self.run(tokens, &[], cache, opts)?;
+        let opts = RunOpts { trace: Trace::Stream, split: None, multi_snap: false, rope: RopePositions::Sequential };
+        let (out, traced, _, _) = self.run(tokens, &[], cache, opts)?;
         Ok((out, pick_stream(traced)?))
     }
 
@@ -1695,8 +1833,8 @@ impl Qwen4ExpModel {
         cache: &mut ModelCache,
         pos: RopePositions,
     ) -> Result<(Tensor, Tensor), ModelError> {
-        let opts = RunOpts { trace: Trace::Stream, split: None, rope: pos };
-        let (out, traced, _) = self.run(tokens, media, cache, opts)?;
+        let opts = RunOpts { trace: Trace::Stream, split: None, multi_snap: false, rope: pos };
+        let (out, traced, _, _) = self.run(tokens, media, cache, opts)?;
         Ok((out, pick_stream(traced)?))
     }
 
@@ -1707,8 +1845,8 @@ impl Qwen4ExpModel {
         cache: &mut ModelCache,
         pos: RopePositions,
     ) -> Result<Tensor, ModelError> {
-        let opts = RunOpts { trace: Trace::Off, split: None, rope: pos };
-        let (hidden, _, _) = self.run(tokens, media, cache, opts)?;
+        let opts = RunOpts { trace: Trace::Off, split: None, multi_snap: false, rope: pos };
+        let (hidden, _, _, _) = self.run(tokens, media, cache, opts)?;
         let s = hidden.dims()[0];
         let last = coerr(coerr(hidden.narrow(0, s - 1, 1))?.contiguous())?;
         self.lm_head_forward(&last)
@@ -1729,8 +1867,8 @@ impl Qwen4ExpModel {
         cache: &mut ModelCache,
         pos: RopePositions,
     ) -> Result<Tensor, ModelError> {
-        let opts = RunOpts { trace: Trace::Off, split: None, rope: pos };
-        let (hidden, _, _) = self.run(tokens, &[], cache, opts)?;
+        let opts = RunOpts { trace: Trace::Off, split: None, multi_snap: false, rope: pos };
+        let (hidden, _, _, _) = self.run(tokens, &[], cache, opts)?;
         let s = hidden.dims()[0];
         let last = coerr(coerr(hidden.narrow(0, s - 1, 1))?.contiguous())?;
         self.lm_head_forward(&last)

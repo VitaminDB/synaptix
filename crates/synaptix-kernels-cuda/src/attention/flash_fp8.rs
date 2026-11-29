@@ -20,6 +20,7 @@ pub struct FlashFp8Kernels {
     col_total: CudaFunction,
     quant_vt: CudaFunction,
     pool_blocks: CudaFunction,
+    pool_veda: CudaFunction,
     sparse_route: CudaFunction,
     main_qk: CudaFunction,
     main_full: CudaFunction,
@@ -102,6 +103,7 @@ impl FlashFp8Kernels {
             col_total: load_fn(&module, "fa8_col_total")?,
             quant_vt: load_fn(&module, "fa8_quant_vt")?,
             pool_blocks: load_fn(&module, "fa8_pool_blocks")?,
+            pool_veda: load_fn(&module, "fa8_pool_veda")?,
             sparse_route,
             main_qk,
             main_full,
@@ -151,6 +153,7 @@ struct KvCacheKey {
     skv: usize,
     mode: Fa8Mode,
     need_pool: bool,
+    veda_pk: u64,
     kern_ptr: usize,
 }
 
@@ -176,6 +179,7 @@ fn prepare_fp8_kv(
     skv: usize,
     mode: Fa8Mode,
     need_pool: bool,
+    veda_k: (u64, u64),
 ) -> Result<PreparedFp8Kv> {
     let full = mode != Fa8Mode::Qk;
     let a16 = mode == Fa8Mode::Acc16;
@@ -252,9 +256,15 @@ fn prepare_fp8_kv(
         let n_kblki = n_kblk as i32;
         let mut kp: CudaSlice<f32> = unsafe { stream.alloc(b * h * n_kblk * d) }.map_err(|e| SynaptixError::Cuda(format!("{e:?}")))?;
         let cfg = LaunchConfig { grid_dim: (n_kblk as u32, (b * h) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-        let mut lb = stream.launch_builder(&kern.pool_blocks);
-        lb.arg(&kv).arg(&mut kp).arg(&skvi).arg(&hi).arg(&n_kblki);
-        unsafe { lb.launch(cfg) }.map_err(launch_err("fa8_pool_blocks_k"))?;
+        if veda_k.0 != 0 && veda_k.1 != 0 {
+            let mut lb = stream.launch_builder(&kern.pool_veda);
+            lb.arg(&kv).arg(&mut kp).arg(&veda_k.0).arg(&veda_k.1).arg(&skvi).arg(&hi).arg(&n_kblki);
+            unsafe { lb.launch(cfg) }.map_err(launch_err("fa8_pool_veda_k"))?;
+        } else {
+            let mut lb = stream.launch_builder(&kern.pool_blocks);
+            lb.arg(&kv).arg(&mut kp).arg(&skvi).arg(&hi).arg(&n_kblki);
+            unsafe { lb.launch(cfg) }.map_err(launch_err("fa8_pool_blocks_k"))?;
+        }
         Some(kp)
     } else {
         None
@@ -317,7 +327,8 @@ pub fn flash_fp8_bshd_mode(
 
     let (k_ptr, _gk) = k.device_ptr(stream);
     let (v_ptr, _gv) = v.device_ptr(stream);
-    let key = KvCacheKey { k_ptr, k_off, v_ptr, v_off, b, h, skv, mode, need_pool, kern_ptr: kern as *const _ as usize };
+    let veda_k = sparse_cfg.map(|sp| (sp.veda_pk, sp.veda_pks)).unwrap_or((0, 0));
+    let key = KvCacheKey { k_ptr, k_off, v_ptr, v_off, b, h, skv, mode, need_pool, veda_pk: veda_k.0, kern_ptr: kern as *const _ as usize };
     drop(_gk);
     drop(_gv);
 
@@ -333,9 +344,15 @@ pub fn flash_fp8_bshd_mode(
             let mut q_pool: CudaSlice<f32> = unsafe { stream.alloc(b * h * n_qblk * d) }.map_err(|e| SynaptixError::Cuda(format!("{e:?}")))?;
             {
                 let cfg = LaunchConfig { grid_dim: (n_qblk as u32, (b * h) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                let mut lb = stream.launch_builder(&kern.pool_blocks);
-                lb.arg(&qv).arg(&mut q_pool).arg(&sqi).arg(&hi).arg(&n_qblki);
-                unsafe { lb.launch(cfg) }.map_err(launch_err("fa8_pool_blocks_q"))?;
+                if sp.veda_pq != 0 && sp.veda_pqs != 0 {
+                    let mut lb = stream.launch_builder(&kern.pool_veda);
+                    lb.arg(&qv).arg(&mut q_pool).arg(&sp.veda_pq).arg(&sp.veda_pqs).arg(&sqi).arg(&hi).arg(&n_qblki);
+                    unsafe { lb.launch(cfg) }.map_err(launch_err("fa8_pool_veda_q"))?;
+                } else {
+                    let mut lb = stream.launch_builder(&kern.pool_blocks);
+                    lb.arg(&qv).arg(&mut q_pool).arg(&sqi).arg(&hi).arg(&n_qblki);
+                    unsafe { lb.launch(cfg) }.map_err(launch_err("fa8_pool_blocks_q"))?;
+                }
             }
             let mut blk_idx: CudaSlice<u16> = unsafe { stream.alloc(b * h * n_qblk * n_kblk) }.map_err(|e| SynaptixError::Cuda(format!("{e:?}")))?;
             let mut blk_cnt: CudaSlice<i32> = unsafe { stream.alloc(b * h * n_qblk) }.map_err(|e| SynaptixError::Cuda(format!("{e:?}")))?;
@@ -402,7 +419,7 @@ pub fn flash_fp8_bshd_mode(
                 .is_some_and(|p| p.key == key);
             if !hit {
                 *slot = None;
-                let prep = prepare_fp8_kv(kern, stream, key, (k, k_off), (v, v_off), b, h, skv, mode, need_pool)?;
+                let prep = prepare_fp8_kv(kern, stream, key, (k, k_off), (v, v_off), b, h, skv, mode, need_pool, veda_k)?;
                 *slot = Some(Box::new(prep));
             }
             let prep = slot.as_ref().unwrap().downcast_ref::<PreparedFp8Kv>().unwrap();
@@ -410,6 +427,6 @@ pub fn flash_fp8_bshd_mode(
         });
     }
 
-    let prep = prepare_fp8_kv(kern, stream, key, (k, k_off), (v, v_off), b, h, skv, mode, need_pool)?;
+    let prep = prepare_fp8_kv(kern, stream, key, (k, k_off), (v, v_off), b, h, skv, mode, need_pool, veda_k)?;
     launch_main(&prep, &mut ov)
 }

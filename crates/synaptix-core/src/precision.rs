@@ -271,6 +271,11 @@ pub struct AttentionSparseConfig {
     pub keep_ratio: f32,
     /// Число токенов одного латентного кадра видео (для защиты локального окна ±1 кадр).
     pub frame_tokens: usize,
+    /// Указатели весов предиктора Veda-Sparse текущего слоя на GPU (0 = обычный Sol mean-pool).
+    pub veda_pq: u64,
+    pub veda_pqs: u64,
+    pub veda_pk: u64,
+    pub veda_pks: u64,
 }
 
 pub fn attention_sparse() -> Option<AttentionSparseConfig> {

@@ -53,20 +53,34 @@ fn fnv(bytes: impl IntoIterator<Item = u8>) -> u64 {
 
 impl DiskCache {
     pub fn open(ckpt: &H3Checkpoint, dtype: DType) -> Option<Self> {
-        if matches!(std::env::var("SYN_H3_ADALN_CACHE").as_deref(), Ok("0")) || ckpt.lora_touches_adaln() {
+        if matches!(std::env::var("SYN_H3_ADALN_CACHE").as_deref(), Ok("0")) {
             return None;
         }
         let path = ckpt.source.path();
         let meta = std::fs::metadata(path).ok()?;
         let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        let mut bytes: Vec<u8> = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .copied()
+            .chain(meta.len().to_le_bytes())
+            .chain(mtime.to_le_bytes())
+            .collect();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         path.hash(&mut h);
-        let key = format!(
-            "{:016x}{:016x}-{:?}",
-            fnv(path.as_os_str().as_encoded_bytes().iter().copied().chain(meta.len().to_le_bytes()).chain(mtime.to_le_bytes())),
-            h.finish(),
-            dtype
-        );
+        // Если LoRA трогает adaLN — отдельный ключ кэша по файлу LoRA и её силе.
+        if let Some((lp, strength)) = ckpt.adaln_lora_key() {
+            let lm = std::fs::metadata(lp).ok()?;
+            let lmt = lm.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+            bytes.extend_from_slice(lp.as_os_str().as_encoded_bytes());
+            bytes.extend_from_slice(&lm.len().to_le_bytes());
+            bytes.extend_from_slice(&lmt.to_le_bytes());
+            bytes.extend_from_slice(&strength.to_bits().to_le_bytes());
+            lp.hash(&mut h);
+            strength.to_bits().hash(&mut h);
+        }
+        let key = format!("{:016x}{:016x}-{:?}", fnv(bytes), h.finish(), dtype);
         let dir = base_dir()?.join("h3-adaln").join(key);
         std::fs::create_dir_all(&dir).ok()?;
         Some(Self { dir, dtype })

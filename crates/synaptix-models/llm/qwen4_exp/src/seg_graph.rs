@@ -23,11 +23,11 @@ use synaptix_llm_common::ModelError;
 /// Сколько обычных проходов отрезка с тем же отпечатком должно пройти до
 /// захвата: первые шаги хода достраивают ленивое (слои слотов, перемешанные
 /// копии весов, компиляция ядер).
-pub const WARM_STEPS: u32 = 3;
+pub const WARM_STEPS: u32 = 1;
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SYN_QWEN4EXP_GRAPH").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("SYN_QWEN4EXP_GRAPH").as_deref() != Ok("0"))
 }
 
 /// Счётчики для отладки (`SYN_QWEN4EXP_GRAPH_TRACE=1` печатает их в логе хода).
@@ -71,14 +71,15 @@ pub struct SegSlot {
 #[derive(Default)]
 pub struct SegGraphs {
     pub slots: std::collections::HashMap<(usize, usize), SegSlot>,
-    /// Буферы снимка состояния GDN на границе пары «токен + драфт», по слоям.
-    pub pair: Vec<Option<(Tensor, Tensor)>>,
+    /// Буферы снимков состояния GDN на границах окна верификации `1..s-1`:
+    /// `multi[layer][step]` — состояние после `step + 1` токенов окна.
+    pub multi: Vec<Vec<Option<(Tensor, Tensor)>>>,
 }
 
 impl SegGraphs {
     pub fn clear(&mut self) {
         self.slots.clear();
-        self.pair.clear();
+        self.multi.clear();
     }
 
     pub fn graphs(&self) -> usize {

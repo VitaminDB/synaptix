@@ -1107,6 +1107,10 @@ pub struct H3Dit {
     /// [`FreeWatch`]): пик шага по факту, вместе с буферами вне пула
     /// (FP8-внимание берёт их у драйвера напрямую).
     free_watch: Option<FreeWatch>,
+    /// Путь к модели на диске (для автопоиска предиктора Veda-Sparse рядом с ней).
+    source_path: std::path::PathBuf,
+    /// Вариант модели (`Ref2va` / `Fl2va`).
+    variant: crate::config::H3Variant,
 }
 
 /// Фоновый замер минимума свободной видеопамяти (раз в 10 мс).
@@ -1314,7 +1318,23 @@ impl H3Dit {
             promote_cap: std::sync::atomic::AtomicUsize::new(usize::MAX),
             adapt_enabled: std::sync::atomic::AtomicBool::new(true),
             free_watch: if host_from < nblocks { FreeWatch::start(device) } else { None },
+            source_path: match &ckpt.source {
+                crate::source::H3Source::Dir { root, .. } => root.clone(),
+                crate::source::H3Source::Bundle { path, .. } => path.clone(),
+            },
+            variant: match &ckpt.source {
+                crate::source::H3Source::Dir { variant, .. }
+                | crate::source::H3Source::Bundle { variant, .. } => *variant,
+            },
         })
+    }
+
+    pub fn source_path(&self) -> &std::path::Path {
+        &self.source_path
+    }
+
+    pub fn variant(&self) -> crate::config::H3Variant {
+        self.variant
     }
 
     /// Сколько блоков лежит на устройстве (с поднятыми по ходу); остальные
@@ -1685,6 +1705,15 @@ impl H3Dit {
         }
         let mut h = hidden.clone();
         self.for_each_block(|i, block| {
+            let _veda_sp = crate::veda::layer_ptrs(i).and_then(|(pq, pqs, pk, pks)| {
+                synaptix_core::precision::attention_sparse().map(|mut sp| {
+                    sp.veda_pq = pq;
+                    sp.veda_pqs = pqs;
+                    sp.veda_pk = pk;
+                    sp.veda_pks = pks;
+                    synaptix_core::precision::AttentionSparseGuard::new(Some(sp))
+                })
+            });
             let mods = BlockMods::from_cache(cache, i, step)?;
             h = block.forward(&h, &mods, segments, rope, i)?;
             if step == crate::pipeline::dump_step() && (i < 2 || i % 5 == 0) {
@@ -1730,13 +1759,35 @@ fn load_adaln(
     modalities: usize,
 ) -> Result<AdalnProj, H3Error> {
     let mut w = ckpt.get_as(&format!("{prefix}.linear.weight"), DType::F32)?;
+    let mut b = ckpt.get_as(&format!("{prefix}.linear.bias"), DType::F32)?;
+    let folded = w.dims().get(1).copied() != Some(cfg.hidden_size)
+        && ckpt.infos().any(|(n, _, _)| n == "adaln_basis")
+        && ckpt.infos().any(|(n, _, _)| n == "adaln_mean");
+    if folded {
+        let basis = ckpt.get_as("adaln_basis", DType::F32)?;
+        let mean = ckpt.get_as("adaln_mean", DType::F32)?;
+        let bt = basis.transpose(0, 1)?.contiguous()?;
+        let mean_col = mean.reshape(vec![mean.dims()[0], 1])?;
+        if let Some((a, b_lora)) = ckpt.lora_pair(&format!("{prefix}.linear"), DType::F32)? {
+            let a_proj = a.matmul(&bt)?;
+            w = w.add(&b_lora.matmul(&a_proj)?)?;
+            let a_mean = a.matmul(&mean_col)?;
+            let b_delta = b_lora.matmul(&a_mean)?.reshape(vec![b.dims()[0]])?;
+            b = b.add(&b_delta)?;
+        }
+        if let Some(d) = ckpt.lora_diff(&format!("{prefix}.linear"), DType::F32)? {
+            w = w.add(&d.matmul(&bt)?)?;
+            let b_delta = d.matmul(&mean_col)?.reshape(vec![b.dims()[0]])?;
+            b = b.add(&b_delta)?;
+        }
+        return Ok(AdalnProj::new_folded(w, b, expand, modalities, cfg.hidden_size, basis, mean));
+    }
     if let Some(d) = ckpt.lora_delta(&format!("{prefix}.linear"), DType::F32)? {
         w = w.add(&d)?;
     }
     if let Some(d) = ckpt.lora_diff(&format!("{prefix}.linear"), DType::F32)? {
         w = w.add(&d)?;
     }
-    let b = ckpt.get_as(&format!("{prefix}.linear.bias"), DType::F32)?;
     Ok(AdalnProj::new(w, b, expand, modalities, cfg.hidden_size))
 }
 

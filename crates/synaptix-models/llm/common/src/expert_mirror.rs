@@ -178,6 +178,35 @@ pub fn host_mirror(ranges: &[MirrorRange<'_>], tag: &str) -> Option<(OffloadPinC
     Some((OffloadPinCacheGuard::new_pooled_paused(ranges, workers, budget, true), budget))
 }
 
+/// Досборка зеркала, не покрывшего все стопки на старте: если RAM с тех пор
+/// освободилась (выгружены соседние модели, сброшены их KV), докопировать
+/// оставшиеся стопки в пределах того же правила бюджета — MemAvailable минус
+/// [`mirror_reserve_bytes`]. Зовётся в начале хода; бюджет, заданный явно
+/// (`SYN_HOST_MIRROR_GB`), не трогаем.
+pub fn host_mirror_top_up(g: &OffloadPinCacheGuard, tag: &str) {
+    const GB: f64 = (1u64 << 30) as f64;
+    if env_f64(&["SYN_HOST_MIRROR_GB", "SYN_QWEN4EXP_HOST_MIRROR_GB"]).is_some() {
+        return;
+    }
+    let (ready, total) = g.progress();
+    if ready >= total || !g.finished() {
+        return;
+    }
+    let extra = mem_available_bytes().unwrap_or(0).saturating_sub(mirror_reserve_bytes());
+    if extra < (256 << 20) {
+        return;
+    }
+    let queued = g.top_up(extra);
+    if queued > 0 {
+        eprintln!(
+            "[{tag}] зеркало экспертов: RAM освободилась — докопирую {:.1} ГБ (было {:.1} из {:.1} ГБ)",
+            queued as f64 / GB,
+            ready as f64 / GB,
+            total as f64 / GB
+        );
+    }
+}
+
 /// Источник экспертов поверх квантованного бандла: пара `gate_up`/`down`
 /// читается срезом стопки в момент промаха кэша (из зеркала, если оно
 /// покрывает диапазон).
@@ -224,6 +253,30 @@ impl<S: BundleStacks + 'static> ExpertSource for BundleExperts<S> {
         let (gu, gu_s) = self.blob_slices(&self.stacks.stack_key(layer, "gate_up_proj")?, expert)?;
         let (dn, dn_s) = self.blob_slices(&self.stacks.stack_key(layer, "down_proj")?, expert)?;
         crate::moe_zc::ExpertBlobs::from_mirror(gu, gu_s, dn, dn_s)
+    }
+
+    fn blob_addrs4_shuf(&self, layer: usize, expert: usize) -> Option<crate::moe_zc::ExpertBlobs> {
+        let (gu, gu_s, dn, dn_s) = self.host_shuf_nvfp4(layer, expert)?;
+        Some(crate::moe_zc::ExpertBlobs {
+            gu: gu.as_ptr() as u64,
+            gu_s: gu_s.as_ptr() as u64,
+            dn: dn.as_ptr() as u64,
+            dn_s: dn_s.as_ptr() as u64,
+        })
+    }
+
+    fn host_shuf_nvfp4(
+        &self,
+        layer: usize,
+        expert: usize,
+    ) -> Option<(&'static [u8], &'static [u8], &'static [u8], &'static [u8])> {
+        let (gu, gu_s) = self.blob_slices(&self.stacks.stack_key(layer, "gate_up_proj")?, expert)?;
+        let (dn, dn_s) = self.blob_slices(&self.stacks.stack_key(layer, "down_proj")?, expert)?;
+        let (gu_m, true) = synaptix_core::device::cuda::offload_pin_resolve_tagged(gu)? else { return None };
+        let (dn_m, true) = synaptix_core::device::cuda::offload_pin_resolve_tagged(dn)? else { return None };
+        let (gu_sm, false) = synaptix_core::device::cuda::offload_pin_resolve_tagged(gu_s?)? else { return None };
+        let (dn_sm, false) = synaptix_core::device::cuda::offload_pin_resolve_tagged(dn_s?)? else { return None };
+        Some((gu_m, gu_sm, dn_m, dn_sm))
     }
 
     fn fetch(&self, layer: usize, expert: usize, device: Device) -> Result<(QLinear, QLinear), ModelError> {

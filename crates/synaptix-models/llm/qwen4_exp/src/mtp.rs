@@ -44,6 +44,25 @@ pub struct MtpCache {
     pub seq_len: usize,
 }
 
+pub struct MtpCacheSnap {
+    seq_len: usize,
+    indexer: crate::qsa::IndexerDevSnap,
+}
+
+impl MtpCache {
+    pub fn snapshot(&self) -> Result<MtpCacheSnap, ModelError> {
+        Ok(MtpCacheSnap {
+            seq_len: self.seq_len,
+            indexer: self.indexer.dev_snapshot()?,
+        })
+    }
+
+    pub fn restore(&mut self, snap: &MtpCacheSnap) -> Result<(), ModelError> {
+        self.seq_len = snap.seq_len;
+        self.indexer.restore_dev(&snap.indexer)
+    }
+}
+
 pub fn present(weights: &dyn WeightSource) -> bool {
     weights.contains(&format!("{MTP_PREFIX}.fc_hidden.weight"))
         && weights.contains(&format!("{MTP_PREFIX}.layers.0.self_attn.q_proj.weight"))
@@ -197,6 +216,18 @@ impl MtpHead {
         cache: &mut MtpCache,
         rope: &RopeCache,
     ) -> Result<Tensor, ModelError> {
+        Ok(self.forward_with_stream(hidden, embeds, cache, rope)?.0)
+    }
+
+    /// Как [`Self::forward`], но возвращает также обновлённый поток `[T, hc·H]`
+    /// для авторегрессионной развёртки многотокенного драфта (`K > 1`).
+    pub fn forward_with_stream(
+        &self,
+        hidden: &Tensor,
+        embeds: &Tensor,
+        cache: &mut MtpCache,
+        rope: &RopeCache,
+    ) -> Result<(Tensor, Tensor), ModelError> {
         let t = hidden.dims()[0];
         let _t0 = crate::norm::stage("mtp:enter", || ());
         let normed = group_rms(hidden, &self.norm_hidden, self.hidden, self.eps)?;
@@ -245,6 +276,7 @@ impl MtpHead {
         )?;
 
         cache.seq_len = past + t;
-        Ok(self.mixer.forward(&stream)?.mixed)
+        let out = self.mixer.forward(&stream)?.mixed;
+        Ok((out, stream))
     }
 }

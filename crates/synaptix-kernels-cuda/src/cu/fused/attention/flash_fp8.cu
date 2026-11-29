@@ -231,6 +231,41 @@ extern "C" __global__ void fa8_pool_blocks(const fa8_t* x, float* pooled, int S,
   pooled[((size_t)bh * n_blk + blk) * FA8_D + d] = cnt > 0 ? acc / (float)cnt : 0.f;
 }
 
+// Veda-пулинг 64-токенного блока: [mean | max | min] (384) → mean + feat @ proj[h] * pscale[h].
+// proj: [H, 384, 128] f8_e4m3; pscale: [H] f32. Грид (n_blk, B·H), блок 128.
+extern "C" __global__ void fa8_pool_veda(
+    const fa8_t* __restrict__ x, float* __restrict__ pooled,
+    const unsigned char* __restrict__ proj, const float* __restrict__ pscale,
+    int S, int H, int n_blk) {
+  __shared__ float s_feat[3 * FA8_D];
+  int blk = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
+  int b = bh / H, h = bh % H;
+  int s0 = blk * FA8_BN;
+  int s1 = min(S, s0 + FA8_BN);
+  int cnt = s1 - s0;
+  float acc = 0.f, mx = -1e30f, mn = 1e30f;
+  const fa8_t* p = x + (((size_t)b * S + s0) * H + h) * FA8_D + d;
+  for (int i = 0; i < cnt; i++) {
+    float v = fa8_tof(p[(size_t)i * H * FA8_D]);
+    acc += v;
+    mx = fmaxf(mx, v);
+    mn = fminf(mn, v);
+  }
+  float mean = cnt > 0 ? acc / (float)cnt : 0.f;
+  s_feat[d] = mean;
+  s_feat[FA8_D + d] = cnt > 0 ? mx : 0.f;
+  s_feat[2 * FA8_D + d] = cnt > 0 ? mn : 0.f;
+  __syncthreads();
+  const unsigned char* pw = proj + (size_t)h * (3 * FA8_D) * FA8_D + d;
+  float dot = 0.f;
+  for (int k = 0; k < 3 * FA8_D; k++) {
+    __nv_fp8_e4m3 fp8;
+    fp8.__x = pw[(size_t)k * FA8_D];
+    dot += s_feat[k] * float(fp8);
+  }
+  pooled[((size_t)bh * n_blk + blk) * FA8_D + d] = mean + dot * pscale[h];
+}
+
 // Выбор KV-блоков для каждого Q-блока и головы:
 //  - Q в [0..prot_prefix) → плотно (все KV-блоки);
 //  - KV в [0..prot_prefix) (Text/Cond/Refs/Audio) → всегда;

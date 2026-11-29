@@ -199,6 +199,10 @@ pub struct ExpertCache {
     /// ([`ExpertCache::pin_mirror`]): там каждый шаг обходит все слои, и кэш
     /// меньше экспертов модели вытесняет постоянно.
     _mirror: std::sync::OnceLock<synaptix_core::device::cuda::PinMirrorGuard>,
+    /// Запас последнего [`ExpertCache::fit_to_vram`] — для [`ExpertCache::refit_if_short`]:
+    /// карта может освободиться посреди хода (соседняя модель выгружена), и
+    /// кэш, ужатый на старте, должен вырасти, не дожидаясь следующего хода.
+    last_reserve: AtomicUsize,
 }
 
 /// Резидент кэша с битом обращения: по нему идёт вытеснение «часами» —
@@ -278,6 +282,7 @@ impl ExpertCache {
             scratch_bytes: (capacity_bytes / 4).min(2 << 30),
             scratch_mode: std::sync::atomic::AtomicBool::new(false),
             warmed: std::sync::atomic::AtomicBool::new(false),
+            last_reserve: AtomicUsize::new(0),
             _mirror: {
                 let m = std::sync::OnceLock::new();
                 if pinned {
@@ -387,7 +392,36 @@ impl ExpertCache {
         let room = held + free + slack;
         let want = room.saturating_sub(reserve).clamp(MIN_CACHE_BYTES, ceiling);
         self.set_capacity(want);
+        self.last_reserve.store(reserve, Ordering::Relaxed);
         want
+    }
+
+    /// Кэш ужат ниже потолка — пересчитать ёмкость с тем же запасом, что в
+    /// последнем [`Self::fit_to_vram`], но только вверх: зовётся между слоями
+    /// и чанками префилла. Если на старте хода карту держала соседняя модель,
+    /// а потом служба её выгрузила, иначе весь длинный префилл шёл бы с кэшем
+    /// в 1 ГБ (меньше одного слоя) и перечитывал эксперты на каждом чанке.
+    pub fn refit_if_short(&self) {
+        let cap = self.capacity_bytes();
+        if cap >= self.ceiling_bytes() || !matches!(self.device, Device::Cuda(_)) {
+            return;
+        }
+        let reserve = self.last_reserve.load(Ordering::Relaxed);
+        let Device::Cuda(ord) = self.device else { return };
+        let Ok((free, _)) = synaptix_core::device::cuda::mem_info(ord) else { return };
+        let slack = synaptix_core::device::cuda::experts_pool_stats(ord)
+            .map(|(rsv, used)| rsv.saturating_sub(used) as usize)
+            .unwrap_or(0);
+        let held = self.used_bytes().max(synaptix_core::memory::expert_arena::reserved_bytes());
+        let want = (held + free + slack).saturating_sub(reserve).min(self.ceiling_bytes());
+        if want > cap + (256 << 20) {
+            self.set_capacity(want);
+            eprintln!(
+                "[moe] карта освободилась посреди хода: кэш экспертов {:.1} → {:.1} ГБ",
+                cap as f64 / (1u64 << 30) as f64,
+                want as f64 / (1u64 << 30) as f64
+            );
+        }
     }
 
     /// Включить pinned-зеркало host-весов (см. поле `_mirror`). Насовсем — до
@@ -867,7 +901,7 @@ fn batch_tokens() -> usize {
         std::env::var("SYN_MOE_BATCH_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
+            .unwrap_or(8)
             .max(1)
     })
 }
@@ -886,7 +920,7 @@ fn segmented_group() -> usize {
         std::env::var("SYN_MOE_GROUP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(128)
+            .unwrap_or(64)
             .max(1)
     })
 }
@@ -918,6 +952,22 @@ pub trait ExpertSource: Send + Sync {
     /// что прежние источники работают без изменений.
     fn blob_addrs4(&self, layer: usize, expert: usize) -> Option<crate::moe_zc::ExpertBlobs> {
         self.blob_addrs(layer, expert).map(|(gu, dn)| crate::moe_zc::ExpertBlobs { gu, gu_s: 0, dn, dn_s: 0 })
+    }
+
+    /// Адреса блобов NVFP4-эксперта в перемешанном зеркале RAM (для Blackwell
+    /// FP4 Tensor Core `gemv_indexed` в zero-copy).
+    fn blob_addrs4_shuf(&self, _layer: usize, _expert: usize) -> Option<crate::moe_zc::ExpertBlobs> {
+        None
+    }
+
+    /// Прямые срезы NVFP4-эксперта в перемешанном pinned-зеркале RAM
+    /// `(gu_packed, gu_scales, dn_packed, dn_scales)` для гибридного счёта на CPU.
+    fn host_shuf_nvfp4(
+        &self,
+        _layer: usize,
+        _expert: usize,
+    ) -> Option<(&'static [u8], &'static [u8], &'static [u8], &'static [u8])> {
+        None
     }
 }
 
@@ -1921,7 +1971,7 @@ impl MoeFfn {
         let Some(pool) = &self.zc_pool else { return Ok(None) };
         let guard = self.zc.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
         let Some(layer) = guard.as_ref() else { return Ok(None) };
-        if !matches!(x.dtype(), DType::F16 | DType::BF16) || moe_grouped_dense_off() {
+        if layer.is_shuffled() || !matches!(x.dtype(), DType::F16 | DType::BF16) || moe_grouped_dense_off() {
             return Ok(None);
         }
         let ferr = |e: SynError| ModelError::Forward(format!("MoE zero-copy префилл: {e}"));
@@ -2122,13 +2172,29 @@ impl MoeFfn {
             };
             take_rows(&xa, &rows)?
         };
-        let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
-        let hh = self.swiglu(&gu)?;
-        let hh = if hh.is_contiguous() { hh } else { hh.contiguous().map_err(ferr)? };
-        // down — строками по парам и детерминированная взвешенная сумма по
-        // k слотам токена (атомарное накопление давало разный порядок сумм
-        // от прогона к прогону — жадный выбор «плавал» на почти равных).
-        let rows = dn_t.gemv_indexed_dense(&iota, &hh, true).map_err(ferr)?;
+        let rows = if !gu_t.is_dense() && !dn_t.is_dense() {
+            // Blackwell FP4 Tensor Core zero-copy (`mma.sync` + слитый silu_mul_quant_nvfp4)!
+            let x_f16 = if x_rows.dtype() == DType::F16 { x_rows } else { to_f16(&x_rows)? };
+            let (px, sx) = x_f16.nvfp4_quantize_act().map_err(ferr)?;
+            let gu = gu_t.gemv_indexed(&iota, &px, &sx, t > 1).map_err(ferr)?;
+            let (ph, sh) = match self.cfg.activation {
+                Activation::Silu => gu.silu_mul_quant_nvfp4(1.0).map_err(ferr)?,
+                _ => {
+                    let hh = self.swiglu(&gu)?;
+                    let hh = if hh.dtype() == DType::F16 { hh } else { to_f16(&hh)? };
+                    hh.nvfp4_quantize_act().map_err(ferr)?
+                }
+            };
+            dn_t.gemv_indexed(&iota, &ph, &sh, true).map_err(ferr)?
+        } else {
+            let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
+            let hh = self.swiglu(&gu)?;
+            let hh = if hh.is_contiguous() { hh } else { hh.contiguous().map_err(ferr)? };
+            // down — строками по парам и детерминированная взвешенная сумма по
+            // k слотам токена (атомарное накопление давало разный порядок сумм
+            // от прогона к прогону — жадный выбор «плавал» на почти равных).
+            dn_t.gemv_indexed_dense(&iota, &hh, true).map_err(ferr)?
+        };
         drop(guard);
         let mixed = match rows.weighted_rows_sum_fused(&w, t, k) {
             Ok(m) => m,
@@ -2684,16 +2750,31 @@ impl MoeFfn {
         // Раскладка сегментов: строки эксперта подряд, хвост до кратного 128
         // (256 у горячих ≥ 1280 строк — так GEMM не строит padded-копию)
         // дублирует первую строку сегмента с нулевым весом.
+        let mut raw_groups: Vec<(usize, usize, usize)> = Vec::new();
+        {
+            let mut pos = 0usize;
+            while pos < order.len() {
+                let expert = experts[order[pos] as usize] as usize;
+                let mut end = pos + 1;
+                while end < order.len() && experts[order[end] as usize] as usize == expert {
+                    end += 1;
+                }
+                raw_groups.push((expert, pos, end));
+                pos = end;
+            }
+        }
+        // Резидентные эксперты ставим в начало: первая группа сразу идёт в GEMM
+        // на GPU без синхронного ожидания PCIe, пока фоновый поток подкачивает промахи.
+        if resident_all.is_none() {
+            if let Some(cache) = &self.cache {
+                raw_groups.sort_unstable_by_key(|&(expert, _, _)| (!cache.contains((self.layer_id, expert)), expert));
+            }
+        }
+
         let mut rows: Vec<u32> = Vec::with_capacity(t * k + 128 * self.cfg.num_experts);
         let mut inverse = vec![0u32; t * k];
         let mut segs: Vec<(usize, usize, usize)> = Vec::new();
-        let mut pos = 0usize;
-        while pos < order.len() {
-            let expert = experts[order[pos] as usize] as usize;
-            let mut end = pos + 1;
-            while end < order.len() && experts[order[end] as usize] as usize == expert {
-                end += 1;
-            }
+        for &(expert, pos, end) in &raw_groups {
             let cnt = end - pos;
             let m_pad = cnt.div_ceil(128) * 128;
             let start = rows.len();
@@ -2705,7 +2786,6 @@ impl MoeFfn {
             let first = rows[start];
             rows.resize(start + m_pad, first);
             segs.push((expert, start, m_pad));
-            pos = end;
         }
         let r_pad = rows.len();
 
@@ -2994,6 +3074,24 @@ impl MoeFfn {
             parts
         };
 
+        if pairs.len() < t * k {
+            // Неполный набор пар (гибридный CPU+GPU декод): собираем вклад GPU
+            // по слотам токенов одним ядром `moe_combine` (у CPU-пар вес 0).
+            let mut inv = vec![0u32; t * k];
+            let mut pw = vec![0.0f32; t * k];
+            for (slot_i, &p) in pairs.iter().enumerate() {
+                inv[p] = slot_i as u32;
+                pw[p] = weights[p];
+            }
+            let inv_t = Tensor::from_vec::<_, u32>(inv, vec![t * k], self.device)
+                .map_err(|e| ModelError::Forward(format!("MoE: обратные индексы: {e}")))?;
+            let pw_t = Tensor::from_vec::<_, f32>(pw, vec![t * k], self.device)
+                .map_err(|e| ModelError::Forward(format!("MoE: веса роутера: {e}")))?;
+            let summed = parts
+                .moe_combine(&inv_t, &pw_t, k)
+                .map_err(|e| ModelError::Forward(format!("MoE: сборка GPU-пар: {e}")))?;
+            return Ok(Some(summed));
+        }
         let scale: Vec<f32> = pairs.iter().map(|p| weights[*p]).collect();
         if pairs.len() == t * k {
             let w32 = Tensor::from_vec::<_, f32>(scale.clone(), vec![pairs.len()], self.device)
@@ -3712,7 +3810,7 @@ pub mod route_trace {
 /// где каждый эксперт читается один раз. `SYN_ZC_DECODE_ROWS` (4).
 fn zc_decode_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("SYN_ZC_DECODE_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
+    *V.get_or_init(|| std::env::var("SYN_ZC_DECODE_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
 }
 
 fn zc_check() -> bool {

@@ -933,6 +933,71 @@ mod inner {
         /// конкуренция давала +2.5s — CLI резюмит после загрузки энкодера).
         paused: std::sync::atomic::AtomicBool,
     }
+
+    /// Скопировать один шард пулового зеркала: выделить pinned-буфер и залить
+    /// его из mmap кусками по 64 МБ (страницы mmap отдаются системе).
+    /// `None` — драйвер не дал page-locked память, `Some(false)` — отмена.
+    fn fill_pooled_shard(c: &OffloadPinCache, sh: &ShardPin) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        const CHUNK: usize = 64 << 20;
+        let b = crate::memory::pinned::PinnedBuf::new_uninit(sh.len);
+        if !b.is_pinned() {
+            return None;
+        }
+        let bptr = b.as_ptr() as usize;
+        *sh.buf.lock() = Some(b);
+        sh.bptr.store(bptr, Ordering::Release);
+        let mut off = 0usize;
+        while off < sh.len {
+            if c.cancel.load(Ordering::Relaxed) {
+                return Some(false);
+            }
+            // Кусок — целое число матриц, если зеркало перемешанное.
+            let n = match sh.repack {
+                Some((slice, _, _)) => (CHUNK / slice).max(1) * slice,
+                None => CHUNK,
+            }
+            .min(sh.len - off);
+            // SAFETY: src — mmap-диапазон (жив по контракту
+            // гарда, ro); dst — своё зеркало выше водяного знака.
+            let src = unsafe {
+                std::slice::from_raw_parts((sh.base + off) as *const u8, n)
+            };
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((bptr + off) as *mut u8, n)
+            };
+            match sh.repack {
+                Some((slice, rn, rk)) => {
+                    for (s, d) in src.chunks(slice).zip(dst.chunks_mut(slice)) {
+                        if crate::tensor::quant::QuantWeight::nvfp4_repack_host(
+                            s, d, rn, rk,
+                        )
+                        .is_err()
+                        {
+                            d.copy_from_slice(s);
+                        }
+                    }
+                }
+                None => dst.copy_from_slice(src),
+            }
+            sh.ready.store(off + n, Ordering::Release);
+            let pg = 4096usize;
+            let a0 = (sh.base + off).div_ceil(pg) * pg;
+            let a1 = (sh.base + off + n) / pg * pg;
+            if a1 > a0 {
+                unsafe {
+                    let _ = libc::madvise(
+                        a0 as *mut libc::c_void,
+                        a1 - a0,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+            off += n;
+        }
+        Some(true)
+    }
+
     static OFFLOAD_PIN_CACHE: Lazy<RwLock<Option<Arc<OffloadPinCache>>>> =
         Lazy::new(|| RwLock::new(None));
 
@@ -959,7 +1024,9 @@ mod inner {
     /// потоки до возврата — после Drop чтений mmap нет).
     pub struct OffloadPinCacheGuard {
         cache: Arc<OffloadPinCache>,
-        workers: Vec<std::thread::JoinHandle<()>>,
+        workers: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
+        /// Пуловое зеркало: сколько байт уже закреплено (для [`Self::top_up`]).
+        pinned: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
     impl OffloadPinCacheGuard {
         pub fn new(ranges: &[&[u8]]) -> Self {
@@ -1068,69 +1135,62 @@ mod inner {
                             if !ok {
                                 continue;
                             }
-                            let b = crate::memory::pinned::PinnedBuf::new_uninit(sh.len);
-                            if !b.is_pinned() {
-                                // Драйвер не дал page-locked память — зеркало
-                                // бесполезно (DMA из pageable = staging драйвера).
-                                pinned.fetch_sub(sh.len, Ordering::AcqRel);
-                                continue;
-                            }
-                            let bptr = b.as_ptr() as usize;
-                            *sh.buf.lock() = Some(b);
-                            sh.bptr.store(bptr, Ordering::Release);
-                            let mut off = 0usize;
-                            while off < sh.len {
-                                if c.cancel.load(Ordering::Relaxed) {
-                                    return;
+                            match fill_pooled_shard(&c, sh) {
+                                None => {
+                                    // Драйвер не дал page-locked память — зеркало
+                                    // бесполезно (DMA из pageable = staging драйвера).
+                                    pinned.fetch_sub(sh.len, Ordering::AcqRel);
+                                    continue;
                                 }
-                                // Кусок — целое число матриц, если зеркало перемешанное.
-                                let n = match sh.repack {
-                                    Some((slice, _, _)) => (CHUNK / slice).max(1) * slice,
-                                    None => CHUNK,
-                                }
-                                .min(sh.len - off);
-                                // SAFETY: src — mmap-диапазон (жив по контракту
-                                // гарда, ro); dst — своё зеркало выше водяного знака.
-                                let src = unsafe {
-                                    std::slice::from_raw_parts((sh.base + off) as *const u8, n)
-                                };
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut((bptr + off) as *mut u8, n)
-                                };
-                                match sh.repack {
-                                    Some((slice, rn, rk)) => {
-                                        for (s, d) in src.chunks(slice).zip(dst.chunks_mut(slice)) {
-                                            if crate::tensor::quant::QuantWeight::nvfp4_repack_host(
-                                                s, d, rn, rk,
-                                            )
-                                            .is_err()
-                                            {
-                                                d.copy_from_slice(s);
-                                            }
-                                        }
-                                    }
-                                    None => dst.copy_from_slice(src),
-                                }
-                                sh.ready.store(off + n, Ordering::Release);
-                                let pg = 4096usize;
-                                let a0 = (sh.base + off).div_ceil(pg) * pg;
-                                let a1 = (sh.base + off + n) / pg * pg;
-                                if a1 > a0 {
-                                    unsafe {
-                                        let _ = libc::madvise(
-                                            a0 as *mut libc::c_void,
-                                            a1 - a0,
-                                            libc::MADV_DONTNEED,
-                                        );
-                                    }
-                                }
-                                off += n;
+                                Some(false) => return,
+                                Some(true) => {}
                             }
                         }
                     })
                 })
                 .collect();
-            Self { cache, workers }
+            Self { cache, workers: parking_lot::Mutex::new(workers), pinned: Some(pinned) }
+        }
+
+        /// Досборка пулового зеркала: копировщики закончили, а часть шардов не
+        /// влезла в бюджет на старте (RAM тогда держали соседние модели и их
+        /// KV). Поднять бюджет на `extra_bytes` и фоном докопировать шарды без
+        /// буфера, пока влезают. Возвращает, сколько байт поставлено в очередь.
+        pub fn top_up(&self, extra_bytes: usize) -> usize {
+            use std::sync::atomic::Ordering;
+            let Some(pinned) = self.pinned.clone() else { return 0 };
+            if !self.finished() || self.cache.paused.load(Ordering::Acquire) {
+                return 0;
+            }
+            let mut cur = pinned.load(Ordering::Acquire);
+            let budget_bytes = cur + extra_bytes;
+            let mut todo = Vec::new();
+            for (i, sh) in self.cache.shards.iter().enumerate() {
+                if sh.bptr.load(Ordering::Acquire) == 0 && cur + sh.len <= budget_bytes {
+                    cur += sh.len;
+                    todo.push(i);
+                }
+            }
+            if todo.is_empty() {
+                return 0;
+            }
+            let queued = cur - pinned.load(Ordering::Acquire);
+            pinned.store(cur, Ordering::Release);
+            let c = self.cache.clone();
+            let h = std::thread::spawn(move || {
+                for i in todo {
+                    let sh = &c.shards[i];
+                    match fill_pooled_shard(&c, sh) {
+                        None => {
+                            pinned.fetch_sub(sh.len, Ordering::AcqRel);
+                        }
+                        Some(false) => return,
+                        Some(true) => {}
+                    }
+                }
+            });
+            self.workers.lock().push(h);
+            queued
         }
 
         /// Сколько байт зеркала уже готово к DMA и сколько всего заказано.
@@ -1143,7 +1203,7 @@ mod inner {
 
         /// Все копировщики закончили (успели или упёрлись в бюджет).
         pub fn finished(&self) -> bool {
-            self.workers.iter().all(|w| w.is_finished())
+            self.workers.lock().iter().all(|w| w.is_finished())
         }
 
         fn build(ranges: &[&[u8]], paused: bool, eager_alloc: bool) -> Self {
@@ -1218,13 +1278,13 @@ mod inner {
                     })
                 })
                 .collect();
-            Self { cache, workers }
+            Self { cache, workers: parking_lot::Mutex::new(workers), pinned: None }
         }
     }
     impl Drop for OffloadPinCacheGuard {
         fn drop(&mut self) {
             self.cache.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            for w in self.workers.drain(..) {
+            for w in self.workers.get_mut().drain(..) {
                 let _ = w.join();
             }
             // Асинхронные H2D из кэша должны завершиться до освобождения

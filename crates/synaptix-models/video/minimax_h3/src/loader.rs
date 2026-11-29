@@ -73,6 +73,7 @@ impl H3Paths {
 }
 
 pub struct LoraWeights {
+    path: PathBuf,
     loader: SafetensorsLoader,
     strength: f32,
     device: Device,
@@ -104,9 +105,15 @@ fn diffusers_name(key: &str) -> String {
 
 impl LoraWeights {
     pub fn open(path: impl AsRef<Path>, device: Device, strength: f32) -> Result<Self, H3Error> {
-        let loader = SafetensorsLoader::open(path.as_ref())
-            .map_err(|e| H3Error::Load(e.to_string()))?
-            .with_device(device);
+        let p = path.as_ref();
+        let is_syn = p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("syn"));
+        let loader = if is_syn {
+            SafetensorsLoader::open_bundle(p, None)
+        } else {
+            SafetensorsLoader::open(p)
+        }
+        .map_err(|e| H3Error::Load(e.to_string()))?
+        .with_device(device);
         let mut prefixes = vec![String::new()];
         let names = loader.names();
         for p in ["transformer.", "diffusion_model.", "model.diffusion_model."] {
@@ -152,7 +159,7 @@ impl LoraWeights {
             },
             if has_per_module_alpha { " + per-module .alpha" } else { "" },
         );
-        Ok(Self { loader, strength, device, prefixes, diffusers, alpha })
+        Ok(Self { path: p.to_path_buf(), loader, strength, device, prefixes, diffusers, alpha })
     }
 
     /// Скалярный тензор `<prefix><key>.alpha` (если есть — имеет приоритет над глобальной alpha
@@ -408,6 +415,11 @@ impl H3Checkpoint {
 
     pub fn lora_touches_adaln(&self) -> bool {
         self.lora.as_ref().is_some_and(|l| l.touches_adaln())
+    }
+
+    /// Ключ LoRA для дискового кэша adaLN (только если LoRA меняет веса adaLN).
+    pub fn adaln_lora_key(&self) -> Option<(&Path, f32)> {
+        self.lora.as_ref().filter(|l| l.touches_adaln()).map(|l| (l.path.as_path(), l.strength))
     }
 
     pub fn lora_pair(&self, key: &str, dtype: DType) -> Result<Option<(Tensor, Tensor)>, H3Error> {

@@ -113,12 +113,17 @@ fn guided_params(version: &str, cfg: Option<f32>) -> (synaptix_video_ltx23::guid
     (v, a)
 }
 
-/// Число шагов дистиллированной LoRA по имени файла (`…_8step_…` → 8).
+/// Число шагов дистиллированной LoRA по имени файла (`…_8step_…` → 8;
+/// Turbo без числа перед `step`, как `turbo_v4_step600_ema` → 8).
 pub fn lora_steps(p: &Path) -> Option<usize> {
     let n = p.file_name()?.to_string_lossy().to_ascii_lowercase();
-    let i = n.find("step")?;
-    let digits: String = n[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
-    digits.parse().ok().filter(|&s: &usize| s > 0 && s <= 64)
+    if let Some(i) = n.find("step") {
+        let digits: String = n[..i].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+        if let Some(s) = digits.parse().ok().filter(|&s: &usize| s > 0 && s <= 64) {
+            return Some(s);
+        }
+    }
+    if n.contains("turbo") { Some(8) } else { None }
 }
 
 /// Формат весов, которым квантован бандл (`quant_manifest.json`): у
@@ -1519,6 +1524,8 @@ mod lora_tests {
         use std::path::Path;
         assert_eq!(super::lora_steps(Path::new("minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16.safetensors")), Some(8));
         assert_eq!(super::lora_steps(Path::new("minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors")), Some(4));
+        assert_eq!(super::lora_steps(Path::new("minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32.safetensors")), Some(8));
+        assert_eq!(super::lora_steps(Path::new("minimax_h3_turbo_v4_step600_ema.safetensors")), Some(8));
         assert_eq!(super::lora_steps(Path::new("style.safetensors")), None);
     }
 }

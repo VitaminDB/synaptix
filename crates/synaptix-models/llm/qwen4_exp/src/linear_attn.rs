@@ -343,6 +343,61 @@ impl LinearAttn {
             && self.dk == self.dv
     }
 
+    /// Многотокенная спекулятивная верификация (`s >= 2`): проекции — одним
+    /// GEMM на все `s` строк, рекурсия — `s` слитых шагов подряд со снимками
+    /// состояния после каждой границы `1..s` (для отката к любому принятому
+    /// префиксу). При `snap_bufs = Some(bufs)` снимки пишутся в фиксированные
+    /// буферы (годится под CUDA-граф).
+    pub fn forward_multi_snap(
+        &self,
+        h: &Tensor,
+        state: &mut GatedDeltaNetState,
+        s: usize,
+        snap_bufs: Option<&[Option<(Tensor, Tensor)>]>,
+    ) -> Result<(Tensor, Vec<GdnSnap>), ModelError> {
+        if s >= 2 && split_fused_on() && self.decode_step_ok() {
+            let (qkv, a, b, z) = stage("la:proj", || self.project(h))?;
+            let row = |t: &Tensor, r: usize| -> Result<Tensor, ModelError> {
+                coerr(coerr(t.narrow(0, r, 1))?.contiguous())
+            };
+            let mut cores: Vec<Tensor> = Vec::with_capacity(s);
+            let mut snaps: Vec<GdnSnap> = Vec::with_capacity(s - 1);
+            for r in 0..s {
+                let c = self.core_step(&row(&qkv, r)?, &row(&a, r)?, &row(&b, r)?, &row(&z, r)?, state)?;
+                cores.push(coerr(c.reshape(vec![1, self.value_dim]))?);
+                if r + 1 < s {
+                    let snap = match snap_bufs.and_then(|bs| bs.get(r)).and_then(|o| o.as_ref()) {
+                        Some(buf) => GdnSnap::take_into(state, buf)?,
+                        None => GdnSnap::take(state)?,
+                    };
+                    snaps.push(snap);
+                }
+            }
+            let refs: Vec<&Tensor> = cores.iter().collect();
+            let normed = coerr(Tensor::cat(&refs, 0))?;
+            let out = stage("la:finish", || self.out_proj.forward(&normed))?;
+            return Ok((out, snaps));
+        }
+        // Запасной путь (CPU или не-F16): по одному токену со снимками.
+        let mut cores: Vec<Tensor> = Vec::with_capacity(s);
+        let mut snaps: Vec<GdnSnap> = Vec::with_capacity(s - 1);
+        for r in 0..s {
+            let hr = coerr(coerr(h.narrow(0, r, 1))?.contiguous())?;
+            let core = match self.core_on_device(&hr, state, 1) {
+                Some(Ok(c)) => c,
+                Some(Err(e)) => return Err(e),
+                None => self.core_host(&hr, state, 1)?,
+            };
+            cores.push(core);
+            if r + 1 < s {
+                snaps.push(GdnSnap::take(state)?);
+            }
+        }
+        let refs: Vec<&Tensor> = cores.iter().collect();
+        let core = coerr(Tensor::cat(&refs, 1))?;
+        Ok((self.finish(h, &core, s)?, snaps))
+    }
+
     /// Пара «токен + драфт»: проекции — одним GEMV на обе строки (вес читается
     /// раз), рекурсия — два слитых шага подряд со снимком состояния между ними.
     /// Шаг декода этого слоя идёт слитым device-путём без хостовых веток:

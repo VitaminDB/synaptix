@@ -236,11 +236,25 @@ pub struct AdalnProj {
     expand: usize,
     modalities: usize,
     hidden: usize,
+    /// Для свёрнутой проекции ранга R (обычно 8): `(basis [R, hidden], mean [hidden])`.
+    folded: Option<(Tensor, Tensor)>,
 }
 
 impl AdalnProj {
     pub fn new(w: Tensor, b: Tensor, expand: usize, modalities: usize, hidden: usize) -> Self {
-        Self { w, b, expand, modalities, hidden }
+        Self { w, b, expand, modalities, hidden, folded: None }
+    }
+
+    pub fn new_folded(
+        w: Tensor,
+        b: Tensor,
+        expand: usize,
+        modalities: usize,
+        hidden: usize,
+        basis: Tensor,
+        mean: Tensor,
+    ) -> Self {
+        Self { w, b, expand, modalities, hidden, folded: Some((basis, mean)) }
     }
 
     pub fn expand(&self) -> usize {
@@ -255,6 +269,12 @@ impl AdalnProj {
         let m = t_emb.dims()[0];
         let x = t_emb.silu()?;
         let x = if x.dtype() == self.w.dtype() { x } else { x.to_dtype(self.w.dtype())? };
+        let x = if let Some((basis, mean)) = &self.folded {
+            x.broadcast_sub(mean)?
+                .matmul(&basis.transpose(0, 1)?.contiguous()?)?
+        } else {
+            x
+        };
         let y = x
             .matmul(&self.w.transpose(0, 1)?.contiguous()?)?
             .broadcast_add(&self.b)?;

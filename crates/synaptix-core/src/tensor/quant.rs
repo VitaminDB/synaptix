@@ -864,6 +864,17 @@ impl ExpertTable {
         Some(Self { w_table: w, s_table: s, n, k, count, device, dense: Some(dtype), _keep: Vec::new() })
     }
 
+    /// Таблица NVFP4 из готовых тензоров адресов перемешанных весов и масштабов
+    /// (`I64[E]`) — для zero-copy с нативным FP4 Tensor Core GEMV (`gemv_indexed`).
+    pub fn from_tensors_nvfp4(n: usize, k: usize, w: Tensor, s: Tensor) -> Option<Self> {
+        if w.dtype() != DType::I64 || s.dtype() != DType::I64 || !w.device().is_cuda() || s.device() != w.device() || s.numel() != w.numel() {
+            return None;
+        }
+        let count = w.numel();
+        let device = w.device();
+        Some(Self { w_table: w, s_table: s, n, k, count, device, dense: None, _keep: Vec::new() })
+    }
+
     /// Переписать адрес эксперта `i` в порядке default-стрима (ядра,
     /// поставленные раньше, видят прежний адрес).
     pub fn set_entry(&self, i: usize, addr: u64) -> Result<()> {

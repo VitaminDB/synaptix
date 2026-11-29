@@ -302,8 +302,35 @@ impl Qwen4ExpSession {
 struct Speculation<'a> {
     head: &'a MtpHead,
     cache: MtpCache,
-    stream: Tensor,
-    tokens: Vec<u32>,
+    /// Накопленные реальные потоки и токены, ещё не скормленные голове MTP
+    /// (когда шаг шёл через `SuffixDrafter`, голова откладывается до следующего
+    /// вызова, чтобы её позиции не разъезжались с позициями модели).
+    pending_streams: Vec<Tensor>,
+    pending_tokens: Vec<u32>,
+}
+
+impl<'a> Speculation<'a> {
+    fn push_real(&mut self, stream: Tensor, tokens: Vec<u32>) {
+        if !tokens.is_empty() {
+            self.pending_streams.push(stream);
+            self.pending_tokens.extend(tokens);
+        }
+    }
+
+    fn take_pending(&mut self) -> Result<Option<(Tensor, Vec<u32>)>, ModelError> {
+        if self.pending_tokens.is_empty() {
+            return Ok(None);
+        }
+        let tokens = std::mem::take(&mut self.pending_tokens);
+        let streams = std::mem::take(&mut self.pending_streams);
+        let stream = if streams.len() == 1 {
+            streams.into_iter().next().expect("один поток")
+        } else {
+            let refs: Vec<&Tensor> = streams.iter().collect();
+            Tensor::cat(&refs, 0).map_err(|e| ModelError::Forward(format!("mtp: cat потоков: {e}")))?
+        };
+        Ok(Some((stream, tokens)))
+    }
 }
 
 impl Qwen4ExpPipeline {
@@ -345,8 +372,10 @@ impl Qwen4ExpPipeline {
             match lazy
                 .then(|| {
                     let s = &**stacks.as_ref().expect("lazy");
-                    // NVFP4 для zero-copy — зеркало в натуральной раскладке.
-                    let ranges = if zc_split_on() { em::mirror_ranges_natural(s, device) } else { em::mirror_ranges(s, device) };
+                    // На Blackwell `mirror_ranges` зеркалит NVFP4 в перемешанной
+                    // раскладке — её читают напрямую и FP4 Tensor Core `gemv_indexed`
+                    // в zero-copy, и групповой GEMM префилла без переупаковки.
+                    let ranges = em::mirror_ranges(s, device);
                     em::host_mirror(&ranges, "qwen4_exp")
                 })
                 .flatten()
@@ -641,23 +670,81 @@ impl Qwen4ExpPipeline {
         }
     }
 
-    fn draft(&self, spec: &mut Speculation<'_>) -> Result<u32, ModelError> {
-        let embeds = self.model.embed_tokens(&spec.tokens)?;
-        let hidden = spec
+    fn argmax_and_prob(&self, logits: &Tensor) -> Result<(u32, f32), ModelError> {
+        crate::norm::stage("mtp:argmax", || -> Result<(u32, f32), ModelError> {
+            let flat = logits.flatten_all().map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
+            let best = flat
+                .argmax(0)
+                .and_then(|t| t.to_device(Device::Cpu))
+                .and_then(|t| t.to_dtype(DType::U32))
+                .and_then(|t| t.flatten_all())
+                .and_then(|t| t.to_vec1::<u32>())
+                .map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
+            let id = best
+                .first()
+                .copied()
+                .ok_or_else(|| ModelError::Forward("драфт: пустой argmax".into()))?;
+            // Вероятность top-1 без материализации softmax: 1 / sum(exp(x - max(x))).
+            let f32_l = flat.to_dtype(DType::F32).map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
+            let m = f32_l.max_keepdim(0).map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
+            let sum_exp = f32_l
+                .broadcast_sub(&m)
+                .and_then(|d| d.exp())
+                .and_then(|e| e.sum([0usize]))
+                .and_then(|s| s.to_device(Device::Cpu))
+                .and_then(|s| s.flatten_all())
+                .and_then(|s| s.to_vec1::<f32>())
+                .map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
+            let p = sum_exp.first().copied().filter(|&s| s > 0.0).map(|s| 1.0 / s).unwrap_or(0.0);
+            Ok((id, p))
+        })
+    }
+
+    /// Авторегрессионная развёртка головы MTP на `1..=max_k` драфтов с порогом
+    /// накопленной уверенности. Кэш MTP после развёртки откатывается ровно к
+    /// последнему реальному токену, поэтому неверные драфты его не загрязняют.
+    fn draft_chain(&self, spec: &mut Speculation<'_>, max_k: usize) -> Result<Vec<u32>, ModelError> {
+        let Some((stream_in, tokens_in)) = spec.take_pending()? else {
+            return Ok(Vec::new());
+        };
+        let embeds = self.model.embed_tokens(&tokens_in)?;
+        let (hidden0, stream0) = spec
             .head
-            .forward(&spec.stream, &embeds, &mut spec.cache, self.model.rope())?;
-        let logits = crate::norm::stage("mtp:lm_head", || self.model.lm_head_forward(&last_row(&hidden)?))?;
-        let best = crate::norm::stage("mtp:argmax", || logits
-            .flatten_all()
-            .and_then(|t| t.argmax(0))
-            .and_then(|t| t.to_device(Device::Cpu))
-            .and_then(|t| t.to_dtype(DType::U32))
-            .and_then(|t| t.flatten_all())
-            .and_then(|t| t.to_vec1::<u32>())
-            .map_err(|e| ModelError::Forward(format!("драфт: {e}"))))?;
-        best.first()
-            .copied()
-            .ok_or_else(|| ModelError::Forward("драфт: пустой argmax".into()))
+            .forward_with_stream(&stream_in, &embeds, &mut spec.cache, self.model.rope())?;
+        let logits0 = crate::norm::stage("mtp:lm_head", || self.model.lm_head_forward(&last_row(&hidden0)?))?;
+        let (d0, p0) = self.argmax_and_prob(&logits0)?;
+        let mut drafts = Vec::with_capacity(max_k.max(1));
+        drafts.push(d0);
+        // На оффлоад-MoE каждый отклонённый драфт стоит ~5.5 промахов × 48 слоёв
+        // по PCIe и вытесняет горячие слоты, поэтому 2-й и 3-й драфт выгодны
+        // только при высокой уверенности головы MTP.
+        if max_k <= 1 || p0 < 0.80 {
+            return Ok(drafts);
+        }
+        // Снимок кэша MTP после реальных токенов (до спекулятивных шагов 1..max_k).
+        let snap = spec.cache.snapshot()?;
+        let mut cur_stream = last_row(&stream0)?;
+        let mut cur_tok = d0;
+        let mut cum_p = p0;
+        let cap_left = spec.cache.kv.capacity().saturating_sub(spec.cache.seq_len);
+        let steps = (max_k - 1).min(cap_left);
+        for _ in 0..steps {
+            let emb = self.model.embed_tokens(&[cur_tok])?;
+            let (h, s_next) = spec
+                .head
+                .forward_with_stream(&cur_stream, &emb, &mut spec.cache, self.model.rope())?;
+            let logits = crate::norm::stage("mtp:lm_head", || self.model.lm_head_forward(&h))?;
+            let (di, pi) = self.argmax_and_prob(&logits)?;
+            cum_p *= pi;
+            if cum_p < 0.65 {
+                break;
+            }
+            drafts.push(di);
+            cur_stream = s_next;
+            cur_tok = di;
+        }
+        spec.cache.restore(&snap)?;
+        Ok(drafts)
     }
 
     pub fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
@@ -914,6 +1001,9 @@ impl Qwen4ExpPipeline {
         if prompt_ids.is_empty() {
             return Err(PipelineError::Tokenize("пустой промпт".into()));
         }
+        if let Some(g) = &self._host_mirror {
+            em::host_mirror_top_up(g, "qwen4_exp");
+        }
         let media: Vec<(u32, Tensor)> =
             inputs.iter().map(|m| (m.pad, m.embeds.clone())).collect();
         let media = media.as_slice();
@@ -1083,7 +1173,7 @@ impl Qwen4ExpPipeline {
         let mut out = Vec::with_capacity(cfg.max_new_tokens);
         // Голова MTP начинает со своей позиции 0 и впитывает только
         // сгенерированные токены (`<= max_new_tokens`), а не весь промпт.
-        let mtp_cap = (cfg.max_new_tokens + 16).min(self.max_seq);
+        let mtp_cap = (cfg.max_new_tokens + 32).min(self.max_seq);
         let mut spec = match (self.mtp.as_ref().filter(|_| cfg.constraint.is_none()), tail_stream) {
             (Some(head), Some(stream)) => Some(Speculation {
                 head,
@@ -1096,72 +1186,133 @@ impl Qwen4ExpPipeline {
                         self.model.kv_quantized(),
                     )
                     .map_err(PipelineError::from)?,
-                stream,
-                tokens: Vec::new(),
+                pending_streams: vec![stream],
+                pending_tokens: Vec::new(),
             }),
             _ => None,
         };
+        let mut suffix = crate::suffix_draft::SuffixDrafter::from_prompt(prompt_ids);
         let mut drafted = 0usize;
         let mut accepted = 0usize;
+        let mut suffix_hits = 0usize;
         let mut runs = 0usize;
 
         let mut token = sampler.sample(&logits)?;
-        loop {
+        if let Some(s) = spec.as_mut() {
+            s.pending_tokens.push(token);
+        }
+        'decode: loop {
             out.push(token);
+            suffix.push(token);
             if !sink.on_token(token) || eos.contains(&token) || out.len() >= cfg.max_new_tokens {
                 break;
             }
             if cache.seq_len >= self.max_seq {
                 break;
             }
-            if cache.seq_len + 2 > self.max_seq {
-                spec = None;
-            }
-            let draft = match spec.as_mut() {
-                Some(spec) => {
-                    if spec.tokens.len() < spec.stream.dims()[0] {
-                        spec.tokens.push(token);
-                    }
-                    Some(crate::norm::stage("spec:draft", || no_grad(|| self.draft(spec)))?)
+            let room_seq = self.max_seq.saturating_sub(cache.seq_len);
+            let room_new = cfg.max_new_tokens.saturating_sub(out.len());
+            let max_k = room_seq.saturating_sub(1).min(room_new).min(7);
+            if let Some(s) = spec.as_ref() {
+                if s.cache.seq_len + s.pending_tokens.len() + 8 > s.cache.kv.capacity() {
+                    spec = None;
                 }
-                None => None,
+            }
+
+            let drafts: Vec<u32> = if cfg.constraint.is_none() && max_k >= 1 {
+                let (mut s_drafts, m_len) = suffix.propose(max_k.min(3));
+                // Суффикс-драфтер (бесплатный lookup по контексту) берём только при
+                // длинном совпадении (>= 6 токенов, ~93 % принятия), чтобы не платить
+                // PCIe-промахи за отклонённые токены.
+                let use_suffix = (s_drafts.len() >= 2 && m_len >= 6)
+                    || (spec.is_none() && !s_drafts.is_empty());
+                if use_suffix {
+                    if s_drafts.len() >= 3 {
+                        s_drafts.truncate(3);
+                    } else {
+                        s_drafts.truncate(1);
+                    }
+                    suffix_hits += 1;
+                    s_drafts
+                } else if let Some(spec) = spec.as_mut() {
+                    let mtp_k = max_k.min(3);
+                    let mut d = crate::norm::stage("spec:draft", || no_grad(|| self.draft_chain(spec, mtp_k)))?;
+                    if d.len() == 2 {
+                        d.truncate(1);
+                    }
+                    d
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
             };
-            let Some(draft) = draft else {
+
+            if drafts.is_empty() {
                 runs += 1;
                 logits = no_grad(|| self.model.forward_last_pos(&[token], cache, decode_pos))?;
                 token = sampler.sample(&logits)?;
                 continue;
-            };
+            }
 
-            drafted += 1;
+            let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
+            verify_tokens.push(token);
+            verify_tokens.extend_from_slice(&drafts);
+            let t_len = verify_tokens.len();
+
+            drafted += drafts.len();
             runs += 1;
-            let (hidden, stream, snap) = crate::norm::stage("spec:pair", || {
-                no_grad(|| self.model.forward_pair(&[token, draft], cache, decode_pos))
+            let (hidden, stream, snaps) = crate::norm::stage("spec:pair", || {
+                no_grad(|| self.model.forward_spec(&verify_tokens, cache, decode_pos))
             })?;
-            let next = crate::norm::stage("spec:head1", || -> Result<u32, PipelineError> {
-                let first = no_grad(|| self.model.lm_head_forward(&row(&hidden, 0)?))?;
-                Ok(sampler.sample(&first)?)
+            let logits_all = crate::norm::stage("spec:head1", || -> Result<Tensor, PipelineError> {
+                Ok(no_grad(|| self.model.lm_head_forward(&hidden))?)
             })?;
-            let spec = spec.as_mut().expect("драфт без спекуляции");
-            if next != draft {
-                crate::norm::stage("spec:restore", || cache.restore(&snap)).map_err(PipelineError::from)?;
-                spec.stream = row(&stream, 0)?;
-                spec.tokens = vec![next];
-                token = next;
+
+            let mut mismatch: Option<(usize, u32)> = None;
+            for (i, &d) in drafts.iter().enumerate() {
+                let next_i = sampler.sample(&row(&logits_all, i)?)?;
+                if next_i == d {
+                    accepted += 1;
+                    out.push(next_i);
+                    suffix.push(next_i);
+                    if !sink.on_token(next_i) || eos.contains(&next_i) || out.len() >= cfg.max_new_tokens {
+                        break 'decode;
+                    }
+                } else {
+                    mismatch = Some((i, next_i));
+                    break;
+                }
+            }
+
+            if let Some((i, next_i)) = mismatch {
+                let keep_rows = i + 1;
+                crate::norm::stage("spec:restore", || cache.restore_spec(&snaps, keep_rows))
+                    .map_err(PipelineError::from)?;
+                if let Some(spec) = spec.as_mut() {
+                    let s_keep = stream
+                        .narrow(0, 0, keep_rows)
+                        .and_then(|t| t.contiguous())
+                        .map_err(|e| PipelineError::Model(format!("spec stream: {e}")))?;
+                    let mut t_keep = Vec::with_capacity(keep_rows);
+                    t_keep.extend_from_slice(&drafts[..i]);
+                    t_keep.push(next_i);
+                    spec.push_real(s_keep, t_keep);
+                }
+                token = next_i;
                 continue;
             }
 
-            accepted += 1;
-            out.push(next);
-            if !sink.on_token(next) || eos.contains(&next) || out.len() >= cfg.max_new_tokens {
-                break;
-            }
-            token = crate::norm::stage("spec:head2", || -> Result<u32, PipelineError> {
-                let second = no_grad(|| self.model.lm_head_forward(&row(&hidden, 1)?))?;
-                Ok(sampler.sample(&second)?)
+            let bonus = crate::norm::stage("spec:head2", || -> Result<u32, PipelineError> {
+                Ok(sampler.sample(&row(&logits_all, t_len - 1)?)?)
             })?;
-            spec.stream = stream;
-            spec.tokens = vec![next, token];
+            if let Some(spec) = spec.as_mut() {
+                let mut t_keep = Vec::with_capacity(t_len);
+                t_keep.extend_from_slice(&drafts);
+                t_keep.push(bonus);
+                spec.push_real(stream, t_keep);
+            }
+            token = bonus;
         }
         let decode_ms = decode_start.elapsed().as_millis();
         if let Some((h, p, r)) = self.model.zc_stats() {
@@ -1196,7 +1347,7 @@ impl Qwen4ExpPipeline {
         self.spec_counters.add(drafted, accepted);
         if drafted > 0 {
             eprintln!(
-                "[qwen4_exp] спекуляция: принято {accepted} из {drafted} ({:.0}%), токенов за прогон {:.2}",
+                "[qwen4_exp] спекуляция: принято {accepted} из {drafted} ({:.0}%), токенов за прогон {:.2} (суффикс {suffix_hits})",
                 100.0 * accepted as f32 / drafted as f32,
                 out.len() as f32 / runs.max(1) as f32
             );
@@ -1313,6 +1464,9 @@ impl Qwen4ExpPipeline {
                 // после первого токена (на 100k+ токенов префилл идёт минутами).
                 if sink.interrupted() {
                     return Err(ModelError::Forward(synaptix_llm_common::INTERRUPTED.into()));
+                }
+                if let Some(ec) = self.model.expert_cache() {
+                    ec.refit_if_short();
                 }
                 let take = cfg.prefill_batch.min(span.end - offset);
                 let part = &prompt_ids[offset..offset + take];
@@ -1521,12 +1675,11 @@ fn zc_on() -> bool {
     std::env::var("SYN_QWEN4EXP_ZC").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
-/// Zero-copy и для экспертов NVFP4/MXFP8 (packed + scales):
-/// `SYN_QWEN4EXP_ZC_SPLIT=1`, по умолчанию выкл. Зеркало RAM тогда хранит
-/// NVFP4 в натуральной раскладке (ядра GEMV читают его напрямую), обычная
-/// подкачка перемешивает на карте.
+/// Zero-copy для экспертов с раздельными масштабами (NVFP4/MXFP8): включено
+/// по умолчанию (на Blackwell использует перемешанное зеркало + FP4 Tensor
+/// Core `gemv_indexed` + CUDA-графы).
 fn zc_split_on() -> bool {
-    std::env::var("SYN_QWEN4EXP_ZC_SPLIT").map(|v| v.trim() == "1").unwrap_or(false)
+    std::env::var("SYN_QWEN4EXP_ZC_SPLIT").map(|v| v.trim() != "0").unwrap_or(true)
 }
 
 /// Потолок старого кэша экспертов при zero-copy: он нужен только префиллу

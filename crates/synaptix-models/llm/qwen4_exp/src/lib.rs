@@ -12,6 +12,7 @@ pub mod pipeline;
 pub mod ple;
 pub mod qsa;
 pub mod seg_graph;
+pub mod suffix_draft;
 
 pub use config::{IndexerConfig, LayerType, PleConfig, Qwen4ExpConfig};
 pub use loader::{LoadError, Qwen4ExpWeights};

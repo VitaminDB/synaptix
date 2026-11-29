@@ -191,6 +191,8 @@ pub struct ZcLayer {
     /// Масштабы gate_up / down (0 — одноблобный формат).
     gu_s_bytes: usize,
     dn_s_bytes: usize,
+    /// Перемешанная раскладка NVFP4 (Blackwell FP4 Tensor Core `gemv_indexed`).
+    shuffled: bool,
     experts: usize,
     n_slots: usize,
     /// Частоты выбора на префилле — затравка следующей сборки.
@@ -242,14 +244,36 @@ impl ZcLayer {
         if !matches!(pool.device, Device::Cuda(_)) || pool.slots_per_layer().min(experts) < pool.min_slots.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);
         }
+        // Для NVFP4 на Blackwell предпочитаем перемешанное зеркало (FP4 Tensor
+        // Core `gemv_indexed` + нулевая переупаковка на префилле); иначе натуральное.
+        let mut shuffled = false;
         let mut blobs = Vec::with_capacity(experts);
-        for e in 0..experts {
-            match source.blob_addrs4(layer, e) {
-                Some(b) => blobs.push(b),
-                None => return Ok(None),
+        if dtype == DType::NVFP4 && source.blob_addrs4_shuf(layer, 0).is_some() {
+            let mut ok_all = true;
+            for e in 0..experts {
+                match source.blob_addrs4_shuf(layer, e) {
+                    Some(b) => blobs.push(b),
+                    None => {
+                        ok_all = false;
+                        break;
+                    }
+                }
+            }
+            if ok_all {
+                shuffled = true;
+            } else {
+                blobs.clear();
             }
         }
-        Self::build_from_blobs(&blobs, dtype, gu_shape, dn_shape, pool, seed_counts)
+        if !shuffled {
+            for e in 0..experts {
+                match source.blob_addrs4(layer, e) {
+                    Some(b) => blobs.push(b),
+                    None => return Ok(None),
+                }
+            }
+        }
+        Self::build_from_blobs_with(&blobs, dtype, gu_shape, dn_shape, pool, seed_counts, shuffled)
     }
 
     /// Собрать слой по готовым адресам экспертов в закреплённой RAM — для
@@ -265,6 +289,18 @@ impl ZcLayer {
         dn_shape: (usize, usize),
         pool: &ZcPool,
         seed_counts: Option<&[f32]>,
+    ) -> Result<Option<Self>, ModelError> {
+        Self::build_from_blobs_with(blobs, dtype, gu_shape, dn_shape, pool, seed_counts, false)
+    }
+
+    fn build_from_blobs_with(
+        blobs: &[ExpertBlobs],
+        dtype: DType,
+        gu_shape: (usize, usize),
+        dn_shape: (usize, usize),
+        pool: &ZcPool,
+        seed_counts: Option<&[f32]>,
+        shuffled: bool,
     ) -> Result<Option<Self>, ModelError> {
         let Device::Cuda(ord) = pool.device else { return Ok(None) };
         let experts = blobs.len();
@@ -348,6 +384,7 @@ impl ZcLayer {
             dn_bytes,
             gu_s_bytes,
             dn_s_bytes,
+            shuffled,
             experts,
             n_slots,
             seed,
@@ -391,6 +428,11 @@ impl ZcLayer {
     /// Масштабы отдельным блобом (NVFP4, MXFP8).
     pub fn split_scales(&self) -> bool {
         self.host_s.is_some()
+    }
+
+    /// Перемешанная раскладка NVFP4 (Blackwell FP4 Tensor Core `gemv_indexed`).
+    pub fn is_shuffled(&self) -> bool {
+        self.shuffled
     }
 
     /// Байт на слот (packed и масштабы обеих матриц).
@@ -478,6 +520,10 @@ impl ZcLayer {
         synaptix_core::tensor::ops::moe_zc_lru(dev, &a).map_err(zerr)?;
         drop(cp);
         let (gu, dn) = match eff_s {
+            Some((gs, ds)) if self.shuffled => (
+                ExpertTable::from_tensors_nvfp4(self.gu_shape.0, self.gu_shape.1, eff_gu, gs),
+                ExpertTable::from_tensors_nvfp4(self.dn_shape.0, self.dn_shape.1, eff_dn, ds),
+            ),
             Some((gs, ds)) => (
                 ExpertTable::from_tensors_dense(self.gu_shape.0, self.gu_shape.1, self.dtype, eff_gu, gs),
                 ExpertTable::from_tensors_dense(self.dn_shape.0, self.dn_shape.1, self.dtype, eff_dn, ds),

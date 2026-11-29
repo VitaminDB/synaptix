@@ -105,6 +105,13 @@ impl IndexerTail {
     }
 }
 
+/// Device-снимок хвоста индексатора (1.5 КБ VRAM, без синхронизации с хостом).
+pub struct IndexerDevSnap {
+    blocks: usize,
+    pending_rows: usize,
+    pending_dev: Tensor,
+}
+
 pub struct IndexerCache {
     /// Ключи, не набравшие полный блок. Живут на карте: раньше они уезжали
     /// на хост целиком, сворачивались там циклом и возвращались обратно.
@@ -115,6 +122,10 @@ pub struct IndexerCache {
     capacity: usize,
     head_dim: usize,
     ratio: usize,
+    /// Последний короткий `push_keys` (`(old_blocks, old_pending_rows, all)`):
+    /// позволяет точно откатить `pending` и `blocks` к любому `k ∈ 1..fresh`
+    /// после многотокенной спекулятивной верификации без синхронизации с хостом.
+    last_push: Option<(usize, usize, Tensor)>,
 }
 
 impl IndexerCache {
@@ -138,7 +149,49 @@ impl IndexerCache {
             capacity: capacity_blocks.max(1),
             head_dim,
             ratio,
+            last_push: None,
         })
+    }
+
+    pub fn dev_snapshot(&self) -> Result<IndexerDevSnap, ModelError> {
+        let mut pending_dev = coerr(Tensor::empty_uninit(
+            self.pending.dims().to_vec(),
+            self.pending.dtype(),
+            self.pending.device(),
+        ))?;
+        coerr(pending_dev.copy_from(&self.pending))?;
+        Ok(IndexerDevSnap {
+            blocks: self.blocks,
+            pending_rows: self.pending_rows,
+            pending_dev,
+        })
+    }
+
+    pub fn restore_dev(&mut self, snap: &IndexerDevSnap) -> Result<(), ModelError> {
+        coerr(self.pending.copy_from(&snap.pending_dev))?;
+        self.blocks = snap.blocks;
+        self.pending_rows = snap.pending_rows;
+        self.last_push = None;
+        Ok(())
+    }
+
+    /// Откатить последний короткий `push_keys` к ровно `k` принятым токенам
+    /// (`1 <= k < fresh`): восстанавливает и счётчики, и содержимое `pending`
+    /// даже если при прогоне пачки произошла свёртка блока.
+    pub fn rewind_last_push(&mut self, k: usize) -> Result<(), ModelError> {
+        let Some((old_blocks, old_pending_rows, all)) = self.last_push.take() else {
+            return Ok(());
+        };
+        let waiting = old_pending_rows + k;
+        let new_blocks = waiting / self.ratio;
+        let rest = waiting % self.ratio;
+        if rest > 0 {
+            let tail = coerr(coerr(all.narrow(1, waiting - rest, rest))?.contiguous())?;
+            coerr(self.pending.copy_rows_from(0, &tail))?;
+        }
+        self.blocks = old_blocks + new_blocks;
+        self.pending_rows = rest;
+        Ok(())
     }
 
     pub fn blocks(&self) -> usize {
@@ -219,6 +272,7 @@ impl IndexerCache {
     pub fn reset(&mut self) {
         self.pending_rows = 0;
         self.blocks = 0;
+        self.last_push = None;
     }
 
     /// Расширить буфер блоков под `max_seq` позиций (как `make_cache`),
@@ -415,6 +469,11 @@ impl QsaIndexer {
                 coerr(coerr(cache.pending.narrow(1, 0, cache.pending_rows))?.contiguous())?;
             coerr(Tensor::cat(&[&head, &keys], 1))?
         };
+        if fresh <= 16 {
+            cache.last_push = Some((cache.blocks, cache.pending_rows, all.clone()));
+        } else {
+            cache.last_push = None;
+        }
         if new_blocks == 0 {
             coerr(cache.pending.copy_rows_from(0, &all))?;
             cache.pending_rows = waiting;

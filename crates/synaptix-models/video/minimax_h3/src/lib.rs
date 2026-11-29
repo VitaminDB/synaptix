@@ -19,6 +19,7 @@ pub mod source;
 pub mod spec;
 pub mod text_encoder;
 pub mod vae;
+pub mod veda;
 
 pub use config::{AudioVaeConfig, H3Config, H3Variant, VaeConfig};
 pub use layout::{PackedLayout, SegmentKind};
