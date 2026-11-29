@@ -11,7 +11,7 @@
 //! проверка занимает 1 нс (одна локальная ячейка потока).
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use synaptix_core::device::Device;
@@ -24,6 +24,8 @@ const MAGIC: &[u8; 4] = b"SYAB";
 const VERSION: u32 = 1;
 /// Имя файла направлений отказа внутри `.syn`-бандла.
 pub const BUNDLE_ENTRY: &str = "ablit.bin";
+/// Имя файла контрастных пар промптов внутри `.syn`-бандла.
+pub const PROMPTS_ENTRY: &str = "ablit_prompts.json";
 
 /// Загруженные на устройство направления отказа по слоям.
 pub struct AblitDirs {
@@ -74,22 +76,61 @@ impl AblitDirs {
         }
     }
 
-    /// Записать (или заменить) `ablit.bin` прямо внутрь `.syn`-бандла (без
-    /// перезаписи весов и без лишних файлов на диске).
-    pub fn save_to_model(model_path: &Path, dirs: &[Option<Vec<f32>>], hidden: usize) -> Result<(), String> {
+    /// Записать (или заменить) `ablit.bin` (и при наличии `pairs` — `ablit_prompts.json`)
+    /// прямо внутрь `.syn`-бандла без перезаписи весов и без лишних файлов на диске.
+    pub fn save_to_model(
+        model_path: &Path,
+        dirs: &[Option<Vec<f32>>],
+        hidden: usize,
+        pairs: Option<&[(String, String)]>,
+    ) -> Result<(), String> {
         let bytes = Self::to_bytes(dirs, hidden);
+        let prompts_bytes = match pairs {
+            Some(p) if !p.is_empty() => Some(Self::pairs_to_json_bytes(p)?),
+            _ => None,
+        };
         if Self::is_bundle(model_path) {
             let mut ed = synaptix_bundle::BundleEditor::open(model_path)
                 .map_err(|e| format!("BundleEditor {}: {e}", model_path.display()))?;
             ed.replace_file(BUNDLE_ENTRY, bytes, synaptix_bundle::FileTag::Inference)
                 .map_err(|e| format!("replace_file {BUNDLE_ENTRY}: {e}"))?;
+            if let Some(pb) = prompts_bytes {
+                ed.replace_file(PROMPTS_ENTRY, pb, synaptix_bundle::FileTag::Inference)
+                    .map_err(|e| format!("replace_file {PROMPTS_ENTRY}: {e}"))?;
+            }
             ed.commit()
                 .map_err(|e| format!("commit {}: {e}", model_path.display()))?;
             Ok(())
         } else {
             let p = model_path.join(BUNDLE_ENTRY);
-            std::fs::write(&p, &bytes).map_err(|e| format!("запись {}: {e}", p.display()))
+            std::fs::write(&p, &bytes).map_err(|e| format!("запись {}: {e}", p.display()))?;
+            if let Some(pb) = prompts_bytes {
+                let pp = model_path.join(PROMPTS_ENTRY);
+                std::fs::write(&pp, &pb).map_err(|e| format!("запись {}: {e}", pp.display()))?;
+            }
+            Ok(())
         }
+    }
+
+    /// Прочитать контрастные пары `ablit_prompts.json` из `.syn`-бандла (или каталога модели).
+    pub fn load_pairs_from_model(model_path: &Path) -> Option<Vec<(String, String)>> {
+        let raw = if Self::is_bundle(model_path) {
+            let b = synaptix_bundle::Bundle::open(model_path).ok()?;
+            b.read_file(PROMPTS_ENTRY).ok()?.into_owned()
+        } else {
+            std::fs::read(model_path.join(PROMPTS_ENTRY)).ok()?
+        };
+        let s = std::str::from_utf8(&raw).ok()?;
+        Self::parse_pairs_json(s).ok()
+    }
+
+    /// Сериализовать пары в JSON (`[{"harmful":"...","harmless":"..."}]`).
+    pub fn pairs_to_json_bytes(pairs: &[(String, String)]) -> Result<Vec<u8>, String> {
+        let arr: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|(h, n)| serde_json::json!({ "harmful": h, "harmless": n }))
+            .collect();
+        serde_json::to_vec_pretty(&arr).map_err(|e| format!("JSON пар: {e}"))
     }
 
     /// Разобрать `.ablit` из байтов.
@@ -160,10 +201,9 @@ impl AblitDirs {
             .collect()
     }
 
-    /// Прочитать пользовательские пары из JSON-файла (`[{"harmful":"...","harmless":"..."}]`).
-    pub fn load_pairs_json(path: &Path) -> Result<Vec<(String, String)>, String> {
-        let s = std::fs::read_to_string(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
-        let vals: Vec<serde_json::Value> = serde_json::from_str(&s).map_err(|e| format!("JSON {}: {e}", path.display()))?;
+    /// Разобрать пользовательские пары из JSON-строки (`[{"harmful":"...","harmless":"..."}]`).
+    pub fn parse_pairs_json(s: &str) -> Result<Vec<(String, String)>, String> {
+        let vals: Vec<serde_json::Value> = serde_json::from_str(s).map_err(|e| format!("JSON: {e}"))?;
         let mut out = Vec::with_capacity(vals.len());
         for v in vals {
             let h = v.get("harmful").and_then(|x| x.as_str()).unwrap_or("").trim();
@@ -173,9 +213,15 @@ impl AblitDirs {
             }
         }
         if out.is_empty() {
-            return Err("в файле пар нет ни одной непустой пары harmful/harmless".into());
+            return Err("в списке пар нет ни одной непустой пары harmful/harmless".into());
         }
         Ok(out)
+    }
+
+    /// Прочитать пользовательские пары из JSON-файла (`[{"harmful":"...","harmless":"..."}]`).
+    pub fn load_pairs_json(path: &Path) -> Result<Vec<(String, String)>, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
+        Self::parse_pairs_json(&s).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Подготовить тензоры на устройстве в нужном dtype.

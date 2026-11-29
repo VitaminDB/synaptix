@@ -1547,7 +1547,8 @@ impl Llm {
         let pairs: &[(String, String)] = match custom_pairs {
             Some(p) if !p.is_empty() => p,
             _ => {
-                owned = AblitDirs::default_pairs();
+                owned = AblitDirs::load_pairs_from_model(&self.model_path)
+                    .unwrap_or_else(AblitDirs::default_pairs);
                 &owned
             }
         };
@@ -1590,7 +1591,7 @@ impl Llm {
         if hidden == 0 || dirs.is_empty() {
             return Err(LlmError("abliterate: модель не вернула скрытых состояний слоёв".into()));
         }
-        AblitDirs::save_to_model(&self.model_path, &dirs, hidden).map_err(LlmError)?;
+        AblitDirs::save_to_model(&self.model_path, &dirs, hidden, Some(pairs)).map_err(LlmError)?;
         let active_n = dirs.iter().filter(|d| d.is_some()).count();
         eprintln!(
             "[ablit] записано {BUNDLE_ENTRY} внутрь {} ({active_n}/{} слоёв, H={hidden}, {} пар, за {:.1} с)",
