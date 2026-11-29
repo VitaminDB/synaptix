@@ -1,6 +1,8 @@
 //! Модель GPT-OSS (`GptOssForCausalLM`): GQA с синками и SWA/Full, YaRN RoPE,
-//! MoE 128/4 в нативном MXFP4 с zero-copy декодом (`ZcLayer`) и групповым префиллом.
+//! MoE 128/4 в нативном MXFP4 с zero-copy декодом (`ZcLayer`), полным CUDA-графом
+//! шага декода (все 36 слоёв в одном графе) и GPU-префиллом без D2H-копий.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use synaptix_core::device::Device;
@@ -10,11 +12,10 @@ use synaptix_core::tensor::Tensor;
 use synaptix_llm_common::ablit::AblitDirs;
 use synaptix_llm_common::config::Activation;
 use synaptix_llm_common::moe::ExpertSource;
-use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool};
+use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool, ZC_GENERATION};
 use synaptix_llm_common::rope_scaling;
 use synaptix_llm_common::ModelError;
 use synaptix_ops::norm::rms_norm::rms_norm;
-use synaptix_ops::pos::rope::{apply_rope_with_cossin, RopeLayout};
 
 use crate::config::GptOssConfig;
 use crate::kern::{self, fe, R};
@@ -23,15 +24,17 @@ use crate::loader::GptOssWeights;
 const ACT: DType = DType::BF16;
 
 struct Linear {
-    w: Tensor,       // [out, in] BF16
-    b: Option<Tensor>, // [out] BF16
+    w: Tensor,         // [out, in] BF16 (без транспонирования — используется x.linear(&w))
+    b: Option<Tensor>, // [1, out] BF16
 }
 
 impl Linear {
     fn load(w: &GptOssWeights, prefix: &str, bias: bool, dev: Device) -> R<Self> {
         let weight = w.tensor(&format!("{prefix}.weight"), dev, ACT)?;
         let b = if bias {
-            Some(w.tensor(&format!("{prefix}.bias"), dev, ACT)?)
+            let t = w.tensor(&format!("{prefix}.bias"), dev, ACT)?;
+            let out = t.dims()[0];
+            Some(t.reshape(vec![1, out]).map_err(fe)?)
         } else {
             None
         };
@@ -39,14 +42,9 @@ impl Linear {
     }
 
     fn forward(&self, x: &Tensor) -> R<Tensor> {
-        // x: [T, in] BF16, w: [out, in] BF16 -> [T, out] BF16
-        let wt = self.w.transpose(0, 1).map_err(fe)?;
-        let y = x.matmul(&wt).map_err(fe)?;
+        let y = x.linear(&self.w).map_err(fe)?;
         match &self.b {
-            Some(b) => {
-                let b2 = b.reshape(vec![1, b.dims()[0]]).map_err(fe)?;
-                y.broadcast_add(&b2).map_err(fe)
-            }
+            Some(b) => y.broadcast_add(b).map_err(fe),
             None => Ok(y),
         }
     }
@@ -63,20 +61,32 @@ struct Attn {
 
 struct MoeLayer {
     layer_idx: usize,
-    router_w: Tensor,      // [E, H] F32
-    router_b: Tensor,      // [E] F32
-    gate_up_bias: Tensor,  // [E, 2*I] BF16 (раскладка [gate | up])
-    down_bias: Tensor,     // [E, H] BF16
+    router_w: Tensor,     // [E, H] F32 (через linear)
+    router_b: Tensor,     // [E] F32
+    gate_up_bias: Tensor, // [E, 2*I] BF16 (раскладка [gate | up])
+    down_bias: Tensor,    // [E, H] BF16
     zc: Mutex<Option<ZcLayer>>,
-    /// Счётчики обращений к экспертам на префилле (для затравки VRAM-слотов).
     counts: Mutex<Vec<f32>>,
 }
 
 struct Layer {
-    input_norm: Tensor,    // [H] BF16
-    post_norm: Tensor,     // [H] BF16
+    input_norm: Tensor, // [H] BF16
+    post_norm: Tensor,  // [H] BF16
     attn: Attn,
     moe: MoeLayer,
+}
+
+/// Обёртка `CudaGraph` для хранения в `ModelCache` (`Send + Sync`, доступ только через `&mut`).
+struct GraphHandle(Arc<cudarc::driver::CudaGraph>);
+unsafe impl Send for GraphHandle {}
+unsafe impl Sync for GraphHandle {}
+
+struct DecodeGraph {
+    graph: GraphHandle,
+    tok_buf: Tensor,    // [1] U32
+    pos_buf: Tensor,    // [1] I32
+    logits_buf: Tensor, // [1, V] F32
+    stamp: (u64, usize, u64),
 }
 
 pub struct LayerCache {
@@ -85,10 +95,19 @@ pub struct LayerCache {
     pub cap: usize,
 }
 
+const DECODE_SPLIT_K: usize = 32;
+
 pub struct ModelCache {
     pub layers: Vec<LayerCache>,
     pub max_seq: usize,
     pub ids: Vec<u32>,
+    split_m: Tensor, // [NH, DECODE_SPLIT_K] F32
+    split_l: Tensor, // [NH, DECODE_SPLIT_K] F32
+    split_o: Tensor, // [NH, DECODE_SPLIT_K, 64] F32
+    decode_graph: Option<DecodeGraph>,
+    warm_steps: u32,
+    graph_failed: bool,
+    pub graph_launches: u64,
 }
 
 impl ModelCache {
@@ -104,7 +123,21 @@ impl ModelCache {
             let v = kern::zeros(vec![cap, cfg.num_key_value_heads, cfg.head_dim], ACT, dev)?;
             layers.push(LayerCache { k, v, cap });
         }
-        Ok(Self { layers, max_seq, ids: Vec::new() })
+        let split_m = kern::zeros(vec![cfg.num_attention_heads, DECODE_SPLIT_K], DType::F32, dev)?;
+        let split_l = kern::zeros(vec![cfg.num_attention_heads, DECODE_SPLIT_K], DType::F32, dev)?;
+        let split_o = kern::zeros(vec![cfg.num_attention_heads, DECODE_SPLIT_K, cfg.head_dim], DType::F32, dev)?;
+        Ok(Self {
+            layers,
+            max_seq,
+            ids: Vec::new(),
+            split_m,
+            split_l,
+            split_o,
+            decode_graph: None,
+            warm_steps: 0,
+            graph_failed: false,
+            graph_launches: 0,
+        })
     }
 
     pub fn seq_len(&self) -> usize {
@@ -115,6 +148,10 @@ impl ModelCache {
         self.ids.truncate(len);
     }
 
+    pub fn has_decode_graph(&self) -> bool {
+        self.decode_graph.is_some()
+    }
+
     pub fn device_bytes(&self) -> usize {
         self.layers
             .iter()
@@ -123,24 +160,58 @@ impl ModelCache {
     }
 
     pub fn move_to(&mut self, dev: Device) -> R<Device> {
+        self.decode_graph = None;
+        self.warm_steps = 0;
+        self.graph_failed = false;
         let prev = self.layers.first().map(|c| c.k.device()).unwrap_or(Device::Cpu);
         for c in &mut self.layers {
             c.k = c.k.to_device(dev).map_err(fe)?;
             c.v = c.v.to_device(dev).map_err(fe)?;
         }
+        self.split_m = self.split_m.to_device(dev).map_err(fe)?;
+        self.split_l = self.split_l.to_device(dev).map_err(fe)?;
+        self.split_o = self.split_o.to_device(dev).map_err(fe)?;
         Ok(prev)
     }
+}
+
+fn copy_d2d(dst: &Tensor, src: &Tensor) -> R<()> {
+    let src_c = kern::contig(src)?;
+    let (d, dl) = dst.cuda_region().map_err(fe)?;
+    let (s, sl) = src_c.cuda_region().map_err(fe)?;
+    if dl != sl {
+        return Err(ModelError::Shape(format!("copy_d2d: {dl} != {sl}")));
+    }
+    if d == s {
+        return Ok(());
+    }
+    let Device::Cuda(ord) = dst.device() else {
+        return Err(ModelError::Forward("copy_d2d: не CUDA".into()));
+    };
+    let ds = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
+    synaptix_core::device::cuda::dtod_into_region(&ds, d, s, dl).map_err(fe)
+}
+
+fn upload_u32_fixed(dst: &Tensor, val: u32) -> R<()> {
+    let tmp = Tensor::from_slice(&[val], &[1], dst.device()).map_err(fe)?;
+    copy_d2d(dst, &tmp)
+}
+
+fn upload_i32_fixed(dst: &Tensor, val: i32) -> R<()> {
+    let tmp = Tensor::from_slice(&[val], &[1], dst.device()).map_err(fe)?;
+    copy_d2d(dst, &tmp)
 }
 
 pub struct GptOssModel {
     pub config: GptOssConfig,
     pub device: Device,
-    embed: Tensor,  // [V, H] BF16
+    embed: Tensor,     // [V, H] BF16
     layers: Vec<Layer>,
-    norm: Tensor,   // [H] BF16
-    lm_head: Tensor, // [V, H] BF16
+    norm: Tensor,      // [H] BF16
+    lm_head: Tensor,   // [V, H] BF16
     cos_table: Tensor, // [max_pos, 32] F32
     sin_table: Tensor, // [max_pos, 32] F32
+    rep_ids_1: Tensor, // [K] U32 = [0, 0, ..., 0] (для decode без аллокации)
     expert_source: Arc<dyn ExpertSource>,
     zc_pool: Option<Arc<ZcPool>>,
     ablit: Mutex<Option<Arc<AblitDirs>>>,
@@ -226,6 +297,7 @@ impl GptOssModel {
         }
         let cos_table = Tensor::from_slice(&cos_v, &[rope_len, half], device).map_err(fe)?;
         let sin_table = Tensor::from_slice(&sin_v, &[rope_len, half], device).map_err(fe)?;
+        let rep_ids_1 = Tensor::from_slice(&vec![0u32; cfg.num_experts_per_tok], &[cfg.num_experts_per_tok], device).map_err(fe)?;
 
         Ok(Self {
             config: cfg,
@@ -236,6 +308,7 @@ impl GptOssModel {
             lm_head,
             cos_table,
             sin_table,
+            rep_ids_1,
             expert_source,
             zc_pool,
             ablit: Mutex::new(None),
@@ -246,14 +319,12 @@ impl GptOssModel {
         *self.ablit.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
     }
 
-    /// Сбросить VRAM-слоты zero-copy (например при парковке или смене бюджета).
     pub fn drop_zc_layers(&self) {
         for l in &self.layers {
             *l.moe.zc.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 
-    /// Сколько слоёв сейчас работают на zero-copy (`ZcLayer`).
     pub fn zc_active_layers(&self) -> usize {
         self.layers
             .iter()
@@ -261,7 +332,6 @@ impl GptOssModel {
             .count()
     }
 
-    /// Попробовать поднять zero-copy слой для всех слоёв, если зеркало уже готово.
     fn ensure_zc(&self, moe: &MoeLayer) -> R<bool> {
         let Some(pool) = &self.zc_pool else { return Ok(false) };
         let mut guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,7 +363,8 @@ impl GptOssModel {
     }
 
     /// Прогон последовательности токенов `ids` начиная с позиции `p0`.
-    /// Возвращает логиты последнего токена `[1, V]` (F32) или всех токенов, если `all_logits`.
+    /// Для `ids.len() == 1` на CUDA при готовых слоях zero-copy использует
+    /// полный CUDA-граф всех 36 слоёв.
     pub fn forward(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, all_logits: bool) -> R<Tensor> {
         let t = ids.len();
         if t == 0 {
@@ -302,14 +373,112 @@ impl GptOssModel {
         if p0 + t > cache.max_seq {
             return Err(ModelError::Forward(format!("gpt_oss: контекст {} > ёмкости {}", p0 + t, cache.max_seq)));
         }
+
+        // Быстрый путь: один токен декода → полный CUDA-граф всех 36 слоёв.
+        if t == 1 && !all_logits {
+            if let Device::Cuda(ord) = self.device {
+                if let Some(logits) = self.try_decode_graph(ord, ids[0], p0, cache)? {
+                    cache.ids.truncate(p0);
+                    cache.ids.push(ids[0]);
+                    return Ok(logits);
+                }
+            }
+        }
+
         let dev = self.device;
         let ids_t = Tensor::from_slice(ids, &[t], dev).map_err(fe)?;
-        let mut x = self.embed.index_select(0, &ids_t).map_err(fe)?; // [T, H] BF16
-
         let pos_v: Vec<i32> = (p0..p0 + t).map(|p| p as i32).collect();
         let pos_t = Tensor::from_slice(&pos_v, &[t], dev).map_err(fe)?;
-        let cos = self.cos_table.narrow(0, p0, t).map_err(fe)?.contiguous().map_err(fe)?;
-        let sin = self.sin_table.narrow(0, p0, t).map_err(fe)?.contiguous().map_err(fe)?;
+        let logits = self.forward_core(&ids_t, &pos_t, t, cache, all_logits)?;
+
+        cache.ids.truncate(p0);
+        cache.ids.extend_from_slice(ids);
+        Ok(logits)
+    }
+
+    fn try_decode_graph(&self, ord: usize, tok_id: u32, p0: usize, cache: &mut ModelCache) -> R<Option<Tensor>> {
+        if cache.graph_failed {
+            return Ok(None);
+        }
+        // Все 36 слоёв должны быть на zero-copy, иначе внутри шага есть D2H-синхронизация.
+        if self.zc_active_layers() != self.layers.len() {
+            return Ok(None);
+        }
+        let ablit_ptr = self
+            .ablit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| Arc::as_ptr(a) as usize)
+            .unwrap_or(0);
+        let kv0 = cache.layers.first().and_then(|c| c.k.device_address()).unwrap_or(0);
+        let stamp = (ZC_GENERATION.load(Ordering::Acquire), ablit_ptr, kv0);
+
+        if let Some(dg) = &cache.decode_graph {
+            if dg.stamp == stamp {
+                upload_u32_fixed(&dg.tok_buf, tok_id)?;
+                upload_i32_fixed(&dg.pos_buf, p0 as i32)?;
+                dg.graph.0.launch().map_err(|e| ModelError::Forward(format!("gpt_oss graph launch: {e:?}")))?;
+                cache.graph_launches += 1;
+                return Ok(Some(dg.logits_buf.clone()));
+            }
+            cache.decode_graph = None;
+            cache.warm_steps = 0;
+        }
+
+        // Один прогревочный шаг на готовых слоях zero-copy перед захватом графа.
+        if cache.warm_steps < 1 {
+            cache.warm_steps += 1;
+            return Ok(None);
+        }
+
+        let dev = self.device;
+        let tok_buf = Tensor::from_slice(&[tok_id], &[1], dev).map_err(fe)?;
+        let pos_buf = Tensor::from_slice(&[p0 as i32], &[1], dev).map_err(fe)?;
+        let logits_buf = kern::empty(vec![1, self.config.vocab_size], DType::F32, dev)?;
+
+        let stream = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
+        let mut cap = synaptix_infer::graph_capture::GraphCapturer::new(0);
+        let mut cap_err: Option<ModelError> = None;
+        let res = cap.capture_with(&stream, |_| {
+            let out = self.forward_core(&tok_buf, &pos_buf, 1, cache, false).and_then(|lg| copy_d2d(&logits_buf, &lg));
+            if let Err(e) = out {
+                let msg = e.to_string();
+                cap_err = Some(e);
+                return Err(synaptix_infer::InferError::Other(msg));
+            }
+            Ok(())
+        });
+
+        match (res, cap_err) {
+            (Ok(g), None) => {
+                // Захват не исполняет ядра — запускаем граф для текущего токена.
+                g.launch().map_err(|e| ModelError::Forward(format!("gpt_oss graph launch: {e:?}")))?;
+                cache.graph_launches += 1;
+                cache.decode_graph = Some(DecodeGraph {
+                    graph: GraphHandle(g),
+                    tok_buf,
+                    pos_buf,
+                    logits_buf: logits_buf.clone(),
+                    stamp,
+                });
+                Ok(Some(logits_buf))
+            }
+            (Err(e), _) => {
+                eprintln!("[gpt_oss] захват CUDA-графа не удался ({e}) — работаю без графа");
+                cache.graph_failed = true;
+                Ok(None)
+            }
+            (_, Some(e)) => {
+                eprintln!("[gpt_oss] захват CUDA-графа не удался ({e}) — работаю без графа");
+                cache.graph_failed = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn forward_core(&self, ids_t: &Tensor, pos_t: &Tensor, t: usize, cache: &ModelCache, all_logits: bool) -> R<Tensor> {
+        let mut x = kern::gather_u16(&self.embed, ids_t)?; // [T, H] BF16 (graph-safe, без D2H)
         let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
         let nh = self.config.num_attention_heads;
         let nkv = self.config.num_key_value_heads;
@@ -317,24 +486,38 @@ impl GptOssModel {
         let ablit = self.ablit.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         for (l, layer) in self.layers.iter().enumerate() {
-            // 1. Attention block
+            // 1. Attention block (без транспонирования весов и без лишних копий RoPE!)
             let hn = rms_norm(&x, &layer.input_norm, self.config.rms_norm_eps).map_err(fe)?;
             let q = layer.attn.q_proj.forward(&hn)?; // [T, NH*64]
             let k = layer.attn.k_proj.forward(&hn)?; // [T, NKV*64]
             let v = layer.attn.v_proj.forward(&hn)?; // [T, NKV*64]
 
-            // [T, NH, 64] -> [1, NH, T, 64] для apply_rope_with_cossin -> [T, NH, 64]
-            let q4 = q.reshape(vec![t, nh, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?.reshape(vec![1, nh, t, hd]).map_err(fe)?;
-            let k4 = k.reshape(vec![t, nkv, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?.reshape(vec![1, nkv, t, hd]).map_err(fe)?;
-            let q_rot = apply_rope_with_cossin(&q4, &cos, &sin, RopeLayout::Split).map_err(fe)?;
-            let k_rot = apply_rope_with_cossin(&k4, &cos, &sin, RopeLayout::Split).map_err(fe)?;
-            let q_tnh = q_rot.reshape(vec![nh, t, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?;
-            let k_tnh = k_rot.reshape(vec![nkv, t, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?;
-            let v_tnh = v.reshape(vec![t, nkv, hd]).map_err(fe)?.contiguous().map_err(fe)?;
+            let q_tnh = q.reshape(vec![t, nh, hd]).map_err(fe)?;
+            let k_tnh = k.reshape(vec![t, nkv, hd]).map_err(fe)?;
+            let v_tnh = v.reshape(vec![t, nkv, hd]).map_err(fe)?;
+
+            kern::rope_pos(&q_tnh, &self.cos_table, &self.sin_table, pos_t)?;
+            kern::rope_pos(&k_tnh, &self.cos_table, &self.sin_table, pos_t)?;
 
             let lc = &cache.layers[l];
-            kern::kv_put(&k_tnh, &v_tnh, &lc.k, &lc.v, &pos_t)?;
-            let attn_out = kern::gqa_attn(&q_tnh, &lc.k, &lc.v, &layer.attn.sinks, &pos_t, nh, nkv, layer.attn.window, scale)?;
+            kern::kv_put(&k_tnh, &v_tnh, &lc.k, &lc.v, pos_t)?;
+            let attn_out = if t == 1 && layer.attn.window == 0 && nh / nkv <= 8 {
+                kern::gqa_decode_splitk(
+                    &q_tnh,
+                    &lc.k,
+                    &lc.v,
+                    &layer.attn.sinks,
+                    pos_t,
+                    &cache.split_m,
+                    &cache.split_l,
+                    &cache.split_o,
+                    nh,
+                    nkv,
+                    scale,
+                )?
+            } else {
+                kern::gqa_attn(&q_tnh, &lc.k, &lc.v, &layer.attn.sinks, pos_t, nh, nkv, layer.attn.window, scale)?
+            };
             let attn_flat = attn_out.reshape(vec![t, nh * hd]).map_err(fe)?;
             let o = layer.attn.o_proj.forward(&attn_flat)?;
             x = x.add(&o).map_err(fe)?;
@@ -349,18 +532,13 @@ impl GptOssModel {
             }
         }
 
-        // Обновить историю токенов в кэше
-        cache.ids.truncate(p0);
-        cache.ids.extend_from_slice(ids);
-
         let h_out = if all_logits || t == 1 {
             x
         } else {
             x.narrow(0, t - 1, 1).map_err(fe)?.contiguous().map_err(fe)?
         };
         let h_norm = rms_norm(&h_out, &self.norm, self.config.rms_norm_eps).map_err(fe)?;
-        let wt = self.lm_head.transpose(0, 1).map_err(fe)?;
-        let logits = h_norm.matmul(&wt).map_err(fe)?;
+        let logits = h_norm.linear(&self.lm_head).map_err(fe)?;
         kern::to(&logits, DType::F32)
     }
 
@@ -369,23 +547,25 @@ impl GptOssModel {
         let h = self.config.hidden_size;
         let k = self.config.num_experts_per_tok;
 
-        // Роутер в F32: [T, H] @ [H, E] + bias -> top-k -> softmax
+        // Роутер в F32 без транспонирования веса: x @ W^T + b -> top-k -> softmax
         let hn_f32 = kern::to(hn, DType::F32)?;
-        let r_wt = moe.router_w.transpose(0, 1).map_err(fe)?;
-        let logits = hn_f32.matmul(&r_wt).map_err(fe)?;
+        let logits = hn_f32.linear(&moe.router_w).map_err(fe)?;
         let (idx_gpu, w_gpu) = kern::router_topk(&logits, &moe.router_b, k)?;
 
-        // Быстрый zero-copy путь для декода (T <= 4): 0 синхронизаций с хостом!
+        // Быстрый zero-copy путь для декода (T <= 4): 0 синхронизаций с хостом, пригоден для CUDA-графа!
         if t <= 4 && self.ensure_zc(moe)? {
             let pool = self.zc_pool.as_ref().unwrap();
             let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
             let zc = guard.as_ref().unwrap();
             let (gu_t, dn_t, iota) = zc.stage(pool, &idx_gpu)?;
-            // Повторить входные строки по K копий на токен в F16 (gemv_mxfp4_indexed ест F16)
             let x_f16 = kern::to(hn, DType::F16)?;
-            let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
-            let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
-            let x_rows = x_f16.index_select(0, &rep_t).map_err(fe)?;
+            let x_rows = if t == 1 {
+                kern::gather_u16(&x_f16, &self.rep_ids_1)?
+            } else {
+                let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
+                let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
+                kern::gather_u16(&x_f16, &rep_t)?
+            };
             let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, true).map_err(fe)?; // [T*K, 2*I] F16
             let act = kern::bias_swiglu_oai(
                 &gu,
@@ -398,9 +578,7 @@ impl GptOssModel {
             return kern::down_bias_weighted_sum(&dn, &moe.down_bias, &idx_gpu, &w_gpu, t, k);
         }
 
-        // Групповой префилл / фолбэк (T > 4 или нет ZcLayer):
-        // Группируем пары (tok, slot) по эксперту e, считаем каждый активный эксперт
-        // матричным умножением на карте, и собираем взвешенную сумму.
+        // Групповой префилл на GPU (без D2H-копий весов/активаций!):
         let idx_host: Vec<u32> = idx_gpu.to_vec1::<u32>().map_err(fe)?;
         let w_host: Vec<f32> = w_gpu.to_vec1::<f32>().map_err(fe)?;
         let e_n = self.config.num_local_experts;
@@ -418,7 +596,7 @@ impl GptOssModel {
         }
 
         let dev = self.device;
-        let mut acc_host = vec![0.0f32; t * h];
+        let acc = kern::zeros(vec![t, h], DType::F32, dev)?;
 
         for (e, pairs) in buckets.iter().enumerate() {
             if pairs.is_empty() {
@@ -432,7 +610,7 @@ impl GptOssModel {
 
             let (gu_w, dn_w) = self.expert_source.fetch(moe.layer_idx, e, dev)?;
 
-            let gu = gu_w.forward(&x_e).map_err(fe)?; // [n, 2*I] BF16/F16
+            let gu = gu_w.forward(&x_e).map_err(fe)?;
             let gu_bf = kern::to(&gu, ACT)?;
             let e_ids = Tensor::from_slice(&vec![e as u32; n], &[n], dev).map_err(fe)?;
             let act = kern::bias_swiglu_oai(
@@ -442,23 +620,15 @@ impl GptOssModel {
                 Activation::SWIGLU_OAI_ALPHA,
                 self.config.swiglu_limit,
             )?;
-            let dn = dn_w.forward(&act).map_err(fe)?; // [n, H]
+            let dn = dn_w.forward(&act).map_err(fe)?;
             let dn_f32 = kern::to(&dn, DType::F32)?;
             let db = moe.down_bias.narrow(0, e, 1).map_err(fe)?;
             let db_f32 = kern::to(&db, DType::F32)?;
             let dn_b = dn_f32.broadcast_add(&db_f32).map_err(fe)?;
             let w_t = Tensor::from_slice(&wts, &[n, 1], dev).map_err(fe)?;
             let weighted = dn_b.broadcast_mul(&w_t).map_err(fe)?; // [n, H] F32
-            let w_vec: Vec<f32> = weighted.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(fe)?;
-            for (row_i, &(tok, _)) in pairs.iter().enumerate() {
-                let src = &w_vec[row_i * h..(row_i + 1) * h];
-                let dst = &mut acc_host[tok * h..(tok + 1) * h];
-                for j in 0..h {
-                    dst[j] += src[j];
-                }
-            }
+            kern::scatter_add(&acc, &weighted, &tok_t)?;
         }
-        let acc = Tensor::from_slice(&acc_host, &[t, h], dev).map_err(fe)?;
         kern::to(&acc, ACT)
     }
 }

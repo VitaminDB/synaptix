@@ -12,7 +12,7 @@ use crate::kernels::compile::{compile_module, load_fn};
 
 const NAMES: &[&str] = &[
     "hy4_hc_pre", "hy4_hc_post", "hy4_rms", "hy4_rope", "hy4_mla_attn", "hy4_cache_put", "hy4_idx_pool", "hy4_idx_score", "hy4_engram_gate", "hy4_gate_mul", "hy4_head_gemv", "ltx_na_prep", "ltx_na3d",
-    "gpt_oss_kv_put", "gpt_oss_gqa_attn", "gpt_oss_router_topk", "gpt_oss_bias_swiglu_oai", "gpt_oss_down_bias_weighted_sum",
+    "gpt_oss_kv_put", "gpt_oss_gqa_attn", "gpt_oss_gqa_prefill", "gpt_oss_gqa_splitk", "gpt_oss_gqa_reduce", "gpt_oss_rope_pos", "gpt_oss_scatter_add", "gpt_oss_gather_u16", "gpt_oss_router_topk", "gpt_oss_bias_swiglu_oai", "gpt_oss_down_bias_weighted_sum",
 ];
 
 pub struct Hy4Kernels {

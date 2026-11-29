@@ -59,6 +59,7 @@ pub fn kv_put(k: &Tensor, v: &Tensor, k_cache: &Tensor, v_cache: &Tensor, pos: &
 }
 
 /// GQA внимание (`head_dim = 64`) с online-softmax, окном (`window == 0` — full) и синками `sinks [NH]` (F32).
+/// Для префилла (`t > 4` и `nh / nkv <= 8`) использует `gpt_oss_gqa_prefill` (тайлинг K/V в shared memory, в 8× меньше трафика).
 pub fn gqa_attn(
     q: &Tensor,
     k_cache: &Tensor,
@@ -87,7 +88,110 @@ pub fn gqa_attn(
     a.u[3] = cap as u32;
     a.u[4] = window as u32;
     a.f[0] = scale;
-    launch(dev, "gpt_oss_gqa_attn", &a, (t as u32, nh as u32, 1), 128)?;
+    if t > 4 {
+        let bx = (t as u32).div_ceil(64);
+        launch(dev, "gpt_oss_gqa_prefill", &a, (bx, nh as u32, 1), 128)?;
+    } else {
+        launch(dev, "gpt_oss_gqa_attn", &a, (t as u32, nh as u32, 1), 128)?;
+    }
+    Ok(out)
+}
+
+/// Split-K GQA FlashDecoding для `T=1` full-attention (`window == 0`, `nh / nkv <= 8`).
+/// 8 Q-голов делят 1 KV-голову в shared memory (в 8× меньше трафика) + `S` сплитов по KV.
+/// Пригодно для захвата в CUDA-граф (без D2H и без аллокаций скратча).
+pub fn gqa_decode_splitk(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    sinks: &Tensor,
+    pos: &Tensor,
+    part_m: &Tensor,
+    part_l: &Tensor,
+    part_o: &Tensor,
+    nh: usize,
+    nkv: usize,
+    scale: f32,
+) -> R<Tensor> {
+    let cap = k_cache.dims()[0];
+    let splits = part_m.dims()[1];
+    let dev = q.device();
+    let out = empty(vec![1, nh, 64], DType::BF16, dev)?;
+
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(q)?;
+    a.a[1] = addr(k_cache)?;
+    a.a[2] = addr(v_cache)?;
+    a.a[3] = addr(pos)?;
+    a.a[4] = addr(part_m)?;
+    a.a[5] = addr(part_l)?;
+    a.a[6] = addr(part_o)?;
+    a.u[0] = splits as u32;
+    a.u[1] = nh as u32;
+    a.u[2] = nkv as u32;
+    a.u[3] = cap as u32;
+    a.f[0] = scale;
+    launch(dev, "gpt_oss_gqa_splitk", &a, (splits as u32, nkv as u32, 1), 256)?;
+
+    let mut r = Ink2Launch::default();
+    r.a[0] = addr(part_m)?;
+    r.a[1] = addr(part_l)?;
+    r.a[2] = addr(part_o)?;
+    r.a[3] = addr(sinks)?;
+    r.a[4] = addr(&out)?;
+    r.u[0] = splits as u32;
+    launch(dev, "gpt_oss_gqa_reduce", &r, (nh as u32, 1, 1), 32)?;
+    Ok(out)
+}
+
+/// In-place NeoX RoPE на `x [T, H, 64]` (BF16) по GPU-позициям `pos [T]` (I32).
+pub fn rope_pos(x: &Tensor, cos_table: &Tensor, sin_table: &Tensor, pos: &Tensor) -> R<()> {
+    let t = x.dims()[0];
+    let h = x.dims()[1];
+    let dev = x.device();
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(x)?;
+    a.a[1] = addr(cos_table)?;
+    a.a[2] = addr(sin_table)?;
+    a.a[3] = addr(pos)?;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    let by = (h as u32).div_ceil(8);
+    launch(dev, "gpt_oss_rope_pos", &a, (t as u32, by, 1), 256)
+}
+
+/// GPU scatter-add: `acc[tok_ids[n], :] += vals[n, :]` (F32).
+pub fn scatter_add(acc: &Tensor, vals: &Tensor, tok_ids: &Tensor) -> R<()> {
+    let n = vals.dims()[0];
+    let h = vals.dims()[1];
+    let dev = acc.device();
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(acc)?;
+    a.a[1] = addr(vals)?;
+    a.a[2] = addr(tok_ids)?;
+    a.u[0] = n as u32;
+    a.u[1] = h as u32;
+    let by = (h as u32).div_ceil(256);
+    launch(dev, "gpt_oss_scatter_add", &a, (n as u32, by, 1), 256)
+}
+
+/// Graph-safe gather строк из таблицы `[V, H]` (BF16 или F16) по `ids [T]` (U32) без D2H.
+pub fn gather_u16(table: &Tensor, ids: &Tensor) -> R<Tensor> {
+    let v = table.dims()[0];
+    let h = table.dims()[1];
+    let t = ids.dims()[0];
+    let dt = table.dtype();
+    let dev = table.device();
+    let out = empty(vec![t, h], dt, dev)?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(table)?;
+    a.a[1] = addr(ids)?;
+    a.a[2] = addr(&out)?;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = v as u32;
+    let by = (h as u32).div_ceil(256);
+    launch(dev, "gpt_oss_gather_u16", &a, (t as u32, by, 1), 256)?;
     Ok(out)
 }
 

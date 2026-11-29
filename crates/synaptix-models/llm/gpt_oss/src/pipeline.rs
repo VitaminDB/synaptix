@@ -19,7 +19,7 @@ use crate::config::GptOssConfig;
 use crate::loader::{GptOssWeights, LoadError};
 use crate::model::{GptOssModel, ModelCache};
 
-const PREFILL_CHUNK: usize = 512;
+const PREFILL_CHUNK: usize = 8192;
 const VRAM_RESERVE_BYTES: usize = 3 << 30;
 
 #[derive(Debug, thiserror::Error)]
