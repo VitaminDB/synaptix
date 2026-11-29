@@ -113,6 +113,7 @@ pub enum LlmArch {
     Inkling2,
     Hy4Flash,
     GptOss,
+    Ling32,
 }
 
 /// `qwen3_next`/`qwen3_5`/`qwen3_6`/`qwen3_5_moe`/`minicpmv4_7` → гибрид
@@ -139,6 +140,7 @@ pub fn detect_llm_arch(path: &Path) -> Result<LlmArch, String> {
         "inkling2_loop" | "inkling2_loop_text" | "inkling2" => LlmArch::Inkling2,
         "hy_v4_flash" | "hy_v4_flash_text" => LlmArch::Hy4Flash,
         "gpt_oss" => LlmArch::GptOss,
+        "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" => LlmArch::Ling32,
         _ if has_moe_experts(path) => {
             return Err(format!(
                 "{key}: MoE-вариант этой архитектуры движок пока не исполняет (плотный Qwen3-путь не знает экспертов)"

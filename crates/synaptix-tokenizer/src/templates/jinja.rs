@@ -168,6 +168,45 @@ mod tests {
     }
 
     #[test]
+    fn ling32_real_template_with_tools() {
+        let path = "/home/master/Storage/Нейросети/Модели/_hf/Ling-3.2-air/chat_template.jinja";
+        let Ok(src) = std::fs::read_to_string(path) else { return };
+        let env = JinjaEnv::new();
+        let msgs = serde_json::json!([
+            {"role": "system", "content": "You are a helpful director."},
+            {"role": "user", "content": "Create a 3D movie."},
+            {"role": "assistant", "content": "Checking.", "reasoning_content": "Let me read the doc.", "tool_calls": [{"type": "function", "function": {"name": "read_doc", "arguments": {"name": "00_orig"}}}]},
+            {"role": "tool", "content": "Script text"},
+            {"role": "user", "content": "Continue."}
+        ]);
+        let tools = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_doc",
+                    "description": "Read a project document",
+                    "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+                }
+            }
+        ]);
+        let out = env
+            .render(
+                &src,
+                context! {
+                    messages => msgs,
+                    tools => tools,
+                    add_generation_prompt => true,
+                    enable_thinking => true,
+                },
+            )
+            .unwrap();
+        assert!(out.contains("<role>SYSTEM</role>"), "missing system role");
+        assert!(out.contains("<tools>"), "missing tools");
+        assert!(out.contains("<tool_call>read_doc"), "missing tool_call");
+        assert!(out.ends_with("<role>ASSISTANT</role>\n<think>"), "bad suffix in {out}");
+    }
+
+    #[test]
     fn pycompat_python_string_method_args() {
         // Qwen3: `.split('</think>')[-1].lstrip('\n')` на ходах ассистента в
         // истории — раньше strip-семейство не принимало аргумент.

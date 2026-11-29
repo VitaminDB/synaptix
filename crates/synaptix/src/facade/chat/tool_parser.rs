@@ -184,7 +184,55 @@ fn parse_tool_call_body(body: &str) -> Option<(RawToolCall, ToolCallFormat)> {
     if let Some(call) = parse_tool_call_json_qwen(body) {
         return Some((call, ToolCallFormat::Qwen3Json));
     }
-    parse_tool_call_xml_anthropic(body).map(|c| (c, ToolCallFormat::AnthropicXml))
+    if let Some(call) = parse_tool_call_xml_anthropic(body) {
+        return Some((call, ToolCallFormat::AnthropicXml));
+    }
+    parse_tool_call_arg_kv(body).map(|c| (c, ToolCallFormat::AnthropicXml))
+}
+
+/// Формат Bailing/Ling-3.2 и GLM-4:
+/// `<tool_call>fn_name\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>`.
+fn parse_tool_call_arg_kv(body: &str) -> Option<RawToolCall> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (name_raw, rest) = match trimmed.find("<arg_key>") {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => {
+            // Вызов без аргументов: одна строка — имя функции (идентификатор)
+            if !trimmed.contains('\n')
+                && !trimmed.contains('{')
+                && !trimmed.contains('<')
+                && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                return Some(RawToolCall { name: trimmed.to_string(), arguments_json: "{}".into() });
+            }
+            return None;
+        }
+    };
+    let name = name_raw.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    let mut cur = rest;
+    while let Some(ks) = cur.find("<arg_key>") {
+        cur = &cur[ks + "<arg_key>".len()..];
+        let ke = cur.find("</arg_key>")?;
+        let key = cur[..ke].trim().to_string();
+        cur = &cur[ke + "</arg_key>".len()..];
+        let vs = cur.find("<arg_value>")?;
+        cur = &cur[vs + "<arg_value>".len()..];
+        let ve = cur.find("</arg_value>")?;
+        let val_str = cur[..ve].trim();
+        cur = &cur[ve + "</arg_value>".len()..];
+        let val = serde_json::from_str::<serde_json::Value>(val_str)
+            .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
+        map.insert(key, val);
+    }
+    let arguments_json = serde_json::to_string(&serde_json::Value::Object(map)).ok()?;
+    Some(RawToolCall { name: name.to_string(), arguments_json })
 }
 
 fn parse_tool_call_json_qwen(body: &str) -> Option<RawToolCall> {
@@ -1011,5 +1059,17 @@ mod tests {
         assert_eq!(potential_tag_suffix_len("abc<", "<tool_call>"), 1);
         assert_eq!(potential_tag_suffix_len("plain text", "<tool_call>"), 0);
         assert_eq!(potential_tag_suffix_len("", "<tool_call>"), 0);
+    }
+
+    #[test]
+    fn parses_bailing_arg_kv_tool_call() {
+        let mut p = ToolCallParser::new();
+        let _ = p.feed("<tool_call>project_settings\n<arg_key>width</arg_key>\n<arg_value>1344</arg_value>\n<arg_key>name</arg_key>\n<arg_value>One More Dream</arg_value>\n</tool_call>");
+        let (calls, _) = p.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "project_settings");
+        let v: serde_json::Value = serde_json::from_str(&calls[0].arguments_json).unwrap();
+        assert_eq!(v["width"], 1344);
+        assert_eq!(v["name"], "One More Dream");
     }
 }

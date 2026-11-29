@@ -1,0 +1,351 @@
+//! Высокоуровневый пайплайн Ling-3.2-Air: загрузка `.syn`, зеркало NVFP4-экспертов в RAM,
+//! чанкованный префилл и декод через CUDA-граф.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use synaptix_core::device::Device;
+use synaptix_core::grad::no_grad;
+use synaptix_llm_common::expert_mirror as em;
+use synaptix_llm_common::generate::{
+    eos_set, GenerationConfig, GenerationStats, StreamSink, TokenSampler, INTERRUPTED,
+};
+use synaptix_llm_common::moe::ExpertSource;
+use synaptix_llm_common::moe_zc::ZcPool;
+use synaptix_llm_common::ModelError;
+use synaptix_tokenizer::hf::HfTokenizer;
+use synaptix_tokenizer::Tokenizer;
+
+use crate::config::Ling32Config;
+use crate::loader::{Ling32Weights, LoadError};
+use crate::model::{Ling32Model, ModelCache};
+
+const PREFILL_CHUNK: usize = 8192;
+const VRAM_RESERVE_BYTES: usize = 3 << 30;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    #[error("load: {0}")]
+    Load(String),
+    #[error("tokenize: {0}")]
+    Tokenize(String),
+    #[error("model: {0}")]
+    Model(#[from] ModelError),
+}
+
+pub struct Ling32Session {
+    pub cache: ModelCache,
+    resume_at: Option<usize>,
+    parked: bool,
+    device: Device,
+}
+
+impl Ling32Session {
+    pub fn ctx_tokens(&self) -> usize {
+        self.cache.max_seq
+    }
+    pub fn cached_tokens(&self) -> usize {
+        self.cache.seq_len()
+    }
+    pub fn set_resume_at(&mut self, at: Option<usize>) {
+        self.resume_at = at;
+    }
+    pub fn resume_at(&self) -> Option<usize> {
+        self.resume_at
+    }
+    pub fn invalidate(&mut self) {
+        let _ = self.cache.reset();
+    }
+    pub fn device_bytes(&self) -> usize {
+        if self.parked { 0 } else { self.cache.device_bytes() }
+    }
+    pub fn park_to_host(&mut self) -> Result<usize, PipelineError> {
+        if self.parked {
+            return Ok(0);
+        }
+        let n = self.cache.device_bytes();
+        self.device = self.cache.move_to(Device::Cpu)?;
+        self.parked = true;
+        Ok(n)
+    }
+    pub fn unpark_to(&mut self, device: Device) -> Result<usize, PipelineError> {
+        if !self.parked {
+            return Ok(0);
+        }
+        self.cache.move_to(device)?;
+        self.parked = false;
+        Ok(self.cache.device_bytes())
+    }
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+    /// KDA-состояния не откатываются: префикс годен, только если новый промпт продолжает кэш целиком.
+    pub fn reusable(&self, prompt_ids: &[u32]) -> usize {
+        let ids = &self.cache.ids;
+        if !ids.is_empty() && prompt_ids.len() > ids.len() && &prompt_ids[..ids.len()] == ids.as_slice() {
+            ids.len()
+        } else {
+            0
+        }
+    }
+}
+
+pub struct Ling32Pipeline {
+    pub model: Ling32Model,
+    pub tokenizer: HfTokenizer,
+    pub chat_template: Option<String>,
+    pub max_seq: usize,
+}
+
+impl Ling32Pipeline {
+    pub fn load(path: impl AsRef<Path>, device: Device, max_seq_override: Option<usize>) -> Result<Self, PipelineError> {
+        let w = Ling32Weights::open(path).map_err(|e: LoadError| PipelineError::Load(e.to_string()))?;
+        let max_seq = max_seq_override
+            .unwrap_or(w.config.text.max_position_embeddings)
+            .min(w.config.text.max_position_embeddings);
+
+        let tokenizer = HfTokenizer::from_bytes(&w.tokenizer_json)
+            .map_err(|e| PipelineError::Tokenize(e.to_string()))?;
+        let chat_template = w.chat_template.clone();
+
+        // Закреплённое зеркало NVFP4-экспертов в RAM (~63.3 ГБ) для zero-copy декода
+        let stacks = Arc::new(w.stacks());
+        let host_mirror = if device.is_cuda() {
+            let ranges = em::mirror_ranges_natural(&*stacks, device);
+            em::host_mirror(&ranges, "ling32").map(|(g, _)| g)
+        } else {
+            None
+        };
+        let expert_source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(stacks.clone()));
+
+        // Автоподбор VRAM-слотов на MoE-слой (~3.32 МБ на NVFP4-эксперта × 40 слоёв)
+        let n_moe = w.config.text.num_hidden_layers.saturating_sub(w.config.text.first_k_dense_replace);
+        let (zc_slots, zc_pool) = if host_mirror.is_some() {
+            let free = match device {
+                Device::Cuda(ord) => synaptix_core::device::cuda::mem_info(ord)
+                    .map(|(f, _)| f)
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            let dense_est: usize = 4 << 30;
+            let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
+            let avail = free.saturating_sub(dense_est + kv_est + VRAM_RESERVE_BYTES);
+            let expert_bytes: usize = 3_400_000;
+            let per_layer = (avail / (n_moe.max(1) * expert_bytes)).clamp(16, w.config.text.num_experts);
+            eprintln!("[ling32] VRAM-слотов на MoE-слой: {per_layer}/{} (свободно {:.1} ГБ)", w.config.text.num_experts, free as f64 / 1e9);
+            let pool = ZcPool::new(device);
+            pool.set_min_slots(8);
+            pool.set_slots_per_layer(per_layer);
+            (per_layer, Some(pool))
+        } else {
+            (0, None)
+        };
+
+        let model = Ling32Model::load(&w, device, max_seq, zc_slots, expert_source, zc_pool, host_mirror)?;
+        if let Some(m) = model.host_mirror() {
+            m.resume();
+        }
+        Ok(Self { model, tokenizer, chat_template, max_seq })
+    }
+
+    pub fn config(&self) -> &Ling32Config {
+        &self.model.config
+    }
+
+    pub fn new_cache(&self) -> Result<ModelCache, PipelineError> {
+        Ok(ModelCache::new(&self.model.config, self.max_seq, self.model.device)?)
+    }
+
+    pub fn kv_bytes_per_token(&self) -> usize {
+        let n_mla = (0..self.model.config.text.num_hidden_layers)
+            .filter(|&l| self.model.config.is_mla(l))
+            .count();
+        n_mla * (self.model.config.text.kv_lora_rank + self.model.config.text.qk_rope_head_dim) * 2
+    }
+
+    pub fn new_session(&self, max_seq: usize) -> Result<Ling32Session, PipelineError> {
+        let cap = max_seq.min(self.max_seq).max(16);
+        let cache = ModelCache::new(&self.model.config, cap, self.model.device)?;
+        Ok(Ling32Session { cache, resume_at: None, parked: false, device: self.model.device })
+    }
+
+    pub fn grow_session(&self, s: &mut Ling32Session, new_max: usize) -> Result<(), PipelineError> {
+        let cap = new_max.min(self.max_seq).max(s.cache.max_seq);
+        if cap <= s.cache.max_seq {
+            return Ok(());
+        }
+        s.cache = ModelCache::new(&self.model.config, cap, self.model.device)?;
+        s.parked = false;
+        Ok(())
+    }
+
+    pub fn generate_cached_streaming(
+        &self,
+        session: &mut Ling32Session,
+        prompt_ids: &[u32],
+        cfg: &GenerationConfig,
+        sink: &mut dyn StreamSink,
+    ) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
+        if session.parked {
+            session.unpark_to(self.model.device)?;
+        }
+        let need = prompt_ids.len() + cfg.max_new_tokens + 1;
+        if need > session.cache.max_seq {
+            self.grow_session(session, need)?;
+        }
+        let reuse = session.reusable(prompt_ids);
+        if reuse == 0 {
+            session.cache.reset()?;
+        }
+        let to_prefill = &prompt_ids[reuse..];
+        let t_start = Instant::now();
+        let mut last_logits = None;
+        for chunk in to_prefill.chunks(PREFILL_CHUNK) {
+            if sink.interrupted() {
+                return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
+            }
+            let lg = no_grad(|| self.model.forward(chunk, &mut session.cache))?;
+            last_logits = Some(lg);
+        }
+        let t_prefill = t_start.elapsed();
+
+        let Some(mut logits) = last_logits else {
+            return Ok((
+                Vec::new(),
+                GenerationStats {
+                    prompt_tokens: prompt_ids.len(),
+                    new_tokens: 0,
+                    prefill_ms: t_prefill.as_millis(),
+                    decode_ms: 0,
+                },
+                reuse,
+            ));
+        };
+
+        let mut eos = eos_set(cfg);
+        for &id in &self.model.config.eos_ids {
+            eos.insert(id);
+        }
+        let mut sampler = TokenSampler::new(cfg, prompt_ids);
+        let mut generated = Vec::new();
+        let v = self.model.config.text.vocab_size;
+        let t_dec = Instant::now();
+
+        for step in 0..cfg.max_new_tokens {
+            if sink.interrupted() {
+                break;
+            }
+            let l1d = logits.reshape(vec![v]).map_err(|e| ModelError::Forward(e.to_string()))?;
+            let tok = sampler.sample(&l1d)?;
+            generated.push(tok);
+            if !sink.on_token(tok) {
+                break;
+            }
+            if eos.contains(&tok) {
+                break;
+            }
+            if step + 1 < cfg.max_new_tokens && session.cache.seq_len() < session.cache.max_seq {
+                logits = no_grad(|| self.model.forward(&[tok], &mut session.cache))?;
+            }
+        }
+        let t_decode = t_dec.elapsed();
+        Ok((
+            generated.clone(),
+            GenerationStats {
+                prompt_tokens: prompt_ids.len(),
+                new_tokens: generated.len(),
+                prefill_ms: t_prefill.as_millis(),
+                decode_ms: t_decode.as_millis(),
+            },
+            reuse,
+        ))
+    }
+
+    pub fn generate_streaming(
+        &self,
+        prompt_ids: &[u32],
+        cfg: &GenerationConfig,
+        sink: &mut dyn StreamSink,
+    ) -> Result<(Vec<u32>, GenerationStats), PipelineError> {
+        let need = (prompt_ids.len() + cfg.max_new_tokens + 1).min(self.max_seq);
+        let mut session = self.new_session(need)?;
+        let (toks, stats, _) = self.generate_cached_streaming(&mut session, prompt_ids, cfg, sink)?;
+        Ok((toks, stats))
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, PipelineError> {
+        self.tokenizer
+            .encode(text, false)
+            .map(|e| e.ids)
+            .map_err(|e| PipelineError::Tokenize(e.to_string()))
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> Result<String, PipelineError> {
+        self.tokenizer
+            .decode(ids, false)
+            .map_err(|e| PipelineError::Tokenize(e.to_string()))
+    }
+
+    /// Форматирование простого диалога в формате Bailing V3 (`<role>SYSTEM</role>...`).
+    pub fn format_prompt(&self, system: Option<&str>, user: &str, enable_thinking: bool) -> String {
+        let mut s = String::new();
+        s.push_str("<role>SYSTEM</role>");
+        if let Some(sys) = system {
+            s.push_str(sys);
+            if !sys.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        s.push_str(if enable_thinking { "detailed thinking on" } else { "detailed thinking off" });
+        s.push_str("<|role_end|><role>HUMAN</role>");
+        s.push_str(user);
+        s.push_str("<|role_end|><role>ASSISTANT</role>\n<think>");
+        if !enable_thinking {
+            s.push_str("</think>");
+        }
+        s
+    }
+
+    pub fn prefill(&self, ids: &[u32], cache: &mut ModelCache) -> Result<synaptix_core::tensor::Tensor, PipelineError> {
+        let mut last = None;
+        for chunk in ids.chunks(PREFILL_CHUNK) {
+            last = Some(self.model.forward(chunk, cache)?);
+        }
+        last.ok_or_else(|| PipelineError::Model(ModelError::Forward("пустой промпт".into())))
+    }
+
+    pub fn step(&self, tok: u32, cache: &mut ModelCache) -> Result<synaptix_core::tensor::Tensor, PipelineError> {
+        Ok(self.model.forward(&[tok], cache)?)
+    }
+
+    pub fn generate(
+        &self,
+        ids: &[u32],
+        cache: &mut ModelCache,
+        cfg: &GenerationConfig,
+        mut on_token: impl FnMut(u32, &str),
+    ) -> Result<Vec<u32>, PipelineError> {
+        let mut sampler = TokenSampler::new(cfg, ids);
+        let mut logits = self.prefill(ids, cache)?;
+        let mut generated = Vec::new();
+        let eos = &self.model.config.eos_ids;
+        let v = self.model.config.text.vocab_size;
+
+        for _ in 0..cfg.max_new_tokens {
+            let l1d = logits.reshape(vec![v]).map_err(|e| PipelineError::Model(ModelError::Forward(e.to_string())))?;
+            let next = sampler.sample(&l1d)?;
+            generated.push(next);
+            let piece = self.tokenizer.decode(&[next], false).unwrap_or_default();
+            on_token(next, &piece);
+            if eos.contains(&next) {
+                break;
+            }
+            if cache.seq_len() >= cache.max_seq {
+                break;
+            }
+            logits = self.step(next, cache)?;
+        }
+        Ok(generated)
+    }
+}
