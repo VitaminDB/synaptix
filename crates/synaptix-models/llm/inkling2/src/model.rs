@@ -1117,6 +1117,7 @@ impl Inkling2Model {
         let first_loop = if t.loop_config.is_some() { cs } else { t.num_hidden_layers };
         for ip in 0..first_loop {
             cur = self.layer(ip, ip, cur, &mut blocks, None, cache, past)?;
+            cur = synaptix_llm_common::ablit::apply_active(ip, cur)?;
         }
         if t.loop_config.is_some() {
             let prelude = cur.clone();
@@ -1139,10 +1140,12 @@ impl Inkling2Model {
                         None
                     };
                     cur = self.layer(ip, slot, cur, &mut blocks, messages.as_ref(), cache, past)?;
+                    cur = synaptix_llm_common::ablit::apply_active(slot, cur)?;
                 }
             }
             for ip in ce..t.num_hidden_layers {
                 cur = self.layer(ip, ip, cur, &mut blocks, None, cache, past)?;
+                cur = synaptix_llm_common::ablit::apply_active(ip, cur)?;
             }
         }
         let mut states: Vec<&Tensor> = blocks.iter().collect();

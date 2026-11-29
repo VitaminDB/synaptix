@@ -781,6 +781,9 @@ unsafe impl Sync for DecodeGraphSlot {}
 impl DecodeGraphSlot {
     /// Забрать граф, если он снят с тех же весов.
     pub fn take_valid(&mut self, key: (u64, u64)) -> Option<CachedDecodeGraph> {
+        if crate::ablit::is_active() {
+            return None;
+        }
         match self.0.take() {
             Some(g) if g.weights_key == key => Some(g),
             _ => None,
@@ -3136,6 +3139,9 @@ impl DecoderModel {
             if let Some(Some(a)) = deepstack.get(idx) {
                 hidden = hidden.add(a).coerr()?;
             }
+            if crate::ablit::is_active() {
+                hidden = crate::ablit::apply_active(idx, hidden.clone())?;
+            }
             if taps.contains(&idx) {
                 tapped.push(hidden.clone());
             }
@@ -3610,9 +3616,10 @@ impl DecoderModel {
         })
         .coerr()?;
         let mut h_pair: Option<(Tensor, Tensor)> = None;
+        let ablit_on = crate::ablit::is_active();
         for idx in 0..nb {
             let blk = &self.blocks[idx];
-            if b == 1 && self.fused_hybrid_ok(blk) {
+            if b == 1 && !ablit_on && self.fused_hybrid_ok(blk) {
                 let next_blk = if idx + 1 < nb { Some(&self.blocks[idx + 1]) } else { None };
                 let (new_hidden, next_h, next_pair) = self.forward_block_fused_hybrid(
                     blk,
@@ -3632,7 +3639,7 @@ impl DecoderModel {
             }
             let cache_bf16 = matches!(&kv.layers[idx], LayerCache::Full(l) if l.k.dtype() == DType::BF16 && l.v.dtype() == DType::BF16);
             let dense = !self.fused_block_ok(blk) && self.fused_block_dense_ok(blk);
-            if b == 1 && cache_bf16 && (dense || self.fused_block_ok(blk)) {
+            if b == 1 && !ablit_on && cache_bf16 && (dense || self.fused_block_ok(blk)) {
                 let next_blk = if idx + 1 < nb { Some(&self.blocks[idx + 1]) } else { None };
                 let (new_hidden, next_h, next_pair) = self.forward_block_fused(
                     blk,
@@ -3697,12 +3704,15 @@ impl DecoderModel {
                 }
             };
             let mlp_out = apply_opt_norm(&mlp_out, blk.post_mlp_norm.as_ref(), blk.post_eps)?;
-            if blk.ple.is_some() || blk.layer_scalar.is_some_and(|a| a != 1.0) {
+            if blk.ple.is_some() || blk.layer_scalar.is_some_and(|a| a != 1.0) || crate::ablit::is_active() {
                 hidden = hidden.add(&mlp_out).coerr()?;
                 hidden = self.apply_ple(blk, idx, hidden, pli.as_ref())?;
                 if let Some(a) = blk.layer_scalar.filter(|a| *a != 1.0) {
                     hidden = hidden.mul_scalar(a).coerr()?;
                 }
+                if crate::ablit::is_active() {
+                hidden = crate::ablit::apply_active(idx, hidden.clone())?;
+            }
                 if idx + 1 < nb {
                     let nx = &self.blocks[idx + 1];
                     h = rms_norm(&hidden, &nx.pre_attn_norm, nx.rms_eps).coerr()?;
@@ -4439,6 +4449,9 @@ impl DecoderModel {
             let (h, pq2) = rms_norm_quant(&hidden, &blk.pre_mlp_norm, blk.rms_eps, want_mlp)?;
             let mlp_out = mlp.forward_pq(&h, pq2.as_ref())?;
             hidden = residual2.add(&mlp_out).coerr()?;
+            if crate::ablit::is_active() {
+                hidden = crate::ablit::apply_active(idx, hidden.clone())?;
+            }
         }
 
         let trunk = hidden

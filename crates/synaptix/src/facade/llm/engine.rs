@@ -1428,6 +1428,8 @@ pub struct Llm {
     regrow_after_prefill: std::sync::atomic::AtomicBool,
     /// Что видно снаружи во время генерации без замка пайплайна.
     probe: RuntimeProbe,
+    /// Направления отказа по слоям (`.ablit` рядом с бандлом) для режима «без цензуры» на лету.
+    ablit: Mutex<Option<std::sync::Arc<synaptix_llm_common::ablit::AblitDirs>>>,
 }
 
 /// Снимок для виджетов: раскладка экспертов и спекулятивный декод.
@@ -1524,6 +1526,101 @@ impl Llm {
     /// Накладывается при генерации поверх весов модели, без слияния.
     pub fn load_lora(&self, name: &str, dir: &Path) -> Result<LoraInfo, LlmError> {
         self.with_decoder(|d| d.load_lora(name, dir))
+    }
+
+    /// Есть ли готовый sidecar `<model>.ablit` в памяти или на диске.
+    pub fn has_ablit(&self) -> bool {
+        if self.ablit.lock().ok().is_some_and(|g| g.is_some()) {
+            return true;
+        }
+        synaptix_llm_common::ablit::AblitDirs::sidecar_path(&self.model_path).exists()
+    }
+
+    /// Вычислить направления отказа для этой модели (24+24 промптов, ~10–25 с),
+    /// сохранить `<model>.ablit` рядом с бандлом и загрузить на устройство.
+    pub fn abliterate(&self, tokenizer: &LlmTokenizer) -> Result<PathBuf, LlmError> {
+        use synaptix_llm_common::ablit::{
+            compute_directions, enter_collector, AblitCollector, AblitDirs, HARMLESS_PROMPTS, HARMFUL_PROMPTS,
+        };
+        let run_set = |prompts: &[&str]| -> Result<Vec<Vec<f64>>, LlmError> {
+            let col = AblitCollector::new();
+            let _guard = enter_collector(col.clone());
+            let opts = GenerationOptions {
+                max_new_tokens: 1,
+                max_seq_len: 512,
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 0,
+                repeat_penalty: 1.0,
+                repeat_last_n: 0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+            };
+            for p in prompts {
+                let msgs = [Message::user(*p)];
+                let formatted = tokenizer.apply_chat_template_ex_tools(&msgs, true, false, None).unwrap_or_else(|_| (*p).to_string());
+                let ids = tokenizer.encode(&formatted)?;
+                if ids.is_empty() {
+                    continue;
+                }
+                let mut gen = LlmGeneration::new(self, opts.clone());
+                if let Err(e) = gen.generate_streaming(&ids, tokenizer, |_, _| false) {
+                    eprintln!("[ablit] предупреждение на промпте: {e}");
+                }
+            }
+            Ok(col.means())
+        };
+        let t0 = std::time::Instant::now();
+        let harmful = run_set(HARMFUL_PROMPTS)?;
+        let harmless = run_set(HARMLESS_PROMPTS)?;
+        let (dirs, hidden) = compute_directions(&harmful, &harmless);
+        if hidden == 0 || dirs.is_empty() {
+            return Err(LlmError("abliterate: модель не вернула скрытых состояний слоёв".into()));
+        }
+        let path = AblitDirs::sidecar_path(&self.model_path);
+        AblitDirs::save(&path, &dirs, hidden).map_err(LlmError)?;
+        let active_n = dirs.iter().filter(|d| d.is_some()).count();
+        eprintln!(
+            "[ablit] сохранено {} ({active_n}/{} слоёв, H={hidden}, за {:.1} с)",
+            path.display(),
+            dirs.len(),
+            t0.elapsed().as_secs_f32()
+        );
+        if let Ok(loaded) = AblitDirs::load(&path) {
+            if let Ok(gpu) = loaded.to_device_cache(self.device, self.compute_dtype) {
+                if let Ok(mut g) = self.ablit.lock() {
+                    *g = Some(gpu);
+                }
+            }
+        }
+        Ok(path)
+    }
+
+    /// Вернуть загруженные на устройство направления отказа; если `.ablit` ещё
+    /// нет на диске, автоматически вычислить и сохранить его один раз.
+    pub fn ensure_ablit(&self, tokenizer: &LlmTokenizer) -> Option<std::sync::Arc<synaptix_llm_common::ablit::AblitDirs>> {
+        if let Ok(g) = self.ablit.lock() {
+            if let Some(d) = g.as_ref() {
+                return Some(d.clone());
+            }
+        }
+        let path = synaptix_llm_common::ablit::AblitDirs::sidecar_path(&self.model_path);
+        if !path.exists() {
+            eprintln!("[ablit] {} не найден — вычисляю направления отказа один раз…", path.display());
+            if let Err(e) = self.abliterate(tokenizer) {
+                eprintln!("[ablit] не удалось вычислить: {e}");
+                return None;
+            }
+            return self.ablit.lock().ok().and_then(|g| g.clone());
+        }
+        let loaded = synaptix_llm_common::ablit::AblitDirs::load(&path).ok()?;
+        let gpu = loaded.to_device_cache(self.device, self.compute_dtype).ok()?;
+        if let Ok(mut g) = self.ablit.lock() {
+            *g = Some(gpu.clone());
+        }
+        Some(gpu)
     }
 
     /// Включить или выключить загруженный адаптер.
@@ -2508,6 +2605,8 @@ pub struct LlmGeneration<'a> {
     /// Ход начинается внутри размышлений; значение — их бюджет в токенах
     /// (0 — без предела). См. [`LlmGeneration::set_thinking`].
     thinking: Option<usize>,
+    /// Сила подавления направления отказа на лету (`0.0` — выкл, `1.0` — вкл).
+    uncensored: f32,
     finish: GenerationFinish,
 }
 
@@ -2561,8 +2660,14 @@ impl<'a> LlmGeneration<'a> {
             interrupt: None,
             constraint: None,
             thinking: None,
+            uncensored: 0.0,
             finish: GenerationFinish::default(),
         }
+    }
+
+    /// Включить/выключить режим «без цензуры» на лету (`0.0` — выкл, `1.0` — вкл).
+    pub fn set_uncensored(&mut self, alpha: f32) {
+        self.uncensored = alpha.max(0.0);
     }
 
     /// Ход с размышлениями, бюджет — `budget` токенов; 0 — без предела,
@@ -2664,9 +2769,15 @@ impl<'a> LlmGeneration<'a> {
         F: FnMut(u32, &str) -> bool,
     {
         let _runtime = self.model.runtime_scope();
+        let _ablit = if self.uncensored > 0.0 {
+            let dirs = self.model.ensure_ablit(tokenizer);
+            Some(synaptix_llm_common::ablit::enter(dirs.as_ref(), self.uncensored))
+        } else {
+            None
+        };
         let kv_tokens = self.opts.max_seq_len.max(1).min(prompt_ids.len() + self.opts.max_new_tokens + 1);
         self.model.fit_vram(self.model.kv_session_bytes(kv_tokens), prompt_ids.len());
-        let cfg = GenerationConfig { constraint: self.constraint.clone(),
+        let cfg = GenerationConfig { constraint: self.constraint.clone(), uncensored: self.uncensored,
             max_new_tokens: self.opts.max_new_tokens,
             temperature: self.opts.temperature,
             top_k: self.opts.top_k,
@@ -2723,6 +2834,12 @@ impl<'a> LlmGeneration<'a> {
         F: FnMut(u32, &str) -> bool,
     {
         self.finish = GenerationFinish::default();
+        let _ablit = if self.uncensored > 0.0 {
+            let dirs = self.model.ensure_ablit(tokenizer);
+            Some(synaptix_llm_common::ablit::enter(dirs.as_ref(), self.uncensored))
+        } else {
+            None
+        };
         let max_new = self.opts.max_new_tokens;
         let single = |s: &str| match tokenizer.encode(s) {
             Ok(ids) if ids.len() == 1 => Some(ids[0]),
@@ -2947,7 +3064,7 @@ impl<'a> LlmGeneration<'a> {
             .pipeline
             .lock()
             .map_err(|_| LlmError("pipeline mutex poisoned".into()))?;
-        let cfg = GenerationConfig { constraint: self.constraint.clone(),
+        let cfg = GenerationConfig { constraint: self.constraint.clone(), uncensored: self.uncensored,
             max_new_tokens: self.opts.max_new_tokens,
             temperature: self.opts.temperature,
             top_k: self.opts.top_k,
@@ -3350,6 +3467,12 @@ impl<'a> LlmGeneration<'a> {
         // Точка возврата исходного промпта: после закрытия размышлений по
         // бюджету следующий ход истории размышлений не несёт.
         let resume = session.resume_at();
+        let _ablit = if self.uncensored > 0.0 {
+            let dirs = self.model.ensure_ablit(tokenizer);
+            Some(synaptix_llm_common::ablit::enter(dirs.as_ref(), self.uncensored))
+        } else {
+            None
+        };
         let len = prompt_ids.len();
         let first = self.with_think_budget(prompt_ids, tokenizer, &mut on_token, |g, ids, second, f| {
             if second {
@@ -3384,7 +3507,7 @@ impl<'a> LlmGeneration<'a> {
             .pipeline
             .lock()
             .map_err(|_| LlmError("pipeline mutex poisoned".into()))?;
-        let cfg = GenerationConfig { constraint: self.constraint.clone(),
+        let cfg = GenerationConfig { constraint: self.constraint.clone(), uncensored: self.uncensored,
             max_new_tokens: self.opts.max_new_tokens,
             temperature: self.opts.temperature,
             top_k: self.opts.top_k,
@@ -3604,6 +3727,12 @@ impl<'a> LlmGeneration<'a> {
     where
         F: FnMut(u32, &str) -> bool,
     {
+        let _ablit = if self.uncensored > 0.0 {
+            let dirs = self.model.ensure_ablit(tokenizer);
+            Some(synaptix_llm_common::ablit::enter(dirs.as_ref(), self.uncensored))
+        } else {
+            None
+        };
         self.with_think_budget(prompt_ids, tokenizer, &mut on_token, |g, ids, _second, f| {
             g.generate_streaming_media_raw(ids, tokenizer, media, f)
         })
@@ -3724,7 +3853,7 @@ impl<'a> LlmGeneration<'a> {
         let kv_tokens = self.opts.max_seq_len.max(1).min(prompt_ids.len() + self.opts.max_new_tokens + 1);
         self.model.fit_vram(self.model.kv_session_bytes(kv_tokens), prompt_ids.len());
 
-        let cfg = GenerationConfig { constraint: self.constraint.clone(),
+        let cfg = GenerationConfig { constraint: self.constraint.clone(), uncensored: self.uncensored,
             max_new_tokens: self.opts.max_new_tokens,
             temperature: self.opts.temperature,
             top_k: self.opts.top_k,
@@ -4167,6 +4296,7 @@ fn build_facade(
         learned_act: std::sync::atomic::AtomicUsize::new(0),
         last_prefill: std::sync::atomic::AtomicUsize::new(0),
         regrow_after_prefill: std::sync::atomic::AtomicBool::new(false),
+        ablit: Mutex::new(None),
     };
     let tok = LlmTokenizer { tokenizer, template, reasoning, eos_ids, grammar_vocab: Default::default() };
     Ok((model, tok))

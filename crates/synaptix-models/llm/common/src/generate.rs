@@ -36,6 +36,9 @@ pub struct GenerationConfig {
     /// Ограничение вывода грамматикой (JSON-схема): недопустимые токены
     /// не выбираются. С ним спекулятивные пути (MTP, драфт) выключены.
     pub constraint: Option<SharedConstraint>,
+    /// Сила подавления направления отказа на лету (`0.0` — выкл, `1.0` — вкл;
+    /// требует `<model>.ablit` рядом с бандлом).
+    pub uncensored: f32,
 }
 
 /// Общий ограничитель грамматики: сэмплер сдвигает его по каждому токену.
@@ -76,6 +79,7 @@ impl Default for GenerationConfig {
             max_seq: None,
             prefill_batch: 0,
             constraint: None,
+            uncensored: 0.0,
         }
     }
 }

@@ -59,6 +59,7 @@ pub struct RunArgs {
     pub chat: bool,
     pub system: Option<String>,
     pub no_think: bool,
+    pub uncensored: f32,
     pub reasoning_effort: Option<String>,
     pub stop: Vec<String>,
     pub max_image_tokens: Option<usize>,
@@ -235,6 +236,9 @@ fn run_facade(args: &RunArgs, device: Device, precision: PrecisionConfig) -> Res
         // принудительного `</think>` (иначе итог печатал «размышлений 0»).
         if chat && thinking {
             gen.set_thinking(args.thinking_budget.unwrap_or(0));
+        }
+        if args.uncensored > 0.0 {
+            gen.set_uncensored(args.uncensored);
         }
         let mut splitter = Splitter::new(&tok, &prompt);
         let started = std::time::Instant::now();

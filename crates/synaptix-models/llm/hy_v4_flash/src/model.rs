@@ -597,7 +597,7 @@ impl Hy4Model {
             let map = Tensor::from_vec(map, vec![t], dev).map_err(fe)?;
             emb = kern::contig(&Tensor::cat(&[&emb, &sel], 0).and_then(|e| e.index_select(0, &map)).map_err(fe)?)?;
         }
-        let x = kern::contig(&emb.unsqueeze(1).and_then(|e| e.expand(vec![t, m, h])).map_err(fe)?)?;
+        let mut x = kern::contig(&emb.unsqueeze(1).and_then(|e| e.expand(vec![t, m, h])).map_err(fe)?)?;
         let all_ids = cache.ids.clone();
         // Профиль `SYN_MOE_PROFILE`: стадия ждёт карту, иначе время уходит в следующую.
         let prof = synaptix_llm_common::profile::profiling();
@@ -628,6 +628,10 @@ impl Hy4Model {
             let z = hy4_stage(prof, dev, "hy4:mlp", || self.mlp(&layer.mlp, &hn))?;
             stage(l, "mlp_z", &z);
             kern::hc_post(&x, post.as_ref().expect("post"), &z)?;
+            if synaptix_llm_common::ablit::is_active() {
+                let x_new = synaptix_llm_common::ablit::apply_active(l, x.clone())?;
+                x.copy_from(&x_new).map_err(fe)?;
+            }
             trace(l, &x);
         }
         let x = match rows {

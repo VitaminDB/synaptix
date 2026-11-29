@@ -183,6 +183,8 @@ enum Commands {
         system: Option<String>,
         #[arg(long, default_value_t = false, help = "Без размышлений (с --chat)")]
         no_think: bool,
+        #[arg(long, num_args = 0..=1, default_missing_value = "1.0", default_value_t = 0.0, help = "Режим без цензуры на лету (0 — выкл, 1.0 — вкл; при отсутствии .ablit вычисляет один раз)")]
+        uncensored: f32,
         #[arg(long, help = "Глубина размышлений (с --chat): Qwen3.8 low|medium|xhigh, Muse low…xhigh")]
         reasoning_effort: Option<String>,
         #[arg(long, help = "Стоп-последовательность (повторяется; через фасад)")]
@@ -1368,7 +1370,7 @@ fn main() -> ExitCode {
             quant, compute_dtype, storage_dtype, lm_head_dtype, embed_dtype, no_graph,
             warmup, no_mtp, mtp_depth, thinking_budget, image, video, audio, no_video_audio, no_dflash, preset, top_k, top_p,
             min_p, repetition_penalty, repeat_last_n, presence_penalty, frequency_penalty, prefill_batch,
-            chat, system, no_think, reasoning_effort, stop, max_image_tokens, layer_sync, expert_cache_gb,
+            chat, system, no_think, uncensored, reasoning_effort, stop, max_image_tokens, layer_sync, expert_cache_gb,
             host_mirror_gb, qwen4_spec, embed_host,
         } => {
             let prompt = match prompt_file {
@@ -1416,6 +1418,7 @@ fn main() -> ExitCode {
                 chat,
                 system,
                 no_think,
+                uncensored,
                 reasoning_effort,
                 stop,
                 max_image_tokens,
