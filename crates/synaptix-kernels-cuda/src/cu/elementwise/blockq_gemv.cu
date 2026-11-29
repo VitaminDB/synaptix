@@ -16,11 +16,13 @@
 #include <cuda_bf16.h>
 typedef __nv_bfloat16 act_t;
 typedef __nv_bfloat162 act2_t;
+__device__ __forceinline__ float act_to_f(act_t v) { return __bfloat162float(v); }
 __device__ __forceinline__ float2 act2_to_f2(act2_t v) { return __bfloat1622float2(v); }
 __device__ __forceinline__ act_t to_act(float v) { return __float2bfloat16_rn(v); }
 #else
 typedef __half act_t;
 typedef __half2 act2_t;
+__device__ __forceinline__ float act_to_f(act_t v) { return __half2float(v); }
 __device__ __forceinline__ float2 act2_to_f2(act2_t v) { return __half22float2(v); }
 __device__ __forceinline__ act_t to_act(float v) { return __float2half_rn(v); }
 #endif
@@ -281,10 +283,8 @@ __device__ __forceinline__ float dot32_iq3_s128(const uint8_t *__restrict__ b, i
     float db = d * (float)(1 + 2 * (int)((b[54 + (sb >> 1)] >> (4 * (sb & 1))) & 0xF));
     unsigned qh = b[34 + sb];
     const uint8_t *qs = b + 2 + sb * 8;
-    unsigned sg = (unsigned)b[38 + sb * 4]
-                | ((unsigned)b[39 + sb * 4] << 8)
-                | ((unsigned)b[40 + sb * 4] << 16)
-                | ((unsigned)b[41 + sb * 4] << 24);
+    const uint16_t *sg16 = reinterpret_cast<const uint16_t *>(b + 38 + sb * 4);
+    unsigned sg = (unsigned)sg16[0] | ((unsigned)sg16[1] << 16);
     const uint4 *xp = reinterpret_cast<const uint4 *>(x);
     float sum = 0.f;
 #pragma unroll
@@ -384,7 +384,7 @@ extern "C" __global__ void gemv_iq3_s128_indexed_acc(GEMV_INDEXED_ACC_ARGS) {
 }
 
 // Слитый gate_up + SiLU(gate)*up для IQ3_S-128: N = inter (половина строк gate_up),
-// выход `[pairs, inter]`, активация x читается один раз на пару строк (gate, up).
+// выход `[pairs, inter]`, активация x читается один раз на пару строк (gate, up) в одном цикле.
 extern "C" __global__ void gemv_iq3_s128_indexed_swiglu(GEMV_INDEXED_ARGS) {
     const unsigned p = blockIdx.y;
     const unsigned e = idx[p];
@@ -400,12 +400,13 @@ extern "C" __global__ void gemv_iq3_s128_indexed_swiglu(GEMV_INDEXED_ARGS) {
     if (row_ok) {
         const uint8_t *wbase = (const uint8_t *)w_table[e];
         const uint8_t *wg = wbase + (size_t)row * row_bytes;
-        for (unsigned s = sub; s < subs; s += lpr) {
-            acc_g += dot32_iq3_s128(wg + (size_t)(s >> 2) * 56, (int)(s & 3u), x + (size_t)s * 32);
-        }
         const uint8_t *wu = wbase + (size_t)(row + N) * row_bytes;
         for (unsigned s = sub; s < subs; s += lpr) {
-            acc_u += dot32_iq3_s128(wu + (size_t)(s >> 2) * 56, (int)(s & 3u), x + (size_t)s * 32);
+            const act_t *xs = x + (size_t)s * 32;
+            const size_t boff = (size_t)(s >> 2) * 56;
+            const int sb = (int)(s & 3u);
+            acc_g += dot32_iq3_s128(wg + boff, sb, xs);
+            acc_u += dot32_iq3_s128(wu + boff, sb, xs);
         }
     }
     for (unsigned o = lpr >> 1; o > 0; o >>= 1) {

@@ -143,10 +143,15 @@ pub struct ZcLaunch {
     pub cp_src_dn_s: u64,
     pub gu_s_bytes: u64,
     pub dn_s_bytes: u64,
+    /// Sigmoid-роутер (`_pad & 4 != 0`): поправка выбора f32 `[E]` (0 — нет) и
+    /// масштаб нормированных весов (`routed_scale`).
+    pub select_bias: u64,
+    pub routed_scale: f32,
+    pub _pad3: u32,
 }
 
 // Раскладка обязана совпадать с `ZcArgs` (`moe_zc_stage.cu`).
-const _: () = assert!(std::mem::size_of::<ZcLaunch>() == 272);
+const _: () = assert!(std::mem::size_of::<ZcLaunch>() == 288);
 
 /// Аргументы ядер Inkling-2 (`inkling2.cu`, структура `Ink2Args`): адреса на
 /// устройстве, числа и размеры — смысл полей у каждого ядра свой.

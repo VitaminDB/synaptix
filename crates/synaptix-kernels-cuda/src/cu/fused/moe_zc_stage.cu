@@ -33,6 +33,10 @@ struct ZcArgs {
     // Двухблобные форматы (см. шапку). Только в конец: раскладка = ZcLaunch.
     unsigned long long host_gu_s, host_dn_s, eff_gu_s, eff_dn_s, cp_src_gu_s, cp_src_dn_s;
     unsigned long long gu_s_bytes, dn_s_bytes;
+    // Sigmoid-роутер (`_pad & 4 != 0`): select_bias f32[E] (0 — нет), routed_scale.
+    unsigned long long select_bias;
+    float routed_scale;
+    unsigned int _pad3;
 };
 
 // Смещение down в слоте: за packed и масштабами gate_up.
@@ -121,7 +125,16 @@ extern "C" __global__ void zc_topk(ZcArgs a) {
     const unsigned lane = tid & 31u, wid = tid >> 5, nw = bs >> 5;
     const float NEG = __int_as_float(0xFF800000);
     const float* src = (const float*)a.logits + (size_t)t * a.experts;
-    for (unsigned i = tid; i < a.experts; i += bs) vals[i] = src[i];
+    const bool sig = (a._pad & 4u) != 0u;
+    const float* bias = (const float*)a.select_bias;
+    for (unsigned i = tid; i < a.experts; i += bs) {
+        float v = src[i];
+        if (sig) {
+            v = 1.0f / (1.0f + __expf(-v));
+            if (bias != nullptr) v += bias[i];
+        }
+        vals[i] = v;
+    }
     __syncthreads();
     for (unsigned slot = 0; slot < a.k; ++slot) {
         float best = NEG;
@@ -147,18 +160,25 @@ extern "C" __global__ void zc_topk(ZcArgs a) {
             }
             if (lane == 0) {
                 ((unsigned*)a.idx)[t * a.k + slot] = bi;
-                top_v[slot] = best;
+                top_v[slot] = (sig && bias != nullptr) ? (best - bias[bi]) : best;
                 vals[bi] = NEG;
             }
         }
         __syncthreads();
     }
     if (tid == 0) {
-        // Значения идут по убыванию: максимум — первый.
-        const float m = top_v[0];
-        float sum = 0.f;
-        for (unsigned j = 0; j < a.k; ++j) sum += __expf(top_v[j] - m);
-        for (unsigned j = 0; j < a.k; ++j) ((float*)a.wts)[t * a.k + j] = __expf(top_v[j] - m) / sum;
+        if (sig) {
+            float sum = 1e-20f;
+            for (unsigned j = 0; j < a.k; ++j) sum += top_v[j];
+            const float inv = a.routed_scale / sum;
+            for (unsigned j = 0; j < a.k; ++j) ((float*)a.wts)[t * a.k + j] = top_v[j] * inv;
+        } else {
+            // Значения идут по убыванию: максимум — первый.
+            const float m = top_v[0];
+            float sum = 0.f;
+            for (unsigned j = 0; j < a.k; ++j) sum += __expf(top_v[j] - m);
+            for (unsigned j = 0; j < a.k; ++j) ((float*)a.wts)[t * a.k + j] = __expf(top_v[j] - m) / sum;
+        }
     }
 }
 

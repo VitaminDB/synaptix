@@ -2095,45 +2095,61 @@ impl MoeFfn {
         } else if sigmoid {
             // Как `route_sigmoid`, но на карте: выбор по σ + поправка, веса —
             // σ выбранных, нормированные, × масштаб.
-            let r = router_in.unwrap_or(x);
-            let s = r.to_dtype(DType::F32).and_then(|rf| rf.linear(&self.router)).and_then(|l| l.sigmoid()).map_err(ferr)?;
-            // σ выбранных = (σ + поправка) − поправка[idx]: gather на карте
-            // нет, index_select по вектору поправки есть.
-            let (sel, idx) = match &self.cfg.ext.select_bias {
-                Some(b) => {
-                    let bias = match self.zc_select_bias.get() {
-                        Some(t) => t.clone(),
-                        None => {
-                            if synaptix_core::device::cuda::graph_capturing() {
-                                return Err(ModelError::Forward("MoE zero-copy: кэш select_bias под захватом CUDA-графа запрещён".into()));
-                            }
-                            let t = Tensor::from_vec(b.clone(), vec![b.len()], self.device).map_err(ferr)?;
-                            let _ = self.zc_select_bias.set(t.clone());
-                            t
-                        }
-                    };
-                    let choice = s.broadcast_add(&bias.reshape(vec![1, b.len()]).map_err(ferr)?).map_err(ferr)?;
-                    let (vals, idx) = choice.topk_rows(k).map_err(ferr)?;
-                    let flat = idx.flatten_all().and_then(|i| i.contiguous()).map_err(ferr)?;
-                    let picked = bias.index_select(0, &flat).and_then(|p| p.reshape(vec![t, k])).map_err(ferr)?;
-                    (vals.sub(&picked).map_err(ferr)?, idx)
-                }
-                None => {
-                    let (vals, idx) = s.topk_rows(k).map_err(ferr)?;
-                    (vals, idx)
-                }
-            };
+            let r = router_in.unwrap_or(&xa);
+            let rh = r.dims()[1];
             let scale = if self.cfg.ext.routed_scale > 0.0 { self.cfg.ext.routed_scale } else { 1.0 };
-            let w = sel
-                .sum_keepdim(1)
-                .and_then(|d| d.add_scalar(1e-20))
-                .and_then(|d| sel.broadcast_div(&d))
-                .and_then(|w| w.mul_scalar(scale))
-                .map_err(ferr)?;
-            let idx = idx.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
-            let w = w.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
-            let (gu_t, dn_t, iota) = layer.stage(pool, &idx)?;
-            (idx, w, gu_t, dn_t, iota)
+            let bias_t: Option<Tensor> = match &self.cfg.ext.select_bias {
+                Some(b) => Some(match self.zc_select_bias.get() {
+                    Some(t) => t.clone(),
+                    None => {
+                        if synaptix_core::device::cuda::graph_capturing() {
+                            return Err(ModelError::Forward("MoE zero-copy: кэш select_bias под захватом CUDA-графа запрещён".into()));
+                        }
+                        let t = Tensor::from_vec(b.clone(), vec![b.len()], self.device).map_err(ferr)?;
+                        let _ = self.zc_select_bias.set(t.clone());
+                        t
+                    }
+                }),
+                None => None,
+            };
+            let fused_sig = matches!(r.dtype(), DType::F16 | DType::BF16)
+                && r.is_contiguous()
+                && self.router.dtype() == DType::F32
+                && self.router.is_contiguous()
+                && self.cfg.num_experts <= 1024
+                && k <= 64
+                && rh % 4 == 0;
+            if fused_sig {
+                let idx = Tensor::empty_uninit(vec![t * k], DType::U32, self.device).map_err(ferr)?;
+                let w = Tensor::empty_uninit(vec![t * k], DType::F32, self.device).map_err(ferr)?;
+                let (gu_t, dn_t, iota) = layer.stage_routed_sigmoid(pool, &idx, &self.router, r, &w, bias_t.as_ref(), scale)?;
+                (idx, w, gu_t, dn_t, iota)
+            } else {
+                let s = r.to_dtype(DType::F32).and_then(|rf| rf.linear(&self.router)).and_then(|l| l.sigmoid()).map_err(ferr)?;
+                let (sel, idx) = match &bias_t {
+                    Some(bias) => {
+                        let choice = s.broadcast_add(&bias.reshape(vec![1, bias.numel()]).map_err(ferr)?).map_err(ferr)?;
+                        let (vals, idx) = choice.topk_rows(k).map_err(ferr)?;
+                        let flat = idx.flatten_all().and_then(|i| i.contiguous()).map_err(ferr)?;
+                        let picked = bias.index_select(0, &flat).and_then(|p| p.reshape(vec![t, k])).map_err(ferr)?;
+                        (vals.sub(&picked).map_err(ferr)?, idx)
+                    }
+                    None => {
+                        let (vals, idx) = s.topk_rows(k).map_err(ferr)?;
+                        (vals, idx)
+                    }
+                };
+                let w = sel
+                    .sum_keepdim(1)
+                    .and_then(|d| d.add_scalar(1e-20))
+                    .and_then(|d| sel.broadcast_div(&d))
+                    .and_then(|w| w.mul_scalar(scale))
+                    .map_err(ferr)?;
+                let idx = idx.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
+                let w = w.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
+                let (gu_t, dn_t, iota) = layer.stage(pool, &idx)?;
+                (idx, w, gu_t, dn_t, iota)
+            }
         } else {
             let logits = x.to_dtype(DType::F32).and_then(|xf| xf.linear(&self.router)).map_err(ferr)?;
             let (vals, idx) = logits.topk_rows(k).map_err(ferr)?;

@@ -460,13 +460,38 @@ impl ZcLayer {
     }
 
     /// Как [`Self::stage`], но выбор экспертов считается тут же на карте:
-    /// `route = (вес роутера f32 [E, H], x f16 [rows, H], wts f32 [rows·k])` —
+    /// `route = (вес роутера f32 [E, H], x f16/bf16 [rows, H], wts f32 [rows·k])` —
     /// `idx` и `wts` заполняются ядрами (роутер → top-k → softmax).
     pub fn stage_routed(
         &self,
         pool: &ZcPool,
         idx: &Tensor,
         route: Option<(&Tensor, &Tensor, &Tensor)>,
+    ) -> Result<(ExpertTable, ExpertTable, Tensor), ModelError> {
+        self.stage_routed_impl(pool, idx, route, None)
+    }
+
+    /// То же, но для sigmoid-роутера (Hy4): `sigmoid(W·x) + select_bias` → top-k →
+    /// нормировка чистых `sigmoid` × `routed_scale`.
+    pub fn stage_routed_sigmoid(
+        &self,
+        pool: &ZcPool,
+        idx: &Tensor,
+        router: &Tensor,
+        x: &Tensor,
+        wts: &Tensor,
+        select_bias: Option<&Tensor>,
+        routed_scale: f32,
+    ) -> Result<(ExpertTable, ExpertTable, Tensor), ModelError> {
+        self.stage_routed_impl(pool, idx, Some((router, x, wts)), Some((select_bias, routed_scale)))
+    }
+
+    fn stage_routed_impl(
+        &self,
+        pool: &ZcPool,
+        idx: &Tensor,
+        route: Option<(&Tensor, &Tensor, &Tensor)>,
+        sigmoid: Option<(Option<&Tensor>, f32)>,
     ) -> Result<(ExpertTable, ExpertTable, Tensor), ModelError> {
         self.resolve_pending()?;
         let pairs = idx.numel();
@@ -514,6 +539,14 @@ impl ZcLayer {
             a.h = h as u32;
             if x.dtype() == DType::BF16 {
                 a._pad |= 2;
+            }
+            if let Some((bias, scale)) = sigmoid {
+                a._pad |= 4;
+                a.select_bias = match bias {
+                    Some(b) => addr(b)?,
+                    None => 0,
+                };
+                a.routed_scale = scale;
             }
             _logits = Some(lg);
         }
