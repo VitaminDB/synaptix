@@ -1,0 +1,464 @@
+//! Модель GPT-OSS (`GptOssForCausalLM`): GQA с синками и SWA/Full, YaRN RoPE,
+//! MoE 128/4 в нативном MXFP4 с zero-copy декодом (`ZcLayer`) и групповым префиллом.
+
+use std::sync::{Arc, Mutex};
+
+use synaptix_core::device::Device;
+use synaptix_core::dtype::DType;
+use synaptix_core::quant::ggml::GgmlType;
+use synaptix_core::tensor::Tensor;
+use synaptix_llm_common::ablit::AblitDirs;
+use synaptix_llm_common::config::Activation;
+use synaptix_llm_common::moe::ExpertSource;
+use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool};
+use synaptix_llm_common::rope_scaling;
+use synaptix_llm_common::ModelError;
+use synaptix_ops::norm::rms_norm::rms_norm;
+use synaptix_ops::pos::rope::{apply_rope_with_cossin, RopeLayout};
+
+use crate::config::GptOssConfig;
+use crate::kern::{self, fe, R};
+use crate::loader::GptOssWeights;
+
+const ACT: DType = DType::BF16;
+
+struct Linear {
+    w: Tensor,       // [out, in] BF16
+    b: Option<Tensor>, // [out] BF16
+}
+
+impl Linear {
+    fn load(w: &GptOssWeights, prefix: &str, bias: bool, dev: Device) -> R<Self> {
+        let weight = w.tensor(&format!("{prefix}.weight"), dev, ACT)?;
+        let b = if bias {
+            Some(w.tensor(&format!("{prefix}.bias"), dev, ACT)?)
+        } else {
+            None
+        };
+        Ok(Self { w: weight, b })
+    }
+
+    fn forward(&self, x: &Tensor) -> R<Tensor> {
+        // x: [T, in] BF16, w: [out, in] BF16 -> [T, out] BF16
+        let wt = self.w.transpose(0, 1).map_err(fe)?;
+        let y = x.matmul(&wt).map_err(fe)?;
+        match &self.b {
+            Some(b) => {
+                let b2 = b.reshape(vec![1, b.dims()[0]]).map_err(fe)?;
+                y.broadcast_add(&b2).map_err(fe)
+            }
+            None => Ok(y),
+        }
+    }
+}
+
+struct Attn {
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    sinks: Tensor, // [NH] F32
+    window: usize,
+}
+
+struct MoeLayer {
+    layer_idx: usize,
+    router_w: Tensor,      // [E, H] F32
+    router_b: Tensor,      // [E] F32
+    gate_up_bias: Tensor,  // [E, 2*I] BF16 (раскладка [gate | up])
+    down_bias: Tensor,     // [E, H] BF16
+    zc: Mutex<Option<ZcLayer>>,
+    /// Счётчики обращений к экспертам на префилле (для затравки VRAM-слотов).
+    counts: Mutex<Vec<f32>>,
+}
+
+struct Layer {
+    input_norm: Tensor,    // [H] BF16
+    post_norm: Tensor,     // [H] BF16
+    attn: Attn,
+    moe: MoeLayer,
+}
+
+pub struct LayerCache {
+    pub k: Tensor, // [CAP, NKV, 64] BF16
+    pub v: Tensor, // [CAP, NKV, 64] BF16
+    pub cap: usize,
+}
+
+pub struct ModelCache {
+    pub layers: Vec<LayerCache>,
+    pub max_seq: usize,
+    pub ids: Vec<u32>,
+}
+
+impl ModelCache {
+    pub fn new(cfg: &GptOssConfig, max_seq: usize, prefill_chunk: usize, dev: Device) -> R<Self> {
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let cap = if cfg.is_sliding(l) {
+                (cfg.sliding_window + prefill_chunk).min(max_seq)
+            } else {
+                max_seq
+            };
+            let k = kern::zeros(vec![cap, cfg.num_key_value_heads, cfg.head_dim], ACT, dev)?;
+            let v = kern::zeros(vec![cap, cfg.num_key_value_heads, cfg.head_dim], ACT, dev)?;
+            layers.push(LayerCache { k, v, cap });
+        }
+        Ok(Self { layers, max_seq, ids: Vec::new() })
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.ids.truncate(len);
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|c| (c.k.numel() + c.v.numel()) * ACT.bytes_for_numel(1))
+            .sum()
+    }
+
+    pub fn move_to(&mut self, dev: Device) -> R<Device> {
+        let prev = self.layers.first().map(|c| c.k.device()).unwrap_or(Device::Cpu);
+        for c in &mut self.layers {
+            c.k = c.k.to_device(dev).map_err(fe)?;
+            c.v = c.v.to_device(dev).map_err(fe)?;
+        }
+        Ok(prev)
+    }
+}
+
+pub struct GptOssModel {
+    pub config: GptOssConfig,
+    pub device: Device,
+    embed: Tensor,  // [V, H] BF16
+    layers: Vec<Layer>,
+    norm: Tensor,   // [H] BF16
+    lm_head: Tensor, // [V, H] BF16
+    cos_table: Tensor, // [max_pos, 32] F32
+    sin_table: Tensor, // [max_pos, 32] F32
+    expert_source: Arc<dyn ExpertSource>,
+    zc_pool: Option<Arc<ZcPool>>,
+    ablit: Mutex<Option<Arc<AblitDirs>>>,
+}
+
+impl GptOssModel {
+    pub fn load(
+        w: &GptOssWeights,
+        device: Device,
+        max_seq: usize,
+        expert_source: Arc<dyn ExpertSource>,
+        zc_pool: Option<Arc<ZcPool>>,
+    ) -> R<Self> {
+        let cfg = w.config.clone();
+        let embed = w.tensor("model.embed_tokens.weight", device, ACT)?;
+        let norm = w.tensor("model.norm.weight", device, ACT)?;
+        let lm_head = if cfg.tie_word_embeddings {
+            embed.clone()
+        } else {
+            w.tensor("lm_head.weight", device, ACT)?
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let p = format!("model.layers.{l}");
+            let input_norm = w.tensor(&format!("{p}.input_layernorm.weight"), device, ACT)?;
+            let post_norm = w.tensor(&format!("{p}.post_attention_layernorm.weight"), device, ACT)?;
+            let ap = format!("{p}.self_attn");
+            let attn = Attn {
+                q_proj: Linear::load(w, &format!("{ap}.q_proj"), cfg.attention_bias, device)?,
+                k_proj: Linear::load(w, &format!("{ap}.k_proj"), cfg.attention_bias, device)?,
+                v_proj: Linear::load(w, &format!("{ap}.v_proj"), cfg.attention_bias, device)?,
+                o_proj: Linear::load(w, &format!("{ap}.o_proj"), cfg.attention_bias, device)?,
+                sinks: w.tensor(&format!("{ap}.sinks"), device, DType::F32)?,
+                window: cfg.window_for(l),
+            };
+            let mp = format!("{p}.mlp");
+            let router_w = w.tensor(&format!("{mp}.router.weight"), device, DType::F32)?;
+            let router_b = w.tensor(&format!("{mp}.router.bias"), device, DType::F32)?;
+            let gate_up_bias = w.tensor(&format!("{mp}.experts.gate_up_proj_bias"), device, ACT)?;
+            let down_bias = w.tensor(&format!("{mp}.experts.down_proj_bias"), device, ACT)?;
+            layers.push(Layer {
+                input_norm,
+                post_norm,
+                attn,
+                moe: MoeLayer {
+                    layer_idx: l,
+                    router_w,
+                    router_b,
+                    gate_up_bias,
+                    down_bias,
+                    zc: Mutex::new(None),
+                    counts: Mutex::new(vec![0.0f32; cfg.num_local_experts]),
+                },
+            });
+        }
+
+        // Таблицы YaRN RoPE [max_pos, head_dim/2] F32 (с учётом attention_factor).
+        let rope_len = max_seq.max(1);
+        let scaled = rope_scaling::resolve(
+            cfg.rope_scaling.as_ref(),
+            cfg.rope_theta as f32,
+            cfg.head_dim,
+            cfg.max_position_embeddings,
+        );
+        let half = cfg.head_dim / 2;
+        let freqs: Vec<f32> = match scaled.freqs {
+            Some(f) => f,
+            None => (0..half)
+                .map(|i| 1.0f32 / (cfg.rope_theta as f32).powf(2.0 * i as f32 / cfg.head_dim as f32))
+                .collect(),
+        };
+        let af = scaled.attn_factor;
+        let mut cos_v = Vec::with_capacity(rope_len * half);
+        let mut sin_v = Vec::with_capacity(rope_len * half);
+        for pos in 0..rope_len {
+            let p = pos as f32;
+            for &f in &freqs {
+                let ang = p * f;
+                cos_v.push(ang.cos() * af);
+                sin_v.push(ang.sin() * af);
+            }
+        }
+        let cos_table = Tensor::from_slice(&cos_v, &[rope_len, half], device).map_err(fe)?;
+        let sin_table = Tensor::from_slice(&sin_v, &[rope_len, half], device).map_err(fe)?;
+
+        Ok(Self {
+            config: cfg,
+            device,
+            embed,
+            layers,
+            norm,
+            lm_head,
+            cos_table,
+            sin_table,
+            expert_source,
+            zc_pool,
+            ablit: Mutex::new(None),
+        })
+    }
+
+    pub fn set_ablit(&self, dirs: Option<Arc<AblitDirs>>) {
+        *self.ablit.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
+    }
+
+    /// Сбросить VRAM-слоты zero-copy (например при парковке или смене бюджета).
+    pub fn drop_zc_layers(&self) {
+        for l in &self.layers {
+            *l.moe.zc.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Сколько слоёв сейчас работают на zero-copy (`ZcLayer`).
+    pub fn zc_active_layers(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| l.moe.zc.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .count()
+    }
+
+    /// Попробовать поднять zero-copy слой для всех слоёв, если зеркало уже готово.
+    fn ensure_zc(&self, moe: &MoeLayer) -> R<bool> {
+        let Some(pool) = &self.zc_pool else { return Ok(false) };
+        let mut guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Ok(true);
+        }
+        let e_n = self.config.num_local_experts;
+        let mut blobs = Vec::with_capacity(e_n);
+        for e in 0..e_n {
+            let Some(b) = self.expert_source.blob_addrs4(moe.layer_idx, e) else {
+                return Ok(false);
+            };
+            blobs.push(b);
+        }
+        let counts = moe.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let has_seed = counts.iter().any(|&c| c > 0.0);
+        let seed = if has_seed { Some(counts.as_slice()) } else { None };
+        let built = ZcLayer::build_from_blobs(
+            &blobs,
+            DType::Ggml(GgmlType::Mxfp4),
+            (2 * self.config.intermediate_size, self.config.hidden_size),
+            (self.config.hidden_size, self.config.intermediate_size),
+            pool,
+            seed,
+        )?;
+        let ok = built.is_some();
+        *guard = built;
+        Ok(ok)
+    }
+
+    /// Прогон последовательности токенов `ids` начиная с позиции `p0`.
+    /// Возвращает логиты последнего токена `[1, V]` (F32) или всех токенов, если `all_logits`.
+    pub fn forward(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, all_logits: bool) -> R<Tensor> {
+        let t = ids.len();
+        if t == 0 {
+            return Err(ModelError::Forward("gpt_oss: пустой вход".into()));
+        }
+        if p0 + t > cache.max_seq {
+            return Err(ModelError::Forward(format!("gpt_oss: контекст {} > ёмкости {}", p0 + t, cache.max_seq)));
+        }
+        let dev = self.device;
+        let ids_t = Tensor::from_slice(ids, &[t], dev).map_err(fe)?;
+        let mut x = self.embed.index_select(0, &ids_t).map_err(fe)?; // [T, H] BF16
+
+        let pos_v: Vec<i32> = (p0..p0 + t).map(|p| p as i32).collect();
+        let pos_t = Tensor::from_slice(&pos_v, &[t], dev).map_err(fe)?;
+        let cos = self.cos_table.narrow(0, p0, t).map_err(fe)?.contiguous().map_err(fe)?;
+        let sin = self.sin_table.narrow(0, p0, t).map_err(fe)?.contiguous().map_err(fe)?;
+        let scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
+        let nh = self.config.num_attention_heads;
+        let nkv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let ablit = self.ablit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            // 1. Attention block
+            let hn = rms_norm(&x, &layer.input_norm, self.config.rms_norm_eps).map_err(fe)?;
+            let q = layer.attn.q_proj.forward(&hn)?; // [T, NH*64]
+            let k = layer.attn.k_proj.forward(&hn)?; // [T, NKV*64]
+            let v = layer.attn.v_proj.forward(&hn)?; // [T, NKV*64]
+
+            // [T, NH, 64] -> [1, NH, T, 64] для apply_rope_with_cossin -> [T, NH, 64]
+            let q4 = q.reshape(vec![t, nh, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?.reshape(vec![1, nh, t, hd]).map_err(fe)?;
+            let k4 = k.reshape(vec![t, nkv, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?.reshape(vec![1, nkv, t, hd]).map_err(fe)?;
+            let q_rot = apply_rope_with_cossin(&q4, &cos, &sin, RopeLayout::Split).map_err(fe)?;
+            let k_rot = apply_rope_with_cossin(&k4, &cos, &sin, RopeLayout::Split).map_err(fe)?;
+            let q_tnh = q_rot.reshape(vec![nh, t, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?;
+            let k_tnh = k_rot.reshape(vec![nkv, t, hd]).map_err(fe)?.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?;
+            let v_tnh = v.reshape(vec![t, nkv, hd]).map_err(fe)?.contiguous().map_err(fe)?;
+
+            let lc = &cache.layers[l];
+            kern::kv_put(&k_tnh, &v_tnh, &lc.k, &lc.v, &pos_t)?;
+            let attn_out = kern::gqa_attn(&q_tnh, &lc.k, &lc.v, &layer.attn.sinks, &pos_t, nh, nkv, layer.attn.window, scale)?;
+            let attn_flat = attn_out.reshape(vec![t, nh * hd]).map_err(fe)?;
+            let o = layer.attn.o_proj.forward(&attn_flat)?;
+            x = x.add(&o).map_err(fe)?;
+
+            // 2. MoE block
+            let hn2 = rms_norm(&x, &layer.post_norm, self.config.rms_norm_eps).map_err(fe)?;
+            let moe_out = self.forward_moe(&layer.moe, &hn2)?;
+            x = x.add(&moe_out).map_err(fe)?;
+
+            if let Some(ab) = &ablit {
+                x = ab.apply(l, x, 1.0)?;
+            }
+        }
+
+        // Обновить историю токенов в кэше
+        cache.ids.truncate(p0);
+        cache.ids.extend_from_slice(ids);
+
+        let h_out = if all_logits || t == 1 {
+            x
+        } else {
+            x.narrow(0, t - 1, 1).map_err(fe)?.contiguous().map_err(fe)?
+        };
+        let h_norm = rms_norm(&h_out, &self.norm, self.config.rms_norm_eps).map_err(fe)?;
+        let wt = self.lm_head.transpose(0, 1).map_err(fe)?;
+        let logits = h_norm.matmul(&wt).map_err(fe)?;
+        kern::to(&logits, DType::F32)
+    }
+
+    fn forward_moe(&self, moe: &MoeLayer, hn: &Tensor) -> R<Tensor> {
+        let t = hn.dims()[0];
+        let h = self.config.hidden_size;
+        let k = self.config.num_experts_per_tok;
+
+        // Роутер в F32: [T, H] @ [H, E] + bias -> top-k -> softmax
+        let hn_f32 = kern::to(hn, DType::F32)?;
+        let r_wt = moe.router_w.transpose(0, 1).map_err(fe)?;
+        let logits = hn_f32.matmul(&r_wt).map_err(fe)?;
+        let (idx_gpu, w_gpu) = kern::router_topk(&logits, &moe.router_b, k)?;
+
+        // Быстрый zero-copy путь для декода (T <= 4): 0 синхронизаций с хостом!
+        if t <= 4 && self.ensure_zc(moe)? {
+            let pool = self.zc_pool.as_ref().unwrap();
+            let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
+            let zc = guard.as_ref().unwrap();
+            let (gu_t, dn_t, iota) = zc.stage(pool, &idx_gpu)?;
+            // Повторить входные строки по K копий на токен в F16 (gemv_mxfp4_indexed ест F16)
+            let x_f16 = kern::to(hn, DType::F16)?;
+            let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
+            let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
+            let x_rows = x_f16.index_select(0, &rep_t).map_err(fe)?;
+            let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, true).map_err(fe)?; // [T*K, 2*I] F16
+            let act = kern::bias_swiglu_oai(
+                &gu,
+                &moe.gate_up_bias,
+                &idx_gpu,
+                Activation::SWIGLU_OAI_ALPHA,
+                self.config.swiglu_limit,
+            )?;
+            let dn = dn_t.gemv_indexed_dense(&iota, &act, true).map_err(fe)?; // [T*K, H] F16
+            return kern::down_bias_weighted_sum(&dn, &moe.down_bias, &idx_gpu, &w_gpu, t, k);
+        }
+
+        // Групповой префилл / фолбэк (T > 4 или нет ZcLayer):
+        // Группируем пары (tok, slot) по эксперту e, считаем каждый активный эксперт
+        // матричным умножением на карте, и собираем взвешенную сумму.
+        let idx_host: Vec<u32> = idx_gpu.to_vec1::<u32>().map_err(fe)?;
+        let w_host: Vec<f32> = w_gpu.to_vec1::<f32>().map_err(fe)?;
+        let e_n = self.config.num_local_experts;
+        let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e_n];
+        {
+            let mut counts = moe.counts.lock().unwrap_or_else(|e| e.into_inner());
+            for tok in 0..t {
+                for s in 0..k {
+                    let e = idx_host[tok * k + s] as usize;
+                    let w = w_host[tok * k + s];
+                    buckets[e].push((tok, w));
+                    counts[e] += 1.0;
+                }
+            }
+        }
+
+        let dev = self.device;
+        let mut acc_host = vec![0.0f32; t * h];
+
+        for (e, pairs) in buckets.iter().enumerate() {
+            if pairs.is_empty() {
+                continue;
+            }
+            let n = pairs.len();
+            let tok_ids: Vec<u32> = pairs.iter().map(|&(tok, _)| tok as u32).collect();
+            let wts: Vec<f32> = pairs.iter().map(|&(_, w)| w).collect();
+            let tok_t = Tensor::from_slice(&tok_ids, &[n], dev).map_err(fe)?;
+            let x_e = hn.index_select(0, &tok_t).map_err(fe)?; // [n, H] BF16
+
+            let (gu_w, dn_w) = self.expert_source.fetch(moe.layer_idx, e, dev)?;
+
+            let gu = gu_w.forward(&x_e).map_err(fe)?; // [n, 2*I] BF16/F16
+            let gu_bf = kern::to(&gu, ACT)?;
+            let e_ids = Tensor::from_slice(&vec![e as u32; n], &[n], dev).map_err(fe)?;
+            let act = kern::bias_swiglu_oai(
+                &gu_bf,
+                &moe.gate_up_bias,
+                &e_ids,
+                Activation::SWIGLU_OAI_ALPHA,
+                self.config.swiglu_limit,
+            )?;
+            let dn = dn_w.forward(&act).map_err(fe)?; // [n, H]
+            let dn_f32 = kern::to(&dn, DType::F32)?;
+            let db = moe.down_bias.narrow(0, e, 1).map_err(fe)?;
+            let db_f32 = kern::to(&db, DType::F32)?;
+            let dn_b = dn_f32.broadcast_add(&db_f32).map_err(fe)?;
+            let w_t = Tensor::from_slice(&wts, &[n, 1], dev).map_err(fe)?;
+            let weighted = dn_b.broadcast_mul(&w_t).map_err(fe)?; // [n, H] F32
+            let w_vec: Vec<f32> = weighted.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(fe)?;
+            for (row_i, &(tok, _)) in pairs.iter().enumerate() {
+                let src = &w_vec[row_i * h..(row_i + 1) * h];
+                let dst = &mut acc_host[tok * h..(tok + 1) * h];
+                for j in 0..h {
+                    dst[j] += src[j];
+                }
+            }
+        }
+        let acc = Tensor::from_slice(&acc_host, &[t, h], dev).map_err(fe)?;
+        kern::to(&acc, ACT)
+    }
+}

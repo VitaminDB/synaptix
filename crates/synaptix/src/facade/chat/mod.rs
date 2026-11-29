@@ -1,4 +1,5 @@
 pub mod channel;
+pub mod harmony;
 pub mod inkling;
 pub mod json_repair;
 pub mod think;
@@ -8,6 +9,7 @@ use synaptix_tokenizer::{Gemma4Ids, Gemma4StreamParser};
 
 use crate::facade::llm::LlmTokenizer;
 use channel::{ChannelIds, ChannelParser};
+use harmony::{HarmonyIds, HarmonyParser};
 use inkling::{InklingIds, InklingParser};
 use think::{ThinkParser, ThinkTags};
 pub use tool_parser::{LlamaJsonParser, RawToolCall, ToolCallParser};
@@ -15,6 +17,7 @@ pub use tool_parser::{LlamaJsonParser, RawToolCall, ToolCallParser};
 pub enum StreamParser {
     ChatML { think: ThinkParser, tools: ToolCallParser },
     Channel(ChannelParser),
+    Harmony(HarmonyParser),
     Gemma(Gemma4StreamParser),
     Llama(LlamaJsonParser),
     Inkling(InklingParser),
@@ -22,6 +25,9 @@ pub enum StreamParser {
 
 impl StreamParser {
     pub fn for_model(tokenizer: &LlmTokenizer, enable_thinking: bool, prompt: &str) -> Self {
+        if let Some(ids) = HarmonyIds::detect(tokenizer) {
+            return Self::Harmony(HarmonyParser::new(ids));
+        }
         if let Some(ids) = ChannelIds::detect(tokenizer) {
             return Self::Channel(ChannelParser::new(ids));
         }
@@ -60,11 +66,14 @@ impl StreamParser {
     }
 
     pub fn is_channel(&self) -> bool {
-        matches!(self, Self::Channel(_))
+        matches!(self, Self::Channel(_) | Self::Harmony(_))
     }
 
     pub fn has_native_stops(tokenizer: &LlmTokenizer) -> bool {
-        ChannelIds::detect(tokenizer).is_some() || gemma4_ids(tokenizer).is_some() || InklingIds::detect(tokenizer).is_some()
+        HarmonyIds::detect(tokenizer).is_some()
+            || ChannelIds::detect(tokenizer).is_some()
+            || gemma4_ids(tokenizer).is_some()
+            || InklingIds::detect(tokenizer).is_some()
     }
 
     pub fn feed(&mut self, id: u32, delta: &str) -> (String, String, String) {
@@ -80,6 +89,10 @@ impl StreamParser {
                 (body, thinking, feed.tool_delta)
             }
             Self::Channel(p) => {
+                let split = p.feed(id, delta);
+                (split.body, split.thinking, split.tool)
+            }
+            Self::Harmony(p) => {
                 let split = p.feed(id, delta);
                 (split.body, split.thinking, split.tool)
             }
@@ -109,6 +122,7 @@ impl StreamParser {
         match self {
             Self::ChatML { tools, .. } => tools.calls_count() > 0 && tools.is_outside(),
             Self::Channel(p) => p.has_closed_call(),
+            Self::Harmony(p) => p.has_closed_call(),
             Self::Gemma(p) => p.has_closed_call(),
             Self::Llama(p) => p.has_closed_call(),
             Self::Inkling(p) => p.has_closed_call(),
@@ -119,6 +133,7 @@ impl StreamParser {
         match self {
             Self::ChatML { tools, .. } => tools.finish().0,
             Self::Channel(p) => p.finish(),
+            Self::Harmony(p) => p.finish(),
             Self::Gemma(p) => p
                 .finish()
                 .into_iter()

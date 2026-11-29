@@ -550,3 +550,201 @@ extern "C" __global__ void ltx_na3d(Hy4Args args) {
     out[0] = __float2bfloat16(a0 / den);
     out[1] = __float2bfloat16(a1 / den);
 }
+
+// ---- GPT-OSS: запись K и V в BF16 кэш ----
+// a0 k [T, NKV*D] bf16; a1 v [T, NKV*D] bf16; a2 k_cache [CAP, NKV*D] bf16;
+// a3 v_cache [CAP, NKV*D] bf16; a4 pos [T] i32; u0 T, u1 NKV*D, u2 CAP.
+extern "C" __global__ void gpt_oss_kv_put(Hy4Args args) {
+    const unsigned t = blockIdx.x, D = args.u[1], CAP = args.u[2];
+    const int pos = ((const int*)args.a[4])[t];
+    const size_t dst_row = (size_t)((unsigned)pos % CAP) * D;
+    const size_t src_row = (size_t)t * D;
+    const __nv_bfloat16* ks = (const __nv_bfloat16*)args.a[0] + src_row;
+    const __nv_bfloat16* vs = (const __nv_bfloat16*)args.a[1] + src_row;
+    __nv_bfloat16* kd = (__nv_bfloat16*)args.a[2] + dst_row;
+    __nv_bfloat16* vd = (__nv_bfloat16*)args.a[3] + dst_row;
+    for (unsigned d = threadIdx.x; d < D; d += blockDim.x) {
+        kd[d] = ks[d];
+        vd[d] = vs[d];
+    }
+}
+
+// ---- GPT-OSS: GQA внимание (head_dim=64) с online-softmax, окном и синками ----
+// a0 q [T, NH, 64] bf16; a1 k_cache [CAP, NKV, 64] bf16; a2 v_cache [CAP, NKV, 64] bf16;
+// a3 sinks [NH] f32; a4 pos [T] i32; a5 out [T, NH, 64] bf16.
+// u0 T, u1 NH, u2 NKV, u3 CAP, u4 window (0 = full causal); f0 scale (1/sqrt(64)).
+// Блок: 128 потоков (4 варпа × 32), каждый поток держит 2 элемента D=64.
+extern "C" __global__ void gpt_oss_gqa_attn(Hy4Args args) {
+    __shared__ float sm[4];
+    __shared__ float sl[4];
+    __shared__ float so[4][64];
+    const unsigned t = blockIdx.x, h = blockIdx.y;
+    const unsigned NH = args.u[1], NKV = args.u[2], CAP = args.u[3], win = args.u[4];
+    const unsigned kv_h = h / (NH / NKV);
+    const int p = ((const int*)args.a[4])[t];
+    const int lo = (win > 0 && p + 1 > (int)win) ? (p - (int)win + 1) : 0;
+    const float scale = args.f[0];
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned wid = threadIdx.x >> 5;
+
+    const __nv_bfloat16* Q = (const __nv_bfloat16*)args.a[0];
+    const __nv_bfloat16* K = (const __nv_bfloat16*)args.a[1];
+    const __nv_bfloat16* V = (const __nv_bfloat16*)args.a[2];
+    const __nv_bfloat162 qv = *(const __nv_bfloat162*)(Q + ((size_t)t * NH + h) * 64ull + lane * 2u);
+    const float q0 = __bfloat162float(qv.x) * scale;
+    const float q1 = __bfloat162float(qv.y) * scale;
+
+    float m = -INFINITY, l = 0.0f, a0 = 0.0f, a1 = 0.0f;
+    for (int j = lo + (int)wid; j <= p; j += 4) {
+        const size_t slot = ((size_t)((unsigned)j % CAP) * NKV + kv_h) * 64ull + lane * 2u;
+        const __nv_bfloat162 kv = *(const __nv_bfloat162*)(K + slot);
+        const float s = warp_sum(q0 * __bfloat162float(kv.x) + q1 * __bfloat162float(kv.y));
+        const __nv_bfloat162 vv = *(const __nv_bfloat162*)(V + slot);
+        const float v0 = __bfloat162float(vv.x), v1 = __bfloat162float(vv.y);
+        if (s > m) {
+            const float sc = (m == -INFINITY) ? 0.0f : expf(m - s);
+            l = l * sc + 1.0f;
+            a0 = a0 * sc + v0;
+            a1 = a1 * sc + v1;
+            m = s;
+        } else {
+            const float e = expf(s - m);
+            l += e;
+            a0 += e * v0;
+            a1 += e * v1;
+        }
+    }
+
+    if (lane == 0) {
+        sm[wid] = m;
+        sl[wid] = l;
+    }
+    so[wid][lane * 2u] = a0;
+    so[wid][lane * 2u + 1u] = a1;
+    __syncthreads();
+
+    if (wid == 0) {
+        const float sink = ((const float*)args.a[3])[h];
+        float mall = sink;
+        for (int w = 0; w < 4; ++w) {
+            if (sl[w] > 0.0f) mall = fmaxf(mall, sm[w]);
+        }
+        float lall = expf(sink - mall);
+        float o0 = 0.0f, o1 = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+            if (sl[w] > 0.0f) {
+                const float sc = expf(sm[w] - mall);
+                lall += sl[w] * sc;
+                o0 += so[w][lane * 2u] * sc;
+                o1 += so[w][lane * 2u + 1u] * sc;
+            }
+        }
+        const float inv = 1.0f / lall;
+        __nv_bfloat16* out = (__nv_bfloat16*)args.a[5] + ((size_t)t * NH + h) * 64ull + lane * 2u;
+        out[0] = __float2bfloat16(o0 * inv);
+        out[1] = __float2bfloat16(o1 * inv);
+    }
+}
+
+// ---- GPT-OSS: роутер (logits + bias -> top-K -> softmax) ----
+// a0 logits [T, E] f32; a1 bias [E] f32; a2 idx [T, K] u32; a3 w [T, K] f32.
+// u0 T, u1 E (<= 256), u2 K (<= 16). Блок: 128 потоков.
+extern "C" __global__ void gpt_oss_router_topk(Hy4Args args) {
+    __shared__ float vals[256];
+    const unsigned t = blockIdx.x, E = args.u[1], K = args.u[2];
+    const float* lg = CPF(0) + (size_t)t * E;
+    const float* bs = CPF(1);
+    for (unsigned e = threadIdx.x; e < E; e += blockDim.x) {
+        vals[e] = lg[e] + bs[e];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned* idx_o = (unsigned*)args.a[2] + (size_t)t * K;
+        float* w_o = PF(3) + (size_t)t * K;
+        float topv[16];
+        for (unsigned k = 0; k < K; ++k) {
+            unsigned best_i = 0;
+            float best_v = -INFINITY;
+            for (unsigned e = 0; e < E; ++e) {
+                if (vals[e] > best_v) {
+                    best_v = vals[e];
+                    best_i = e;
+                }
+            }
+            idx_o[k] = best_i;
+            topv[k] = best_v;
+            vals[best_i] = -INFINITY;
+        }
+        float mx = topv[0];
+        for (unsigned k = 1; k < K; ++k) mx = fmaxf(mx, topv[k]);
+        float s = 0.0f;
+        for (unsigned k = 0; k < K; ++k) {
+            topv[k] = expf(topv[k] - mx);
+            s += topv[k];
+        }
+        const float inv = 1.0f / s;
+        for (unsigned k = 0; k < K; ++k) w_o[k] = topv[k] * inv;
+    }
+}
+
+// ---- GPT-OSS: смещение эксперта + SwiGLU-OAI ----
+// a0 gu [pairs, 2*I] (u2==0 f16, u2==1 bf16); a1 bias [E, 2*I] bf16;
+// a2 idx [pairs] u32; a3 out [pairs, I] (u2==0 f16, u2==1 bf16).
+// u0 pairs, u1 I, u2 dtype_flag; f0 alpha (1.702), f1 limit (7.0).
+extern "C" __global__ void gpt_oss_bias_swiglu_oai(Hy4Args args) {
+    const unsigned p = blockIdx.x;
+    const unsigned d = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned I = args.u[1], bf16 = args.u[2];
+    if (d >= I) return;
+    const unsigned e = ((const unsigned*)args.a[2])[p];
+    const size_t row = (size_t)p * (2u * I);
+    const size_t brow = (size_t)e * (2u * I);
+    const __nv_bfloat16* bs = (const __nv_bfloat16*)args.a[1];
+    float g, u;
+    if (bf16) {
+        const __nv_bfloat16* gu = (const __nv_bfloat16*)args.a[0];
+        g = __bfloat162float(gu[row + d]) + __bfloat162float(bs[brow + d]);
+        u = __bfloat162float(gu[row + I + d]) + __bfloat162float(bs[brow + I + d]);
+    } else {
+        const __half* gu = (const __half*)args.a[0];
+        g = __half2float(gu[row + d]) + __bfloat162float(bs[brow + d]);
+        u = __half2float(gu[row + I + d]) + __bfloat162float(bs[brow + I + d]);
+    }
+    const float alpha = args.f[0], lim = args.f[1];
+    g = fminf(g, lim);
+    u = fminf(fmaxf(u, -lim), lim);
+    const float val = g * sigm(alpha * g) * (u + 1.0f);
+    if (bf16) {
+        ((__nv_bfloat16*)args.a[3])[(size_t)p * I + d] = __float2bfloat16(val);
+    } else {
+        ((__half*)args.a[3])[(size_t)p * I + d] = __float2half(val);
+    }
+}
+
+// ---- GPT-OSS: down_bias + взвешенная сумма по K экспертам ----
+// a0 dn [T*K, H] (u3==0 f16, u3==1 bf16); a1 bias [E, H] bf16;
+// a2 idx [T*K] u32; a3 w [T*K] f32; a4 out [T, H] bf16.
+// u0 T, u1 H, u2 K, u3 dtype_flag.
+extern "C" __global__ void gpt_oss_down_bias_weighted_sum(Hy4Args args) {
+    const unsigned t = blockIdx.x;
+    const unsigned d = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned H = args.u[1], K = args.u[2], bf16 = args.u[3];
+    if (d >= H) return;
+    const __nv_bfloat16* bs = (const __nv_bfloat16*)args.a[1];
+    const unsigned* idx = (const unsigned*)args.a[2];
+    const float* w = CPF(3);
+    float acc = 0.0f;
+    for (unsigned k = 0; k < K; ++k) {
+        const unsigned p = t * K + k;
+        const unsigned e = idx[p];
+        float v;
+        if (bf16) {
+            v = __bfloat162float(((const __nv_bfloat16*)args.a[0])[(size_t)p * H + d]);
+        } else {
+            v = __half2float(((const __half*)args.a[0])[(size_t)p * H + d]);
+        }
+        v += __bfloat162float(bs[(size_t)e * H + d]);
+        acc += w[p] * v;
+    }
+    ((__nv_bfloat16*)args.a[4])[(size_t)t * H + d] = __float2bfloat16(acc);
+}

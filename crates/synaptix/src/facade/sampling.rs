@@ -244,6 +244,16 @@ fn generation_config_preset(bytes: &[u8]) -> Option<SamplingPreset> {
 /// модель с другим набором не требовала правки движка. `reasoning_strength`
 /// (Muse Glimmer) шаблон не проверяет, уровни есть только в карточке модели.
 pub fn reasoning_levels(arch: Option<LlmArch>, template: &str) -> Option<ReasoningLevels> {
+    // GPT-OSS (Harmony): `reasoning_effort` = low | medium | high (по умолчанию medium).
+    if matches!(arch, Some(LlmArch::GptOss)) && template.contains("reasoning_effort") {
+        let levels: Vec<String> = ["low", "medium", "high"].map(String::from).into();
+        return Some(ReasoningLevels {
+            var: ReasoningVar::Effort,
+            levels,
+            default: "medium".to_string(),
+            instruct_default: Some("low".to_string()),
+        });
+    }
     // Hy4-flash: `reasoning_effort not in ['no_think', 'high']`, умолчание —
     // `{%- set reasoning_effort = 'high' %}`; `no_think` — ход без размышлений.
     if let Some(levels) = quoted_list_between(template, "reasoning_effort not in [", ']') {

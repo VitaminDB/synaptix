@@ -112,6 +112,7 @@ pub enum LlmArch {
     Qwen4Exp,
     Inkling2,
     Hy4Flash,
+    GptOss,
 }
 
 /// `qwen3_next`/`qwen3_5`/`qwen3_6`/`qwen3_5_moe`/`minicpmv4_7` → гибрид
@@ -137,6 +138,7 @@ pub fn detect_llm_arch(path: &Path) -> Result<LlmArch, String> {
         "qwen4_exp" | "qwen4_exp_text" => LlmArch::Qwen4Exp,
         "inkling2_loop" | "inkling2_loop_text" | "inkling2" => LlmArch::Inkling2,
         "hy_v4_flash" | "hy_v4_flash_text" => LlmArch::Hy4Flash,
+        "gpt_oss" => LlmArch::GptOss,
         _ if has_moe_experts(path) => {
             return Err(format!(
                 "{key}: MoE-вариант этой архитектуры движок пока не исполняет (плотный Qwen3-путь не знает экспертов)"

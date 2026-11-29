@@ -20,6 +20,7 @@ use synaptix_llm_gemma4::pipeline::{Gemma4Pipeline, MediaInput as Gemma4MediaInp
 use synaptix_llm_llama::pipeline::LlamaPipeline;
 use synaptix_llm_lfm3::pipeline::Lfm3Pipeline;
 use synaptix_llm_inkling2::{Inkling2Pipeline, Inkling2Session};
+use synaptix_llm_gpt_oss::{GptOssPipeline, GptOssSession};
 use synaptix_llm_hy_v4_flash::{Hy4Pipeline, Hy4Session};
 use synaptix_llm_muse_glimmer::pipeline::MusePipeline;
 use synaptix_llm_muse_glimmer::DFlashCache;
@@ -515,6 +516,8 @@ enum LlmPipeline {
     Inkling2(Inkling2Pipeline),
     /// Hy4-flash (tencent): MLA по латентному кэшу, iHC, латентный MoE, engram — свой кэш и сессия.
     Hy4(Hy4Pipeline),
+    /// GPT-OSS (OpenAI): GQA с синками и SWA/Full, YaRN RoPE, MoE 128/4 MXFP4 zero-copy.
+    GptOss(GptOssPipeline),
     Hybrid(HybridPipeline),
     Llama(LlamaPipeline),
     Lfm3(Lfm3Pipeline),
@@ -534,7 +537,7 @@ impl LlmPipeline {
             Self::Gemma3(p) => Some(&mut p.model),
             Self::Gemma4(p) => Some(&mut p.model),
             Self::MuseGlimmer(p) => Some(&mut p.model),
-            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => None,
+            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => None,
         }
     }
 
@@ -547,7 +550,7 @@ impl LlmPipeline {
             Self::Gemma3(p) => Some(&p.model),
             Self::Gemma4(p) => Some(&p.model),
             Self::MuseGlimmer(p) => Some(&p.model),
-            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => None,
+            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => None,
         }
     }
 
@@ -558,6 +561,7 @@ impl LlmPipeline {
             // Позиции — относительный bias, RoPE нет: потолок — контекст модели.
             Self::Inkling2(p) => p.config.text.model_max_length.unwrap_or(1 << 20),
             Self::Hy4(p) => p.config.max_position_embeddings,
+            Self::GptOss(p) => p.config.max_position_embeddings,
             Self::Hybrid(p) => p.model.rope_capacity(),
             Self::Llama(p) => p.model.rope_capacity(),
             Self::Lfm3(p) => p.model.rope_capacity(),
@@ -583,6 +587,7 @@ impl LlmPipeline {
             // сам — переводом экспертов в zero-copy, затем KV в MXFP8.
             Self::Inkling2(p) => p.kv_bytes_per_token(),
             Self::Hy4(p) => p.kv_bytes_per_token(),
+            Self::GptOss(p) => p.kv_bytes_per_token(),
             // Кэш MTP-головы растёт вместе с контекстом (у Qwen3.8-27B — плотный
             // слой, 4 КБ на токен: на 262К это гигабайт, которого плану
             // не хватало — сессия падала по памяти при создании).
@@ -613,7 +618,7 @@ impl LlmPipeline {
             Self::MuseGlimmer(p) => Some((p.model.block_bytes(), p.model.block_count())),
             // У Qwen4Exp свой оффлоад — кэш экспертов; у Inkling-2 — свой режим
             // памяти по длине сессии (эксперты zero-copy, KV MXFP8).
-            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => None,
+            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => None,
         }
     }
 
@@ -634,7 +639,7 @@ impl LlmPipeline {
             Self::Lfm3(p) => p.model.block_bytes_max(),
             Self::Gemma3(p) => p.model.block_bytes_max(),
             Self::MuseGlimmer(p) => p.model.block_bytes_max(),
-            Self::Gemma4(_) | Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => 0,
+            Self::Gemma4(_) | Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => 0,
         }
     }
 
@@ -647,7 +652,7 @@ impl LlmPipeline {
             Self::Gemma3(p) => Some(p.model.resident_blocks()),
             Self::Gemma4(_) => None,
             Self::MuseGlimmer(p) => Some(p.model.resident_blocks()),
-            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => None,
+            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => None,
         }
     }
 
@@ -669,7 +674,7 @@ impl LlmPipeline {
             Self::Lfm3(p) => p.model.map_embeddings(),
             Self::Gemma3(p) => p.model.map_embeddings(),
             Self::MuseGlimmer(p) => p.model.map_embeddings(),
-            Self::Gemma4(_) | Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => false,
+            Self::Gemma4(_) | Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => false,
         }
     }
 
@@ -682,7 +687,7 @@ impl LlmPipeline {
             Self::Gemma3(p) => Some(p.model.set_block_residency(resident)),
             Self::Gemma4(_) => None,
             Self::MuseGlimmer(p) => Some(p.model.set_block_residency(resident)),
-            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) => None,
+            Self::Qwen4Exp(_) | Self::Inkling2(_) | Self::Hy4(_) | Self::GptOss(_) => None,
         }
     }
 
@@ -692,7 +697,7 @@ impl LlmPipeline {
             Self::Qwen4Exp(p) => p.kv_fixed_bytes(batch, max_seq),
             // Кольца SWA-слотов (окно + чанк префилла) и состояния свёрток.
             Self::Inkling2(p) => p.kv_fixed_bytes(),
-            Self::Hy4(_) => 0,
+            Self::Hy4(_) | Self::GptOss(_) => 0,
             Self::Hybrid(p) => p.model.kv_fixed_bytes(batch, max_seq),
             Self::Llama(p) => p.model.kv_fixed_bytes(batch, max_seq),
             Self::Lfm3(p) => p.model.kv_fixed_bytes(batch, max_seq),
@@ -821,6 +826,10 @@ impl LlmPipeline {
                 .map(|_| ())
                 .map_err(|e| LlmError(e.to_string())),
             LlmPipeline::Hy4(p) => p
+                .generate_streaming(prompt_ids, &cfg, sink)
+                .map(|_| ())
+                .map_err(|e| LlmError(e.to_string())),
+            LlmPipeline::GptOss(p) => p
                 .generate_streaming(prompt_ids, &cfg, sink)
                 .map(|_| ())
                 .map_err(|e| LlmError(e.to_string())),
@@ -1078,6 +1087,8 @@ enum SessionKind {
     Inkling2(Box<Inkling2Session>),
     /// Hy4-flash: латентный KV и ключи индексатора — своя сессия ([`Hy4Session`]).
     Hy4(Box<Hy4Session>),
+    /// GPT-OSS: BF16 KV (SWA 128 + Full) — своя сессия ([`GptOssSession`]).
+    GptOss(Box<GptOssSession>),
 }
 
 impl LlmKvSession {
@@ -1101,6 +1112,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => s.set_resume_at(at),
             SessionKind::Inkling2(s) => s.set_resume_at(at),
             SessionKind::Hy4(s) => s.set_resume_at(at),
+            SessionKind::GptOss(s) => s.set_resume_at(at),
             _ => self.resume_at = at,
         }
     }
@@ -1112,6 +1124,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => s.resume_at(),
             SessionKind::Inkling2(s) => s.resume_at(),
             SessionKind::Hy4(s) => s.resume_at(),
+            SessionKind::GptOss(s) => s.resume_at(),
             _ => self.resume_at,
         }
     }
@@ -1123,6 +1136,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => s.cached_tokens(),
             SessionKind::Inkling2(s) => s.cached_tokens(),
             SessionKind::Hy4(s) => s.cached_tokens(),
+            SessionKind::GptOss(s) => s.cached_tokens(),
             _ => self.ids.len(),
         }
     }
@@ -1139,6 +1153,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => return s.reusable(prompt_ids),
             SessionKind::Inkling2(s) => return s.reusable(prompt_ids),
             SessionKind::Hy4(s) => return s.reusable(prompt_ids),
+            SessionKind::GptOss(s) => return s.reusable(prompt_ids),
             _ => {}
         }
         let n = self.ids.len();
@@ -1183,6 +1198,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => s.reusable(prompt_ids),
             SessionKind::Inkling2(s) => s.reusable(prompt_ids),
             SessionKind::Hy4(s) => s.reusable(prompt_ids),
+            SessionKind::GptOss(s) => s.reusable(prompt_ids),
         }
     }
 
@@ -1234,6 +1250,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => s.invalidate(),
             SessionKind::Inkling2(s) => s.invalidate(),
             SessionKind::Hy4(s) => s.invalidate(),
+            SessionKind::GptOss(s) => s.invalidate(),
         }
     }
 
@@ -1274,6 +1291,9 @@ impl LlmKvSession {
             SessionKind::Hy4(s) => {
                 moved += s.park_to_host().map_err(|e| LlmError(e.to_string()))?;
             }
+            SessionKind::GptOss(s) => {
+                moved += s.park_to_host().map_err(|e| LlmError(e.to_string()))?;
+            }
         }
         Ok(moved)
     }
@@ -1312,6 +1332,9 @@ impl LlmKvSession {
             SessionKind::Hy4(s) => {
                 moved += s.unpark_to(device).map_err(|e| LlmError(e.to_string()))?;
             }
+            SessionKind::GptOss(s) => {
+                moved += s.unpark_to(device).map_err(|e| LlmError(e.to_string()))?;
+            }
         }
         Ok(moved)
     }
@@ -1334,6 +1357,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => s.is_parked(),
             SessionKind::Inkling2(s) => s.is_parked(),
             SessionKind::Hy4(s) => s.is_parked(),
+            SessionKind::GptOss(s) => s.is_parked(),
             _ => self.kv.is_parked(),
         }
     }
@@ -1359,6 +1383,7 @@ impl LlmKvSession {
             SessionKind::Qwen4Exp(s) => total += s.device_bytes(),
             SessionKind::Inkling2(s) => total += s.device_bytes(),
             SessionKind::Hy4(s) => total += s.device_bytes(),
+            SessionKind::GptOss(s) => total += s.device_bytes(),
         }
         total
     }
@@ -1381,7 +1406,7 @@ impl LlmKvSession {
             }
             SessionKind::Plain => {}
             // Qwen4Exp и Inkling-2 сбрасывают свой кэш сами, внутри хода.
-            SessionKind::Qwen4Exp(_) | SessionKind::Inkling2(_) | SessionKind::Hy4(_) => {}
+            SessionKind::Qwen4Exp(_) | SessionKind::Inkling2(_) | SessionKind::Hy4(_) | SessionKind::GptOss(_) => {}
         }
     }
 }
@@ -1479,6 +1504,10 @@ impl RuntimeProbe {
                 ..Default::default()
             },
             LlmPipeline::Hy4(p) => Self {
+                layers: Some(synaptix_llm_common::placement::LayerProbe::all_resident(p.config.num_hidden_layers)),
+                ..Default::default()
+            },
+            LlmPipeline::GptOss(p) => Self {
                 layers: Some(synaptix_llm_common::placement::LayerProbe::all_resident(p.config.num_hidden_layers)),
                 ..Default::default()
             },
@@ -1718,6 +1747,7 @@ impl Llm {
                         | LlmPipeline::Qwen4Exp(_)
                         | LlmPipeline::Inkling2(_)
                         | LlmPipeline::Hy4(_)
+                        | LlmPipeline::GptOss(_)
                 )
             })
             .unwrap_or(false)
@@ -1877,6 +1907,18 @@ impl Llm {
                     lora_gen: 0,
                 }))
             }
+            LlmPipeline::GptOss(p) => {
+                let session = p.new_session(ctx).map_err(|e| LlmError(e.to_string()))?;
+                Ok(Some(LlmKvSession {
+                    kv: LlmKvCache { layers: Vec::new(), seq_len: 0, max_seq: ctx, decode_graph: Default::default() },
+                    ids: Vec::new(),
+                    ctx_tokens: ctx,
+                    kind: SessionKind::GptOss(Box::new(session)),
+                    media: Vec::new(),
+                    resume_at: None,
+                    lora_gen: 0,
+                }))
+            }
         }
     }
 
@@ -1938,12 +1980,17 @@ impl Llm {
                 p.grow_session(s, ctx_tokens).map_err(|e| err(&e))?;
                 session.kv.max_seq = s.ctx_tokens();
             }
+            (LlmPipeline::GptOss(p), SessionKind::GptOss(s)) => {
+                p.grow_session(s, ctx_tokens).map_err(|e| err(&e))?;
+                session.kv.max_seq = s.ctx_tokens();
+            }
             _ => return Err(LlmError("префикс-KV: сессия от другой модели".into())),
         }
         session.ctx_tokens = match &session.kind {
             SessionKind::Qwen4Exp(s) => s.ctx_tokens(),
             SessionKind::Inkling2(s) => s.ctx_tokens(),
             SessionKind::Hy4(s) => s.ctx_tokens(),
+            SessionKind::GptOss(s) => s.ctx_tokens(),
             _ => ctx_tokens.max(2),
         };
         Ok(())
@@ -3378,6 +3425,15 @@ impl<'a> LlmGeneration<'a> {
                     .map_err(|e| LlmError(e.to_string()))?;
                 Ok(reuse)
             }
+            LlmPipeline::GptOss(p) => {
+                let SessionKind::GptOss(s) = &mut session.kind else {
+                    return Err(LlmError("префикс-KV: сессия от другой модели".into()));
+                };
+                let (_, _, reuse) = p
+                    .generate_cached_streaming(s, prompt_ids, &cfg, &mut sink)
+                    .map_err(|e| LlmError(e.to_string()))?;
+                Ok(reuse)
+            }
             // Плотные декодеры: точка возврата — весь промпт, кэш усекается
             // по `seq_len`. Медиа у них нет, так что `session.media` пуст.
             LlmPipeline::Qwen3(p) => {
@@ -4368,6 +4424,10 @@ pub fn load_llm(
         LlmArch::Hy4Flash => Hy4Pipeline::load(path, device, max_seq)
             .map(LlmPipeline::Hy4)
             .map_err(|e| LlmError(format!("load hy4-flash: {e}")))?,
+        // GPT-OSS (120B/20B): нативные MXFP4 эксперты с zero-copy из закреплённой RAM + слоты VRAM.
+        LlmArch::GptOss => GptOssPipeline::load(path, device, max_seq)
+            .map(LlmPipeline::GptOss)
+            .map_err(|e| LlmError(format!("load gpt-oss: {e}")))?,
         LlmArch::Hybrid => HybridPipeline::load_with_precision_mtp(
             path,
             device,
