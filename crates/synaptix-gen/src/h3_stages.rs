@@ -260,8 +260,8 @@ impl H3Model {
         let variant = if ref_sources.is_empty() { h3::config::H3Variant::Fl2va } else { h3::config::H3Variant::Ref2va };
         let source = h3::H3Source::open(&self.model, variant).map_err(err)?;
         let audio_secs = refs.iter().filter(|p| is_audio(p)).filter_map(|p| media_seconds(p)).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))));
-        // предел ролика — 18 с при любом разрешении (решение пользователя: длиннее — дольше, но работает)
-        let want_secs = audio_secs.or((size.seconds > 0.0).then_some(size.seconds)).unwrap_or(5.0).clamp(1.0, 18.0);
+        // предел ролика MiniMax-H3 — 15 с по спецификации модели (длиннее — делить на ролики с бесшовной сшивкой)
+        let want_secs = audio_secs.or((size.seconds > 0.0).then_some(size.seconds)).unwrap_or(5.0).clamp(1.0, 15.0);
         let frame_count = if overlap_frames > 0 {
             let want_new = (want_secs * FPS).round() as usize;
             h3::config::snap_frame_count(overlap_frames + want_new)
@@ -330,7 +330,8 @@ impl H3Model {
         let quant_dit = self.quant;
         // Квантованный DiT — и внимание в FP8 (e4m3 QKᵀ и P·V).
         let _fp8 = synaptix_core::precision::AttentionFp8Guard::new(quant_dit.is_quantized());
-        let steps = if steps > 0 { steps } else { 20 };
+        let default_steps = self.lora.as_ref().and_then(|(p, _)| crate::video::lora_steps(p)).unwrap_or(20);
+        let steps = if steps > 0 { steps } else { default_steps };
         let geometry = c.geometry;
         let source = &c.source;
         let mut ckpt = h3::H3Checkpoint::open_source(source.clone(), device, COMPUTE).map_err(err)?;
@@ -338,7 +339,20 @@ impl H3Model {
             let lw = h3::LoraWeights::open(p, device, *s).map_err(|e| format!("LoRA {}: {e}", p.display()))?;
             ckpt = ckpt.with_lora(std::sync::Arc::new(lw));
         }
-        let mut sched = h3::H3Scheduler::new(steps, ckpt.config.sigma_shift_video as f64, ckpt.config.sigma_shift_audio as f64);
+        let (mut shift_v, mut shift_a) = (ckpt.config.sigma_shift_video as f64, ckpt.config.sigma_shift_audio as f64);
+        if let Some((p, _)) = &self.lora {
+            let fname = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if fname.contains("dmad") {
+                shift_v = 12.0;
+                shift_a = 2.0;
+                eprintln!("[h3] LoRA DMAD: сдвиг сигм {shift_v}/{shift_a}");
+            } else if fname.contains("768p") && !fname.contains("v1.2") {
+                shift_v = 6.0;
+                shift_a = 3.0;
+                eprintln!("[h3] Turbo LoRA 768p: сдвиг сигм {shift_v}/{shift_a}");
+            }
+        }
+        let mut sched = h3::H3Scheduler::new(steps, shift_v, shift_a);
         let conditioning = h3::pipeline::Conditioning { context: c.cond.hidden.clone(), text_tags: c.cond.tags.clone() };
         let mut dreq = h3::pipeline::DenoiseRequest::new(geometry, &conditioning);
         if let Some((p, _)) = &self.lora {
