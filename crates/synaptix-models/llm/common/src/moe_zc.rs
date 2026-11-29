@@ -127,6 +127,10 @@ impl ZcPool {
         self.min_slots.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn min_slots(&self) -> usize {
+        self.min_slots.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn slots_per_layer(&self) -> usize {
         self.slots_per_layer.load(std::sync::atomic::Ordering::Relaxed)
     }

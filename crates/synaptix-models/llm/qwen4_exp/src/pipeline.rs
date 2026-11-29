@@ -75,6 +75,9 @@ impl VideoPromptInfo {
 pub struct Qwen4ExpPipeline {
     /// Пул декода MoE без синхронизации (`SYN_QWEN4EXP_ZC=1`).
     zc_pool: Option<Arc<synaptix_llm_common::moe_zc::ZcPool>>,
+    /// Реальный размер одного эксперта в байтах (по стопкам бандла: IQ3_S-128,
+    /// NVFP4, MXFP8 и т.д.) — для точного расчёта числа слотов zero-copy.
+    zc_expert_bytes: usize,
     /// Pinned-зеркало стопок экспертов в RAM (см. [`em::host_mirror`]).
     /// Первое поле — гард умирает раньше модели, а с ней и mmap-диапазонов,
     /// на которые он ссылается.
@@ -445,8 +448,25 @@ impl Qwen4ExpPipeline {
         // Декод MoE без синхронизации: только эксперты из бандла с зеркалом в
         // RAM. Старый кэш нужен лишь префиллу — ужимаем его потолок, место
         // отдадут слотам на первом декоде.
+        let zc_expert_bytes: usize = {
+            use em::BundleStacks;
+            let active_layers = stacks.as_deref().map_or(0, |s| {
+                (0..s.expert_layers()).filter(|&l| s.stack_key(l, "gate_up_proj").is_some()).count()
+            });
+            let total = experts_bytes as usize;
+            let m = &config.moe;
+            let fallback = (2 * m.moe_intermediate_size * m.hidden_size + m.hidden_size * m.moe_intermediate_size) * 9 / 16;
+            if total > 0 && active_layers > 0 && m.num_experts > 0 {
+                total / (active_layers * m.num_experts)
+            } else {
+                fallback
+            }
+        };
         let zc_pool = if zc_on() && lazy && host_mirror.is_some() && one_blob {
             let pool = synaptix_llm_common::moe_zc::ZcPool::new(device);
+            // 16 слотов/слой в zero-copy (CUDA-графы, без синка с CPU)
+            // заметно быстрее отката на старый кэш экспертов.
+            pool.set_min_slots(16);
             model.attach_zc(&pool);
             if let Some(cache) = model.expert_cache() {
                 cache.set_ceiling(zc_prefill_cache_bytes());
@@ -472,6 +492,7 @@ impl Qwen4ExpPipeline {
             placement,
             spec_counters: Arc::default(),
             zc_pool,
+            zc_expert_bytes,
             _host_mirror: host_mirror,
             model,
             vision: None,
@@ -1792,7 +1813,10 @@ impl Qwen4ExpPipeline {
         }
         let Device::Cuda(ord) = self.model.device else { return };
         if let Some(cache) = self.model.expert_cache() {
-            cache.set_capacity(zc_prefill_cache_bytes().min(cache.ceiling_bytes()));
+            // На декоде с zero-copy старый кэш экспертов не нужен — сжимаем до
+            // 256 МБ, освобождая VRAM под слоты zero-copy (на префилле потолок
+            // 2,5 ГБ возвращается через `fit_to_vram`).
+            cache.set_capacity((256usize << 20).min(cache.ceiling_bytes()));
         }
         // Все пулы, включая общий: после длинного префилла он держит
         // гигабайты освобождённых временных буферов.
@@ -1822,13 +1846,26 @@ impl Qwen4ExpPipeline {
         let headroom = std::env::var("SYN_QWEN4EXP_ZC_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2048) << 20;
         let reserve = decode_reserve(&self.config) + (768usize << 20) + headroom;
         let layers = self.config.num_hidden_layers + self.mtp.is_some() as usize;
-        // Байт на слот: gate_up + down одного эксперта (9/16 для NVFP4 с
-        // раздельными масштабами, 7/16 для одноблобного IQ3_S-128).
+        // Реальный размер эксперта из стопок бандла (IQ3_S-128 = 7/16, NVFP4 = 9/16 и т.д.).
         let m = &self.config.moe;
-        let num = if zc_split_on() { 9 } else { 7 };
-        let per_expert = (2 * m.moe_intermediate_size * m.hidden_size + m.hidden_size * m.moe_intermediate_size) * num / 16;
-        let slots = free.saturating_sub(reserve) / layers.max(1) / per_expert.max(1);
-        let slots = slots.min(m.num_experts);
+        let per_expert = self.zc_expert_bytes.max(1);
+        let slots = (free.saturating_sub(reserve) / layers.max(1) / per_expert).min(m.num_experts);
+        let min_req = pool.min_slots().min(m.num_experts);
+        if slots < min_req {
+            // Не оставляем мёртвое ненулевое значение в пуле — иначе следующий
+            // ход не пересчитает слоты даже после освобождения VRAM.
+            pool.set_slots_per_layer(0);
+            if let Some(cache) = self.model.expert_cache() {
+                cache.fit_to_vram(decode_reserve(&self.config));
+            }
+            eprintln!(
+                "[qwen4_exp] zero-copy: мало свободной VRAM ({:.1} ГБ, слотов {} < порога {}) — откат на кэш экспертов",
+                free as f64 / (1u64 << 30) as f64,
+                slots,
+                min_req,
+            );
+            return;
+        }
         pool.set_slots_per_layer(slots);
         eprintln!(
             "[qwen4_exp] zero-copy: слотов VRAM {} на слой ({:.1} ГБ), свободно было {:.1} ГБ",
