@@ -987,6 +987,8 @@ impl Backend for CudaBackend {
         #[repr(transparent)]
         struct Arg(synaptix_core::backend::ZcLaunch);
         unsafe impl cudarc::driver::DeviceRepr for Arg {}
+        type Fns = (usize, Arc<cudarc::driver::CudaModule>, cudarc::driver::CudaFunction, cudarc::driver::CudaFunction, cudarc::driver::CudaFunction, cudarc::driver::CudaFunction, cudarc::driver::CudaFunction, cudarc::driver::CudaFunction);
+        static CACHE: std::sync::OnceLock<parking_lot::Mutex<Vec<Fns>>> = std::sync::OnceLock::new();
         let synaptix_core::device::Device::Cuda(ord) = device else {
             return Err(SynaptixError::Unsupported("moe_zc_lru: не CUDA"));
         };
@@ -1001,7 +1003,24 @@ impl Backend for CudaBackend {
         } else {
             synaptix_core::device::cuda::default_stream(ord)?
         };
-        let fns = zc_stage_fns(&ctx)?;
+        let key = Arc::as_ptr(&ctx) as usize;
+        let (lru, copy, router, router_bf16, topk, lru_w) = {
+            let mut g = CACHE.get_or_init(|| parking_lot::Mutex::new(Vec::new())).lock();
+            match g.iter().find(|f| f.0 == key) {
+                Some(f) => (f.2.clone(), f.3.clone(), f.4.clone(), f.5.clone(), f.6.clone(), f.7.clone()),
+                None => {
+                    let m = crate::kernels::compile::compile_module(&ctx, include_str!("cu/fused/moe_zc_stage.cu"), "moe_zc_stage.cu")?;
+                    let l = crate::kernels::compile::load_fn(&m, "zc_lru")?;
+                    let c = crate::kernels::compile::load_fn(&m, "zc_copy")?;
+                    let r = crate::kernels::compile::load_fn(&m, "zc_router")?;
+                    let rb = crate::kernels::compile::load_fn(&m, "zc_router_bf16")?;
+                    let t = crate::kernels::compile::load_fn(&m, "zc_topk")?;
+                    let lw = crate::kernels::compile::load_fn(&m, "zc_lru_w")?;
+                    g.push((key, m, l.clone(), c.clone(), r.clone(), rb.clone(), t.clone(), lw.clone()));
+                    (l, c, r, rb, t, lw)
+                }
+            }
+        };
         if (a.gu_bytes | a.dn_bytes | a.gu_s_bytes | a.dn_s_bytes) % 16 != 0 {
             return Err(SynaptixError::Unsupported("moe_zc_lru: размеры блобов не кратны 16"));
         }
@@ -1013,63 +1032,26 @@ impl Backend for CudaBackend {
             if a.experts > 1024 || a.k == 0 || a.k > 64 || a.h % 4 != 0 || a.rows * a.k != a.pairs {
                 return Err(SynaptixError::Unsupported("moe_zc_lru: форма роутера"));
             }
-            let mut b = stream.launch_builder(if bf16 { &fns.router_bf16 } else { &fns.router });
+            let mut b = stream.launch_builder(if bf16 { &router_bf16 } else { &router });
             b.arg(&arg);
             unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.experts.div_ceil(8), a.rows, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
                 .map_err(|e| SynaptixError::Cuda(format!("launch zc_router: {e:?}")))?;
-            let mut b = stream.launch_builder(&fns.topk);
+            let mut b = stream.launch_builder(&topk);
             b.arg(&arg);
             unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
                 .map_err(|e| SynaptixError::Cuda(format!("launch zc_topk: {e:?}")))?;
         }
-        if !prefetch && a.cpu_mailbox != 0 && a.cpu_state != 0 && a.cpu_num > 0 {
-            let mut b = stream.launch_builder(&fns.lru_hybrid);
-            b.arg(&arg);
-            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
-                .map_err(|e| SynaptixError::Cuda(format!("launch zc_lru_hybrid: {e:?}")))?;
-        } else {
-            // Шаг декода (до 32 пар) — варп-версия; `SYN_ZC_LRU_SERIAL=1` — прежняя.
-            static FORCE_SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let serial = prefetch || a.pairs > 32 || *FORCE_SERIAL.get_or_init(|| std::env::var("SYN_ZC_LRU_SERIAL").is_ok());
-            let mut b = stream.launch_builder(if serial { &fns.lru } else { &fns.lru_w });
-            b.arg(&arg);
-            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }
-                .map_err(|e| SynaptixError::Cuda(format!("launch zc_lru: {e:?}")))?;
-        }
-        let mut b = stream.launch_builder(&fns.copy);
+        // Шаг декода (до 32 пар) — варп-версия; `SYN_ZC_LRU_SERIAL=1` — прежняя.
+        static FORCE_SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let serial = prefetch || a.pairs > 32 || *FORCE_SERIAL.get_or_init(|| std::env::var("SYN_ZC_LRU_SERIAL").is_ok());
+        let mut b = stream.launch_builder(if serial { &lru } else { &lru_w });
+        b.arg(&arg);
+        unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }
+            .map_err(|e| SynaptixError::Cuda(format!("launch zc_lru: {e:?}")))?;
+        let mut b = stream.launch_builder(&copy);
         b.arg(&arg);
         unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.pairs, 16, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
             .map_err(|e| SynaptixError::Cuda(format!("launch zc_copy: {e:?}")))?;
-        Ok(())
-    }
-
-    fn moe_zc_cpu_wait_add(
-        &self,
-        device: synaptix_core::device::Device,
-        mailbox: u64,
-        cpu_state: u64,
-        out_ptr: u64,
-        out_dtype: synaptix_core::dtype::DType,
-        numel: usize,
-    ) -> Result<()> {
-        use cudarc::driver::PushKernelArg;
-        let synaptix_core::device::Device::Cuda(ord) = device else {
-            return Err(SynaptixError::Unsupported("moe_zc_cpu_wait_add: не CUDA"));
-        };
-        let dt: u32 = match out_dtype {
-            synaptix_core::dtype::DType::F16 => 0,
-            synaptix_core::dtype::DType::BF16 => 1,
-            synaptix_core::dtype::DType::F32 => 2,
-            _ => return Err(SynaptixError::Unsupported("moe_zc_cpu_wait_add: только F16/BF16/F32")),
-        };
-        let ctx = synaptix_core::device::cuda::get(ord)?;
-        let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let fns = zc_stage_fns(&ctx)?;
-        let n = numel as u32;
-        let mut b = stream.launch_builder(&fns.cpu_wait_add);
-        b.arg(&mailbox).arg(&cpu_state).arg(&out_ptr).arg(&dt).arg(&n);
-        unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
-            .map_err(|e| SynaptixError::Cuda(format!("launch zc_cpu_wait_add: {e:?}")))?;
         Ok(())
     }
 
@@ -7575,40 +7557,4 @@ fn mxfp8_gemv_a16_on() -> bool {
 fn small_m_gemv_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("SYN_LINEAR_GEMV_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
-}
-
-#[derive(Clone)]
-struct ZcStageFns {
-    _module: Arc<cudarc::driver::CudaModule>,
-    lru: cudarc::driver::CudaFunction,
-    lru_w: cudarc::driver::CudaFunction,
-    lru_hybrid: cudarc::driver::CudaFunction,
-    copy: cudarc::driver::CudaFunction,
-    router: cudarc::driver::CudaFunction,
-    router_bf16: cudarc::driver::CudaFunction,
-    topk: cudarc::driver::CudaFunction,
-    cpu_wait_add: cudarc::driver::CudaFunction,
-}
-
-fn zc_stage_fns(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<ZcStageFns> {
-    static CACHE: std::sync::OnceLock<parking_lot::Mutex<Vec<(usize, ZcStageFns)>>> = std::sync::OnceLock::new();
-    let key = Arc::as_ptr(ctx) as usize;
-    let mut g = CACHE.get_or_init(|| parking_lot::Mutex::new(Vec::new())).lock();
-    if let Some((_, f)) = g.iter().find(|(k, _)| *k == key) {
-        return Ok(f.clone());
-    }
-    let m = crate::kernels::compile::compile_module(ctx, include_str!("cu/fused/moe_zc_stage.cu"), "moe_zc_stage.cu")?;
-    let f = ZcStageFns {
-        lru: crate::kernels::compile::load_fn(&m, "zc_lru")?,
-        lru_w: crate::kernels::compile::load_fn(&m, "zc_lru_w")?,
-        lru_hybrid: crate::kernels::compile::load_fn(&m, "zc_lru_hybrid")?,
-        copy: crate::kernels::compile::load_fn(&m, "zc_copy")?,
-        router: crate::kernels::compile::load_fn(&m, "zc_router")?,
-        router_bf16: crate::kernels::compile::load_fn(&m, "zc_router_bf16")?,
-        topk: crate::kernels::compile::load_fn(&m, "zc_topk")?,
-        cpu_wait_add: crate::kernels::compile::load_fn(&m, "zc_cpu_wait_add")?,
-        _module: m,
-    };
-    g.push((key, f.clone()));
-    Ok(f)
 }

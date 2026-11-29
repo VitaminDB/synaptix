@@ -225,41 +225,6 @@ impl Drop for ZcLayer {
     }
 }
 
-/// Параметры гибридного CPU-офлоада промахов кэша (Basalt zero-sync ring-buffer).
-#[derive(Clone, Copy)]
-pub struct ZcHybridSpec<'a> {
-    pub x: &'a Tensor,
-    pub wts: &'a Tensor,
-    pub rows: usize,
-    pub k: usize,
-    pub h: usize,
-    pub inter: usize,
-    pub act_kind: u32,
-    pub act_clamp: f32,
-    /// Доля уникальных промахов кэша для CPU в процентах (0..=100; по умолчанию 55).
-    pub cpu_pct: u32,
-}
-
-/// Глобальное устройство-состояние `[seq, active]` (U32[2] на карте) + адрес
-/// mapped pinned `ZcCpuMailbox`, общее для всех слоёв и пулов на данном GPU.
-fn global_cpu_channel(device: Device) -> Option<(u64, u64)> {
-    let pool = synaptix_kernels_cpu::quant::zc_cpu_pool::ZcCpuPool::global()?;
-    static STATES: std::sync::OnceLock<Mutex<std::collections::HashMap<Device, (Tensor, u64)>>> =
-        std::sync::OnceLock::new();
-    let mut g = STATES.get_or_init(|| Mutex::new(Default::default())).lock().ok()?;
-    if let Some((_, st_addr)) = g.get(&device) {
-        return Some((pool.mailbox_dev_ptr(), *st_addr));
-    }
-    if synaptix_core::device::cuda::graph_capturing() {
-        return None;
-    }
-    let st = Tensor::zeros(vec![2], DType::U32, device).ok()?;
-    let st_addr = st.device_address()?;
-    g.insert(device, (st, st_addr));
-    Some((pool.mailbox_dev_ptr(), st_addr))
-}
-
-/// Таблицы по парам шага + опциональный гибридный CPU-офлоад промахов.
 impl ZcLayer {
     /// Собрать слой: самые частые на префилле эксперты — сразу в слоты (DMA
     /// в loader-стриме, default ждёт событие — хост нет), остальные — в RAM.
@@ -400,11 +365,6 @@ impl ZcLayer {
         } else {
             None
         };
-        if shuffled && dtype == DType::NVFP4 {
-            // Прогреваем mapped pinned mailbox + устройство-состояние [seq, active]
-            // заранее, до захвата CUDA-графа.
-            let _ = global_cpu_channel(dev);
-        }
         let me = Self {
             tab_gu: t_i64(tab_gu)?,
             tab_dn: t_i64(tab_dn)?,
@@ -508,22 +468,6 @@ impl ZcLayer {
         idx: &Tensor,
         route: Option<(&Tensor, &Tensor, &Tensor)>,
     ) -> Result<(ExpertTable, ExpertTable, Tensor), ModelError> {
-        let (gu, dn, iota, _) = self.stage_hybrid(pool, idx, route, None)?;
-        Ok((gu, dn, iota))
-    }
-
-    /// Как [`Self::stage_routed`], но при `hybrid = Some(...)` и перемешанном
-    /// NVFP4 делит промахи кэша между PCIe (GPU) и DDR5 (асинхронный spin-wait
-    /// пул CPU). Возвращает `Some((mailbox, cpu_state))` для последующего
-    /// `moe_zc_cpu_wait_add` в том же CUDA-графе.
-    #[allow(clippy::type_complexity)]
-    pub fn stage_hybrid(
-        &self,
-        pool: &ZcPool,
-        idx: &Tensor,
-        route: Option<(&Tensor, &Tensor, &Tensor)>,
-        hybrid: Option<ZcHybridSpec<'_>>,
-    ) -> Result<(ExpertTable, ExpertTable, Tensor, Option<(u64, u64)>), ModelError> {
         self.resolve_pending()?;
         let pairs = idx.numel();
         let dev = pool.device;
@@ -573,40 +517,6 @@ impl ZcLayer {
             }
             _logits = Some(lg);
         }
-        let mut hybrid_wait = None;
-        if let Some(hyb) = hybrid {
-            use synaptix_kernels_cpu::quant::zc_cpu_pool::{ZC_CPU_MAX_H, ZC_CPU_MAX_PAIRS, ZC_CPU_MAX_ROWS};
-            if self.shuffled
-                && self.dtype == DType::NVFP4
-                && hyb.cpu_pct > 0
-                && hyb.rows > 0
-                && hyb.rows <= ZC_CPU_MAX_ROWS
-                && pairs <= ZC_CPU_MAX_PAIRS
-                && hyb.h <= ZC_CPU_MAX_H
-                && hyb.h % 64 == 0
-                && hyb.inter % 64 == 0
-                && hyb.inter <= 4096
-                && matches!(hyb.x.dtype(), DType::F16 | DType::BF16)
-            {
-                if let Some((mb_ptr, st_ptr)) = global_cpu_channel(dev) {
-                    a.x = addr(hyb.x)?;
-                    a.wts = addr(hyb.wts)?;
-                    a.rows = hyb.rows as u32;
-                    a.k = hyb.k as u32;
-                    a.h = hyb.h as u32;
-                    if hyb.x.dtype() == DType::BF16 {
-                        a._pad |= 2;
-                    }
-                    a.cpu_mailbox = mb_ptr;
-                    a.cpu_state = st_ptr;
-                    a.cpu_num = hyb.cpu_pct.min(100);
-                    a.cpu_inter = hyb.inter as u32;
-                    a.cpu_act_kind = hyb.act_kind;
-                    a.cpu_act_clamp = hyb.act_clamp.to_bits();
-                    hybrid_wait = Some((mb_ptr, st_ptr));
-                }
-            }
-        }
         synaptix_core::tensor::ops::moe_zc_lru(dev, &a).map_err(zerr)?;
         drop(cp);
         let (gu, dn) = match eff_s {
@@ -625,7 +535,7 @@ impl ZcLayer {
         };
         let gu = gu.ok_or_else(|| zerr("таблица gate_up"))?;
         let dn = dn.ok_or_else(|| zerr("таблица down"))?;
-        Ok((gu, dn, pool.iota(pairs)?, hybrid_wait))
+        Ok((gu, dn, pool.iota(pairs)?))
     }
 
     /// Дождаться (на карте, не на хосте) упреждающей подкачки этого слоя:

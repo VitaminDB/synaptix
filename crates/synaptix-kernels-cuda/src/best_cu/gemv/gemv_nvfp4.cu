@@ -314,13 +314,6 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8_batched(
 {
     unsigned int e = blockIdx.z;
     const unsigned char* pw = (const unsigned char*)(size_t)w_ptrs[e];
-    if (pw == nullptr) {
-        unsigned int m = blockIdx.x * 128u + threadIdx.x;
-        if (threadIdx.x < 128u && m < N) {
-            out[(size_t)e * (size_t)N + m] = SYN_TO_OUT(0.0f);
-        }
-        return;
-    }
     const unsigned char* sw = (const unsigned char*)(size_t)sw_ptrs[e];
     const unsigned char* px = (const unsigned char*)(size_t)xp_ptrs[e];
     const unsigned char* sx = (const unsigned char*)(size_t)xs_ptrs[e];
@@ -610,23 +603,6 @@ __device__ __forceinline__ void indexed_splitk_mt(
     if (ex >= experts) ex = 0u;
     const unsigned char* pw = (const unsigned char*)(size_t)w_table[ex];
     const unsigned char* sw = (const unsigned char*)(size_t)s_table[ex];
-    if (pw == nullptr) {
-        if (!acc) {
-            unsigned int warp = threadIdx.x >> 5;
-            unsigned int tg = warp / KS;
-            unsigned int wk = warp % KS;
-            unsigned int tile = blockIdx.x * MT + tg;
-            unsigned int lane = threadIdx.x & 31u;
-            if (wk == 0u && (lane & 3u) == 0u) {
-                unsigned int m = tile * 16u + (lane >> 2);
-                if (m + 8u < N || m < N) {
-                    out[(size_t)e * N + m] = SYN_TO_OUT(0.0f);
-                    out[(size_t)e * N + m + 8u] = SYN_TO_OUT(0.0f);
-                }
-            }
-        }
-        return;
-    }
     unsigned int row = rows_per_pair ? e : 0u;
     const unsigned char* px = x_packed + (size_t)row * row_bytes;
     unsigned int x_sf_off = (row % 32u) * 16u + (row / 32u) * 4u;
@@ -716,17 +692,6 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_indexed_splitk(
     if (ex >= experts) ex = 0u;
     const unsigned char* pw = (const unsigned char*)(size_t)w_table[ex];
     const unsigned char* sw = (const unsigned char*)(size_t)s_table[ex];
-    if (pw == nullptr) {
-        if (!acc) {
-            unsigned int lane = threadIdx.x & 31u;
-            if (threadIdx.x < 32u && (lane & 3u) == 0u) {
-                unsigned int m = blockIdx.x * 16u + (lane >> 2);
-                out[(size_t)e * N + m] = SYN_TO_OUT(0.0f);
-                out[(size_t)e * N + m + 8u] = SYN_TO_OUT(0.0f);
-            }
-        }
-        return;
-    }
     unsigned int row = rows_per_pair ? e : 0u;
     const unsigned char* px = x_packed + (size_t)row * row_bytes;
     unsigned int x_sf_off = (row % 32u) * 16u + (row / 32u) * 4u;

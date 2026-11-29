@@ -143,22 +143,10 @@ pub struct ZcLaunch {
     pub cp_src_dn_s: u64,
     pub gu_s_bytes: u64,
     pub dn_s_bytes: u64,
-    /// Асинхронный гибридный CPU-пул (Basalt zero-sync ring-buffer):
-    /// `cpu_mailbox != 0` — адрес mapped pinned `ZcCpuMailbox`;
-    /// `cpu_state` — устройство-буфер `[2] u32`: `[0] = seq`, `[1] = active (0/1)`;
-    /// `cpu_num` — доля уникальных промахов для CPU в процентах (0..=100, напр. 55);
-    /// `cpu_inter` — `intermediate_size`; `cpu_act_kind` (0=SiLU, 1=SiluClamp);
-    /// `cpu_act_clamp` — порог ограничения (биты f32).
-    pub cpu_mailbox: u64,
-    pub cpu_state: u64,
-    pub cpu_num: u32,
-    pub cpu_inter: u32,
-    pub cpu_act_kind: u32,
-    pub cpu_act_clamp: u32,
 }
 
 // Раскладка обязана совпадать с `ZcArgs` (`moe_zc_stage.cu`).
-const _: () = assert!(std::mem::size_of::<ZcLaunch>() == 304);
+const _: () = assert!(std::mem::size_of::<ZcLaunch>() == 272);
 
 /// Аргументы ядер Inkling-2 (`inkling2.cu`, структура `Ink2Args`): адреса на
 /// устройстве, числа и размеры — смысл полей у каждого ядра свой.
@@ -486,21 +474,6 @@ pub trait Backend: Send + Sync + 'static {
     /// на устройстве. Default — `Unsupported`.
     fn moe_zc_lru(&self, _device: crate::device::Device, _a: &ZcLaunch) -> Result<()> {
         Err(SynaptixError::Unsupported("moe_zc_lru не поддержан этим backend"))
-    }
-
-    /// Дождаться завершения асинхронного CPU-пула (`ZcCpuMailbox.done_seq`) на
-    /// карте без синхронизации хоста и прибавить `y_out` к `out_ptr` (`numel`
-    /// элементов типа `out_dtype`: F16/BF16/F32).
-    fn moe_zc_cpu_wait_add(
-        &self,
-        _device: crate::device::Device,
-        _mailbox: u64,
-        _cpu_state: u64,
-        _out_ptr: u64,
-        _out_dtype: crate::dtype::DType,
-        _numel: usize,
-    ) -> Result<()> {
-        Err(SynaptixError::Unsupported("moe_zc_cpu_wait_add не поддержан этим backend"))
     }
 
     /// Деквант NVFP4 движка (линейный packed `[n, k/2]` + тайл-мажорные
