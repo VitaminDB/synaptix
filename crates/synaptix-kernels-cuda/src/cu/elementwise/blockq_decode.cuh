@@ -458,6 +458,42 @@ __device__ __forceinline__ void deq_tq1_0(const uint8_t *b, int s, float *y) {
             for (int j = 0; j < 4; ++j) y[16 + n * 4 + j] = tq_val(qh[j], pow3[n], d);
     }
 }
+__device__ __forceinline__ void deq_ptq1_0(const uint8_t *b, int s, float *y) {
+    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    const uint8_t *qs = b;
+    const uint8_t *qh = b + 24;
+    float d = rd_f16(b, 26);
+    if (s == 0) {
+        for (int m = 0; m < 16; ++m) {
+            uint8_t v = qs[m];
+            y[m]      = tq_val(v, 1, d);
+            y[16 + m] = tq_val(v, 3, d);
+        }
+    } else if (s == 1) {
+        for (int m = 0; m < 16; ++m) {
+            uint8_t v = qs[m];
+            y[m]      = tq_val(v, 9, d);
+            y[16 + m] = tq_val(v, 27, d);
+        }
+    } else if (s == 2) {
+        for (int m = 0; m < 16; ++m) y[m] = tq_val(qs[m], 81, d);
+        for (int m = 0; m < 8; ++m) {
+            uint8_t v = qs[16 + m];
+            y[16 + m] = tq_val(v, 1, d);
+            y[24 + m] = tq_val(v, 3, d);
+        }
+    } else {
+        for (int m = 0; m < 8; ++m) {
+            uint8_t v = qs[16 + m];
+            y[m]      = tq_val(v, 9, d);
+            y[8 + m]  = tq_val(v, 27, d);
+            y[16 + m] = tq_val(v, 81, d);
+        }
+        for (int n = 0; n < 4; ++n)
+            for (int h = 0; h < 2; ++h)
+                y[24 + n * 2 + h] = tq_val(qh[h], pow3[n], d);
+    }
+}
 __device__ __forceinline__ void deq_tq2_0(const uint8_t *b, int s, float *y) {
     const uint8_t *qs = b + (s / 4) * 32;
     float d = rd_f16(b, 64);

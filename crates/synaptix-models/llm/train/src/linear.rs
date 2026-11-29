@@ -76,7 +76,7 @@ pub fn dense_weight(q: &QLinear) -> Result<Tensor> {
             let w = l.weight();
             if matches!(w.dtype(), DType::BF16 | DType::F32) { w } else { w.to_dtype(DType::BF16)? }
         }
-        QLinear::Quant(w) => w.dequantize_bf16()?,
+        QLinear::Quant(w) | QLinear::Hadamard { weight: w, .. } => w.dequantize_bf16()?,
     })
 }
 
@@ -95,13 +95,13 @@ pub fn dims(q: &QLinear) -> (usize, usize) {
             let w = l.weight();
             (w.dims()[0], w.dims()[1])
         }
-        QLinear::Quant(w) => (w.n(), w.k()),
+        QLinear::Quant(w) | QLinear::Hadamard { weight: w, .. } => (w.n(), w.k()),
     }
 }
 
 fn q_device(q: &QLinear) -> synaptix_core::device::Device {
     match q {
         QLinear::Dense(l) => l.weight().device(),
-        QLinear::Quant(w) => w.device(),
+        QLinear::Quant(w) | QLinear::Hadamard { weight: w, .. } => w.device(),
     }
 }

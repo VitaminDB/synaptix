@@ -426,6 +426,33 @@ impl Backend for CudaBackend {
         crate::kernels::elementwise::run_ternary_fused(&kernels, k, x, b, c, dst)
     }
 
+    fn hadamard_block(
+        &self,
+        x: (&Storage, &Layout),
+        signs: Option<(&Storage, &Layout)>,
+        dst: (&mut Storage, &Layout),
+        block_size: usize,
+        inverse: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let cb = x
+            .0
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("hadamard_block: x non-cuda"))?;
+        let ctx = cb.device().clone();
+        let cu_stream = synaptix_core::device::cuda::default_stream(cb.ordinal())?;
+        let kernels = crate::elementwise::hadamard::HadamardKernels::for_context(&ctx)?;
+        crate::elementwise::hadamard::run_hadamard_block(
+            &kernels,
+            &cu_stream,
+            x,
+            signs,
+            dst,
+            block_size,
+            inverse,
+        )
+    }
+
     fn matmul(
         &self,
         lhs: (&Storage, &Layout),

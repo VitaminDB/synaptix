@@ -107,6 +107,7 @@ DEQ_ENTRY(deq_iq1_s, deq_iq1_s, 50, 8)
 DEQ_ENTRY(deq_iq1_m, deq_iq1_m, 56, 8)
 DEQ_ENTRY(deq_tq1_0, deq_tq1_0, 54, 8)
 DEQ_ENTRY(deq_tq2_0, deq_tq2_0, 66, 8)
+DEQ_ENTRY(deq_ptq1_0, deq_ptq1_0, 28, 4)
 
 // Те же форматы — gather по индексам.
 DEQG_ENTRY(deqg_sq1, deq_sq<1>, 52, 8)
@@ -145,6 +146,7 @@ DEQG_ENTRY(deqg_iq1_s, deq_iq1_s, 50, 8)
 DEQG_ENTRY(deqg_iq1_m, deq_iq1_m, 56, 8)
 DEQG_ENTRY(deqg_tq1_0, deq_tq1_0, 54, 8)
 DEQG_ENTRY(deqg_tq2_0, deq_tq2_0, 66, 8)
+DEQG_ENTRY(deqg_ptq1_0, deq_ptq1_0, 28, 4)
 
 // NVFP4/MXFP8 движка: полоса строк [row_off, row_off+rows) веса [N, K] → out [rows, K].
 #define DEQ_ENTRY_SYN(NAME, FN)                                                                 \

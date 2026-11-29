@@ -315,7 +315,7 @@ impl DecoderModel {
                 .ok_or_else(|| ModelError::Build(format!("LoRA: у слоя {i} нет проекции {slot:?} (другая архитектура?)")))?;
             let (n, k) = match q {
                 QLinear::Dense(l) => (l.weight().dims()[0], l.weight().dims()[1]),
-                QLinear::Quant(w) => (w.n(), w.k()),
+                QLinear::Quant(w) | QLinear::Hadamard { weight: w, .. } => (w.n(), w.k()),
             };
             if a.dims() != [a.dims()[0], k] || b.dims() != [n, a.dims()[0]] {
                 return Err(ModelError::Build(format!(

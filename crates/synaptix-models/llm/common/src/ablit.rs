@@ -301,8 +301,8 @@ impl AblitCollector {
         let Some(&hidden) = dims.last() else { return Ok(()) };
         let rows: usize = dims[..dims.len() - 1].iter().product();
         // Записываем только префилл (последний токен промпта), пропуская шаг декода (rows == 1)
-        // и захват CUDA-графа.
-        if rows <= 1 {
+        // и захват CUDA-графа (D2H под захватом запрещён).
+        if rows <= 1 || synaptix_core::device::cuda::graph_capturing() {
             return Ok(());
         }
         let ferr = |e: synaptix_core::error::SynaptixError| ModelError::Forward(format!("ablit collect: {e}"));

@@ -1049,6 +1049,36 @@ impl Tensor {
         Ok(Tensor::from_parts(Arc::new(out_st), out_layout))
     }
 
+    /// Блочное нормированное преобразование Уолша–Адамара (Sylvester FWHT) по
+    /// последней оси `K` (кратно `block_size`) с опциональными знаками `signs[K]` (F32).
+    pub fn hadamard_block(
+        &self,
+        signs: Option<&Tensor>,
+        block_size: usize,
+        inverse: bool,
+    ) -> Result<Tensor> {
+        let x = if self.is_contiguous() && self.layout.offset() == 0 {
+            self.clone()
+        } else {
+            self.contiguous()?
+        };
+        let backend = registry::backend_for(x.device())?;
+        let out_layout = Layout::contiguous(Shape::new(x.dims().to_vec()), x.dtype());
+        let mut out_st =
+            backend.alloc_uninit(x.dtype().bytes_for_numel(out_layout.numel()), x.device())?;
+        let stream = Stream::default_for(x.device())?;
+        let s_ref = signs.map(|s| (&*s.storage, &s.layout));
+        backend.hadamard_block(
+            (&x.storage, &x.layout),
+            s_ref,
+            (&mut out_st, &out_layout),
+            block_size,
+            inverse,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out_st), out_layout))
+    }
+
     pub fn rms_mod_quant_nvfp4(
         &self,
         scale: &Tensor,

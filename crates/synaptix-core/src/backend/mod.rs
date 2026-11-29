@@ -596,6 +596,23 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("ternary_fused не поддержан этим backend"))
     }
 
+    /// Блочное нормированное преобразование Уолша–Адамара (Sylvester FWHT) по
+    /// последней оси `K` (кратно `block_size`, степень двойки ≤ 2048).
+    /// При `signs = Some(s)` (`[K]` F32, ±1):
+    /// - `inverse == false`: `out = H * (s * x)` (прямой поворот перед `W_f`)
+    /// - `inverse == true`:  `out = s * (H * x)` (обратный поворот после `embed`)
+    fn hadamard_block(
+        &self,
+        _x: (&Storage, &Layout),
+        _signs: Option<(&Storage, &Layout)>,
+        _dst: (&mut Storage, &Layout),
+        _block_size: usize,
+        _inverse: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("hadamard_block не поддержан этим backend"))
+    }
+
     /// Fused «adaLN-модуляция + NVFP4-квант» (эпилог нормы):
     /// `y = rms(x)·(1+scale)+shift` (бит-в-бит с decomposed-цепочкой) и
     /// `(packed, scales) = nvfp4_quant(f16(y))` одним launch. `x/scale/shift/y`

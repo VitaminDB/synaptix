@@ -324,6 +324,75 @@ pub fn ternary_fused(
     Ok(())
 }
 
+pub fn hadamard_block(
+    x: (&Storage, &Layout),
+    signs: Option<(&Storage, &Layout)>,
+    dst: (&mut Storage, &Layout),
+    block_size: usize,
+    inverse: bool,
+    _stream: &Stream,
+) -> Result<()> {
+    let dt = x.1.dtype();
+    let dims = x.1.dims();
+    let Some(&k) = dims.last() else {
+        return Ok(());
+    };
+    if block_size < 2 || !block_size.is_power_of_two() || k % block_size != 0 {
+        return Err(SynaptixError::Unsupported("cpu hadamard_block: invalid block_size"));
+    }
+    let rows: usize = dims[..dims.len() - 1].iter().product::<usize>().max(1);
+    let xv = to_f32_vec(x.0, x.1, "cpu hadamard_block: x")?;
+    let sv = match signs {
+        Some((s_st, s_lo)) => Some(to_f32_vec(s_st, s_lo, "cpu hadamard_block: signs")?),
+        None => None,
+    };
+    let ob = out_bytes(dst.0, dst.1, "cpu hadamard_block: dst")?;
+    let eb = dt.size_in_bits() / 8;
+    let inv_sqrt = 1.0f32 / (block_size as f32).sqrt();
+    let mut buf = vec![0.0f32; k];
+    for r in 0..rows {
+        let base = r * k;
+        buf.copy_from_slice(&xv[base..base + k]);
+        if !inverse {
+            if let Some(s) = &sv {
+                for (v, &sg) in buf.iter_mut().zip(s.iter()) {
+                    *v *= sg;
+                }
+            }
+        }
+        for blk in buf.chunks_exact_mut(block_size) {
+            let mut stride = 1usize;
+            while stride < block_size {
+                let step = stride << 1;
+                for i in (0..block_size).step_by(step) {
+                    for j in 0..stride {
+                        let a = blk[i + j];
+                        let b = blk[i + j + stride];
+                        blk[i + j] = a + b;
+                        blk[i + j + stride] = a - b;
+                    }
+                }
+                stride <<= 1;
+            }
+            for v in blk.iter_mut() {
+                *v *= inv_sqrt;
+            }
+        }
+        if inverse {
+            if let Some(s) = &sv {
+                for (v, &sg) in buf.iter_mut().zip(s.iter()) {
+                    *v *= sg;
+                }
+            }
+        }
+        let mut tmp = Vec::new();
+        out_row(dt, &mut ob[base * eb..(base + k) * eb], &mut tmp, |o| {
+            o.copy_from_slice(&buf);
+        });
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn snake(
     x: (&Storage, &Layout),

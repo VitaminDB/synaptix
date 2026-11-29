@@ -31,6 +31,7 @@ pub struct TextShape {
     pub vocab_size: usize,
     pub attn_output_gate: bool,
     pub tie_word_embeddings: bool,
+    pub gdn_v_grouped: bool,
 }
 
 impl TextShape {
@@ -90,6 +91,10 @@ impl TextShape {
             vocab_size,
             attn_output_gate,
             tie_word_embeddings: f.tensor("output.weight").is_none(),
+            gdn_v_grouped: f
+                .get("prism.hadamard.gdn_v_grouped")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         })
     }
 
@@ -411,16 +416,24 @@ fn linear_attn(prefix: &str, blk: usize, s: &TextShape, a_log: Transform) -> Vec
             format!("{prefix}.norm.weight"),
             format!("blk.{blk}.ssm_norm.weight"),
         ),
-        MappedTensor {
-            hf_name: format!("{prefix}.out_proj.weight"),
-            producer: Producer::PermuteCols {
-                src: format!("blk.{blk}.ssm_out.weight"),
-                row_elems: value_dim,
-                block: hd,
-                map: vmap,
-            },
-            shape: Some(vec![s.hidden_size, value_dim]),
-            transform: Transform::None,
+        if s.gdn_v_grouped {
+            // PrismML Bonsai: ssm_out.weight уже в HF-порядке [hd, rep, nk], без перестановки столбцов.
+            MappedTensor::direct(
+                format!("{prefix}.out_proj.weight"),
+                format!("blk.{blk}.ssm_out.weight"),
+            )
+        } else {
+            MappedTensor {
+                hf_name: format!("{prefix}.out_proj.weight"),
+                producer: Producer::PermuteCols {
+                    src: format!("blk.{blk}.ssm_out.weight"),
+                    row_elems: value_dim,
+                    block: hd,
+                    map: vmap,
+                },
+                shape: Some(vec![s.hidden_size, value_dim]),
+                transform: Transform::None,
+            }
         },
     ]
 }
@@ -666,6 +679,45 @@ fn preprocessor_config_json(v: &VisionShape) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(&doc)?)
 }
 
+fn prism_hadamard_json(f: &GgufFile) -> Result<Option<Vec<u8>>> {
+    let Some(block_size) = f.opt_usize("prism.hadamard.block_size") else {
+        return Ok(None);
+    };
+    let widths = f
+        .get("prism.hadamard.sign_widths")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.as_i64_vec())
+        .unwrap_or_default();
+    let values = f
+        .get("prism.hadamard.sign_values")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.as_i64_vec())
+        .unwrap_or_default();
+    let mut signs = serde_json::Map::new();
+    let mut off = 0usize;
+    for w in widths {
+        let w = w as usize;
+        if off + w <= values.len() {
+            let vec: Vec<f32> = values[off..off + w].iter().map(|&v| v as f32).collect();
+            signs.insert(w.to_string(), json!(vec));
+            off += w;
+        }
+    }
+    let inverse_embed = f
+        .get("prism.hadamard.inverse_weight_names")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            matches!(a, crate::reader::Array::String(v) if v.iter().any(|s| s == "token_embd.weight"))
+        })
+        .unwrap_or(false);
+    let doc = json!({
+        "block_size": block_size,
+        "signs": signs,
+        "inverse_embed": inverse_embed,
+    });
+    Ok(Some(serde_json::to_vec(&doc)?))
+}
+
 pub fn build_plan(
     model: &GgufFile,
     mmproj: Option<&GgufFile>,
@@ -719,6 +771,12 @@ pub fn build_plan(
             bytes: preprocessor_config_json(v)?,
         });
     }
+    if let Some(hb) = prism_hadamard_json(model)? {
+        files.push(MappedFile {
+            path: "prism_hadamard.json".into(),
+            bytes: hb,
+        });
+    }
 
     Ok(ConversionPlan {
         bundle_id: bundle_id.to_string(),
@@ -754,6 +812,7 @@ mod tests {
             vocab_size: 248_320,
             attn_output_gate: true,
             tie_word_embeddings: false,
+            gdn_v_grouped: false,
         }
     }
 

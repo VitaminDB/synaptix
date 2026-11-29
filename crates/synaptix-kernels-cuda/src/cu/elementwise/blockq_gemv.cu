@@ -422,5 +422,215 @@ GEMV_BLOB(gemv_iq1_m, deq_iq1_m, 56, 8)
 GEMV_BLOB(gemv_tq1_0, deq_tq1_0, 54, 8)
 GEMV_BLOB(gemv_tq2_0, deq_tq2_0, 66, 8)
 
+// Специализированный SWAR + __dp4a GEMV для PTQ1_0 (PrismML Bonsai, блок 128 = 28 байт):
+// активации x[M, K] квантуются в SoA-раскладку Q8_1, коалесцированную по K-блокам b:
+// для строки m (смещение m * nblk * 40 слов int32):
+//   слова [0..32):  row_i[(sb*8 + wd) * nblk + b]  (32 лейна читают 32 подряд int32 = 1 cache line!)
+//   масштабы [32..36): row_f[(32 + sb) * nblk + b]
+//   суммы    [36..40): row_f[(36 + sb) * nblk + b]
+extern "C" __global__ void quantize_q8_1_syn(const act_t *__restrict__ x,
+                                             int *__restrict__ out_i,
+                                             unsigned K, unsigned M, unsigned x_stride) {
+    const unsigned blocks_per_row = K >> 5;
+    const unsigned nblk = K >> 7;
+    const unsigned g_warp = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const unsigned total_blocks = M * blocks_per_row;
+    if (g_warp >= total_blocks) return;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = g_warp / blocks_per_row;
+    const unsigned blk32 = g_warp % blocks_per_row;
+    const unsigned b = blk32 >> 2;
+    const unsigned sb = blk32 & 3u;
+
+    const act_t *xp = x + (size_t)row * x_stride + (size_t)blk32 * 32;
+#ifdef SYN_ACT_BF16
+    float v = __bfloat162float(xp[lane]);
+#else
+    float v = __half2float(xp[lane]);
+#endif
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    float d = amax * (1.0f / 127.0f);
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    int sumi = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sumi += __shfl_xor_sync(0xffffffffu, sumi, o);
+
+    int *row_i = out_i + (size_t)row * ((size_t)nblk * 40);
+    int q0 = __shfl_sync(0xffffffffu, q, (lane & ~3u) + 0);
+    int q1 = __shfl_sync(0xffffffffu, q, (lane & ~3u) + 1);
+    int q2 = __shfl_sync(0xffffffffu, q, (lane & ~3u) + 2);
+    int q3 = __shfl_sync(0xffffffffu, q, (lane & ~3u) + 3);
+    if ((lane & 3u) == 0) {
+        uint32_t packed = ((uint32_t)(q0 & 0xFF))
+                        | ((uint32_t)(q1 & 0xFF) << 8)
+                        | ((uint32_t)(q2 & 0xFF) << 16)
+                        | ((uint32_t)(q3 & 0xFF) << 24);
+        unsigned widx = sb * 8 + (lane >> 2);
+        row_i[(size_t)widx * nblk + b] = (int)packed;
+    }
+    if (lane == 0) {
+        float *row_f = reinterpret_cast<float *>(row_i);
+        row_f[(size_t)(32 + sb) * nblk + b] = d;
+        row_f[(size_t)(36 + sb) * nblk + b] = d * (float)sumi;
+    }
+}
+
+template <int M_STATIC>
+__device__ __forceinline__ void ptq_dp4a_block_t(const uint8_t *__restrict__ blk,
+                                                 const int *__restrict__ q8_i,
+                                                 unsigned nblk,
+                                                 unsigned b,
+                                                 float acc[M_STATIC]) {
+    const uint32_t *u = reinterpret_cast<const uint32_t *>(blk);
+    const uint32_t qs0 = __ldg(u + 0);
+    const uint32_t qs1 = __ldg(u + 1);
+    const uint32_t qs2 = __ldg(u + 2);
+    const uint32_t qs3 = __ldg(u + 3);
+    const uint32_t qs4 = __ldg(u + 4);
+    const uint32_t qs5 = __ldg(u + 5);
+    const uint32_t tail = __ldg(u + 6);
+    const float d_w = __half2float(__ushort_as_half((uint16_t)(tail >> 16)));
+    const size_t m_stride = (size_t)nblk * 40;
+
+    int sumi[M_STATIC][4];
+#pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) {
+        sumi[m][0] = 0; sumi[m][1] = 0; sumi[m][2] = 0; sumi[m][3] = 0;
+    }
+
+    const uint32_t g16[4] = {qs0, qs1, qs2, qs3};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t v_lo = __byte_perm(g16[g], 0u, 0x4140u);
+        uint32_t v_hi = __byte_perm(g16[g], 0u, 0x4342u);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            uint32_t w_lo = v_lo * 3u;
+            uint32_t w_hi = v_hi * 3u;
+            v_lo = w_lo & 0x00FF00FFu;
+            v_hi = w_hi & 0x00FF00FFu;
+            int q = (int)__byte_perm(w_lo, w_hi, 0x7531u);
+            const int e = t * 16 + 4 * g;
+            const int sb = e >> 5;
+            const size_t woff = (size_t)(e >> 2) * nblk + b;
+#pragma unroll
+            for (int m = 0; m < M_STATIC; ++m) {
+                int xv = __ldg(q8_i + (size_t)m * m_stride + woff);
+                sumi[m][sb] = __dp4a(q, xv, sumi[m][sb]);
+            }
+        }
+    }
+
+    const uint32_t g8[2] = {qs4, qs5};
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t v_lo = __byte_perm(g8[g], 0u, 0x4140u);
+        uint32_t v_hi = __byte_perm(g8[g], 0u, 0x4342u);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            uint32_t w_lo = v_lo * 3u;
+            uint32_t w_hi = v_hi * 3u;
+            v_lo = w_lo & 0x00FF00FFu;
+            v_hi = w_hi & 0x00FF00FFu;
+            int q = (int)__byte_perm(w_lo, w_hi, 0x7531u);
+            const int e = 80 + t * 8 + 4 * g;
+            const int sb = e >> 5;
+            const size_t woff = (size_t)(e >> 2) * nblk + b;
+#pragma unroll
+            for (int m = 0; m < M_STATIC; ++m) {
+                int xv = __ldg(q8_i + (size_t)m * m_stride + woff);
+                sumi[m][sb] = __dp4a(q, xv, sumi[m][sb]);
+            }
+        }
+    }
+
+    uint32_t vh = (tail & 0xFFu) | ((tail & 0xFF00u) << 8);
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        uint32_t w0 = vh * 3u;
+        vh = w0 & 0x00FF00FFu;
+        uint32_t w1 = vh * 3u;
+        vh = w1 & 0x00FF00FFu;
+        int q = (int)__byte_perm(w0, w1, 0x7531u);
+        const size_t woff = (size_t)(30 + t) * nblk + b;
+#pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) {
+            int xv = __ldg(q8_i + (size_t)m * m_stride + woff);
+            sumi[m][3] = __dp4a(q, xv, sumi[m][3]);
+        }
+    }
+
+    const float *q8_f = reinterpret_cast<const float *>(q8_i);
+#pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) {
+        const float *fm = q8_f + (size_t)m * m_stride;
+        float s = 0.f;
+#pragma unroll
+        for (int sb = 0; sb < 4; ++sb) {
+            float dx = __ldg(fm + (size_t)(32 + sb) * nblk + b);
+            float sx = __ldg(fm + (size_t)(36 + sb) * nblk + b);
+            s += fmaf(dx, (float)sumi[m][sb], -sx);
+        }
+        acc[m] = fmaf(d_w, s, acc[m]);
+    }
+}
+
+template <int M_STATIC>
+__device__ __forceinline__ void gemv_ptq1_0_dp4a_impl(const uint8_t *__restrict__ w,
+                                                      const int *__restrict__ q8_i,
+                                                      act_t *__restrict__ out,
+                                                      unsigned N, unsigned K,
+                                                      unsigned out_stride, unsigned row_bytes, unsigned lpr) {
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    const unsigned sub = threadIdx.x & (lpr - 1);
+    const unsigned nblk = K >> 7;
+    float acc[M_STATIC];
+#pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) acc[m] = 0.f;
+    if (row_ok) {
+        const uint8_t *wrow = w + (size_t)row * row_bytes;
+        for (unsigned b = sub; b < nblk; b += lpr) {
+            ptq_dp4a_block_t<M_STATIC>(wrow + (size_t)b * 28, q8_i, nblk, b, acc);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) {
+        float v = acc[m];
+        for (unsigned o = lpr >> 1; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o, lpr);
+        acc[m] = v;
+    }
+    if (row_ok && sub == 0) {
+#pragma unroll
+        for (int m = 0; m < M_STATIC; ++m) out[(size_t)m * out_stride + row] = to_act(acc[m]);
+    }
+}
+
+#define PTQ1_DP4A_ENTRY(NAME, M_CONST)                                                              \
+extern "C" __global__ void NAME(const uint8_t *__restrict__ w,                                      \
+                                const int *__restrict__ q8_i,                                       \
+                                act_t *__restrict__ out,                                            \
+                                unsigned N, unsigned K,                                             \
+                                unsigned out_stride, unsigned row_bytes, unsigned lpr) {            \
+    gemv_ptq1_0_dp4a_impl<M_CONST>(w, q8_i, out, N, K, out_stride, row_bytes, lpr);                 \
+}
+
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m1, 1)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m2, 2)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m3, 3)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m4, 4)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m5, 5)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m6, 6)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m7, 7)
+PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m8, 8)
+
+// Запасные точки входа (batched/indexed/grouped) через деквант:
+GEMV_BLOB(gemv_ptq1_0, deq_ptq1_0, 28, 4)
+
 GEMV_SYN(gemv_nvfp4_syn, deq_nvfp4_syn)
 GEMV_SYN(gemv_mxfp8_syn, deq_mxfp8_syn)

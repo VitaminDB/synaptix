@@ -678,6 +678,9 @@ pub struct DecoderModel {
     pub kv_dtype: DType,
     embed: Option<Tensor>,
     embed_q: Option<QuantWeight>,
+    /// Обратный поворот Адамара после gather из квантованного `embed_tokens`
+    /// (`prism_hadamard.json` у тернарных моделей PrismML Bonsai).
+    embed_hadamard: Option<(usize, Option<Tensor>)>,
     /// Таблица эмбеддингов в RAM (оффлоад блоков, т.е. модель не влезла):
     /// строки токенов выбираются на хосте и едут на карту — на декоде это
     /// одна строка, а VRAM освобождается на всю таблицу (у 248k×5120 — 1.3 ГБ
@@ -1481,6 +1484,45 @@ impl DecoderModel {
             }
         };
 
+        // Опциональный блочный поворот Адамара (PrismML Ternary Bonsai):
+        // читается из `prism_hadamard.json` внутри `.syn`-бандла.
+        let hadamard_cfg: Option<(usize, std::collections::HashMap<usize, Tensor>, bool)> = weights
+            .bundle_loader()
+            .and_then(|bl| bl.read_file("prism_hadamard.json"))
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                let bs = v.get("block_size")?.as_u64()? as usize;
+                let inv_emb = v.get("inverse_embed").and_then(|x| x.as_bool()).unwrap_or(false);
+                let mut signs = std::collections::HashMap::new();
+                if let Some(obj) = v.get("signs").and_then(|x| x.as_object()) {
+                    for (k_str, arr) in obj {
+                        let Ok(width) = k_str.parse::<usize>() else { continue };
+                        let Some(vals) = arr.as_array() else { continue };
+                        let vec: Vec<f32> = vals.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                        if vec.len() == width {
+                            if let Ok(t) = Tensor::from_vec(vec, vec![width], device) {
+                                signs.insert(width, t);
+                            }
+                        }
+                    }
+                }
+                eprintln!("[hadamard] загружен prism_hadamard.json: block_size={bs}, widths={:?}, inverse_embed={inv_emb}", signs.keys().collect::<Vec<_>>());
+                Some((bs, signs, inv_emb))
+            });
+        let wrap_hadamard = |qw: QuantWeight| -> Result<QLinear, ModelError> {
+            if qw.dtype() == DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0) {
+                if let Some((bs, signs, _)) = &hadamard_cfg {
+                    let s = match signs.get(&qw.k()) {
+                        Some(t) if t.device() == qw.device() => Some(t.clone()),
+                        Some(t) => Some(t.to_device(qw.device()).map_err(|e| ModelError::Load(e.to_string()))?),
+                        None => None,
+                    };
+                    return Ok(QLinear::Hadamard { weight: qw, block_size: *bs, signs: s });
+                }
+            }
+            Ok(QLinear::Quant(qw))
+        };
+
         let qlin = |key: &str, wq: DType| -> Result<QLinear, ModelError> {
             if let Some(prequant) = weights.quant(key, if b_dev == device { device } else { b_dev }) {
                 let qw = prequant?;
@@ -1491,7 +1533,7 @@ impl DecoderModel {
                 if qw.dtype() == DType::NVFP4 && qw.device().is_cuda() {
                     let _ = qw.ensure_shuffled();
                 }
-                return Ok(QLinear::Quant(qw));
+                return wrap_hadamard(qw);
             }
             if wq.is_quantized() && quant_on_load(device) {
                 let w = weights.tensor(key, device, DType::F16)?;
@@ -1629,8 +1671,8 @@ impl DecoderModel {
                 QLinear::build(dense, compute, compute)?
             }
         } else if let Some(prequant) = weights.quant("lm_head.weight", device) {
-            // Голова уже упакована в бандле — берём как есть.
-            QLinear::Quant(prequant?)
+            // Голова уже упакована в бандле — берём как есть (с Адамаром при PTQ1_0).
+            wrap_hadamard(prequant?)?
         } else {
             let ld = if quant_on_load(device) { lm_head_dtype } else { compute };
             let wdt = if ld.is_quantized() { DType::F16 } else { compute };
@@ -1937,6 +1979,14 @@ impl DecoderModel {
             None => None,
         };
 
+        let embed_hadamard = hadamard_cfg.as_ref().and_then(|(bs, signs, inv_emb)| {
+            if *inv_emb && embed_quant.is_some() {
+                Some((*bs, signs.get(&cfg.hidden_size).cloned()))
+            } else {
+                None
+            }
+        });
+
         Ok(Self {
             config: cfg.clone(),
             device,
@@ -1944,6 +1994,7 @@ impl DecoderModel {
             kv_dtype: compute,
             embed: embed_dense,
             embed_q: embed_quant,
+            embed_hadamard,
             embed_host,
             embed_norm,
             final_norm,
@@ -2634,6 +2685,11 @@ impl DecoderModel {
                 let emb = q.embed_gather(&flat).coerr()?;
                 let emb = if emb.dtype() != self.dtype { emb.to_dtype(self.dtype).coerr()? } else { emb };
                 let emb = if emb.device() != self.device { emb.to_device(self.device).coerr()? } else { emb };
+                let emb = if let Some((bs, signs)) = &self.embed_hadamard {
+                    emb.hadamard_block(signs.as_ref(), *bs, true).coerr()?
+                } else {
+                    emb
+                };
                 dims.push(self.config.hidden_size);
                 emb.reshape(dims).coerr()
             }
@@ -2652,7 +2708,12 @@ impl DecoderModel {
             (Some(q), _) => {
                 let emb = q.embed_gather(ids_flat).coerr()?;
                 let emb = if emb.dtype() != self.dtype { emb.to_dtype(self.dtype).coerr()? } else { emb };
-                if emb.device() != self.device { emb.to_device(self.device).coerr() } else { Ok(emb) }
+                let emb = if emb.device() != self.device { emb.to_device(self.device).coerr()? } else { emb };
+                if let Some((bs, signs)) = &self.embed_hadamard {
+                    emb.hadamard_block(signs.as_ref(), *bs, true).coerr()
+                } else {
+                    Ok(emb)
+                }
             }
             (None, Some(t)) => t.embed_gather(ids_flat).coerr(),
             (None, None) => Err(ModelError::Build("embed отсутствует".into())),
@@ -4485,10 +4546,11 @@ impl Mlp {
         if calib {
             self.calib_record_input(h)?;
         }
-        // gate и up берут один и тот же `h`: prequant из эпилога нормы, иначе 1×.
+        // gate и up берут один и тот же `h`: prequant из эпилога нормы или общий Адамар 1×.
         let act = pq.cloned().or_else(|| quant_act_shared(h, self.gate_proj.quant_dtype()));
-        let gate = proj_shared(&self.gate_proj, h, &act, dev, "mlp_gate")?;
-        let up = proj_shared(&self.up_proj, h, &act, dev, "mlp_up")?;
+        let hdmd = hadamard_act_shared(h, &self.gate_proj);
+        let gate = proj_shared_hdmd(&self.gate_proj, h, &act, hdmd.as_ref(), dev, "mlp_gate")?;
+        let up = proj_shared_hdmd(&self.up_proj, h, &act, hdmd.as_ref(), dev, "mlp_up")?;
         let gated = prof(dev, "mlp_act", || match self.activation {
             Activation::Silu => match gate.silu_and_mul(&up) {
                 Ok(g) => Ok(g),
@@ -4869,8 +4931,9 @@ impl FullAttn {
         let dev = h.device();
         let b = h.dims()[0];
         let act = quant_act_shared(h, self.q_proj.quant_dtype());
+        let hdmd = hadamard_act_shared(h, &self.q_proj);
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
-        let qg = add_bias(proj_shared(&self.q_proj, h, &act, dev, "attn_qproj")?, &self.q_bias)?;
+        let qg = add_bias(proj_shared_hdmd(&self.q_proj, h, &act, hdmd.as_ref(), dev, "attn_qproj")?, &self.q_bias)?;
         let (q, gate) = if self.attn_output_gate {
             let qg = qg.reshape(vec![b, 1, nh, 2 * hd]).coerr()?;
             let q = qg.narrow(3, 0, hd).coerr()?.contiguous().coerr()?;
@@ -4894,10 +4957,10 @@ impl FullAttn {
         let kv_new = if self.kv_shared {
             None
         } else {
-            let k = add_bias(proj_shared(&self.k_proj, h, &act, dev, "attn_kproj")?, &self.k_bias)?
+            let k = add_bias(proj_shared_hdmd(&self.k_proj, h, &act, hdmd.as_ref(), dev, "attn_kproj")?, &self.k_bias)?
                 .reshape(vec![b, 1, nkv, hd]).coerr()?.permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
             let v = match self.v_proj.as_ref() {
-                Some(vp) => add_bias(proj_shared(vp, h, &act, dev, "attn_vproj")?, &self.v_bias)?
+                Some(vp) => add_bias(proj_shared_hdmd(vp, h, &act, hdmd.as_ref(), dev, "attn_vproj")?, &self.v_bias)?
                     .reshape(vec![b, 1, nkv, hd]).coerr()?.permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?,
                 None => k.clone(),
             };
@@ -5157,9 +5220,10 @@ impl FullAttn {
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
         let t = state.chunk_size;
         let dev = h.device();
-        // q/k/v шарят prequant из эпилога нормы (раньше квантовали h ТРИЖДЫ).
+        // q/k/v шарят prequant из эпилога нормы или общий Адамар 1×.
         let act = pq.cloned();
-        let qg = add_bias(proj_shared(&self.q_proj, h, &act, dev, "attn_qproj")?, &self.q_bias)?;
+        let hdmd = hadamard_act_shared(h, &self.q_proj);
+        let qg = add_bias(proj_shared_hdmd(&self.q_proj, h, &act, hdmd.as_ref(), dev, "attn_qproj")?, &self.q_bias)?;
         let (q, gate) = if self.attn_output_gate {
             let qg = qg.reshape(vec![1, t, nh, 2 * hd]).coerr()?;
             let q = qg.narrow(3, 0, hd).coerr()?.contiguous().coerr()?;
@@ -5169,14 +5233,14 @@ impl FullAttn {
             (qg.reshape(vec![1, t, nh, hd]).coerr()?, None)
         };
         let q = q.permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
-        let k = add_bias(proj_shared(&self.k_proj, h, &act, dev, "attn_kproj")?, &self.k_bias)?
+        let k = add_bias(proj_shared_hdmd(&self.k_proj, h, &act, hdmd.as_ref(), dev, "attn_kproj")?, &self.k_bias)?
             .reshape(vec![1, t, nkv, hd]).coerr()?.permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
         let Some(v_proj) = self.v_proj.as_ref() else {
             return Err(ModelError::Forward(
                 "device-путь не поддерживает слои с V=K (attention_k_eq_v)".into(),
             ));
         };
-        let v = add_bias(proj_shared(v_proj, h, &act, dev, "attn_vproj")?, &self.v_bias)?
+        let v = add_bias(proj_shared_hdmd(v_proj, h, &act, hdmd.as_ref(), dev, "attn_vproj")?, &self.v_bias)?
             .reshape(vec![1, t, nkv, hd]).coerr()?.permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
         let q = apply_opt_head_norm(&q, self.q_norm.as_ref(), self.rms_eps)?;
         let k = apply_opt_head_norm(&k, self.k_norm.as_ref(), self.rms_eps)?;
@@ -5437,10 +5501,11 @@ impl LinearAttn {
             // in_qkv/a/b/z берут один `h` → квантуем 1×; qkv/z через prequant (NVFP4),
             // a/b — Dense [N=48] (forward сам, prequant их не касается).
             let act = quant_act_shared(h, self.in_proj_qkv.quant_dtype());
-            let qkv = proj_shared(&self.in_proj_qkv, h, &act, dev, "lin_in_qkv")?;
+            let hdmd = hadamard_act_shared(h, &self.in_proj_qkv);
+            let qkv = proj_shared_hdmd(&self.in_proj_qkv, h, &act, hdmd.as_ref(), dev, "lin_in_qkv")?;
             let a = prof(dev, "lin_in_a", || self.in_proj_a.forward(h))?;
             let b = prof(dev, "lin_in_b", || self.in_proj_b.forward(h))?;
-            let z = proj_shared(&self.in_proj_z, h, &act, dev, "lin_in_z")?;
+            let z = proj_shared_hdmd(&self.in_proj_z, h, &act, hdmd.as_ref(), dev, "lin_in_z")?;
             (qkv, a, b, z)
         };
         let out = prof(dev, "lin_gdr_step", || qkv
@@ -5541,10 +5606,11 @@ impl LinearAttn {
 
         let dev = h.device();
         let act = quant_act_shared(h, self.in_proj_qkv.quant_dtype());
-        let qkv = proj_shared(&self.in_proj_qkv, h, &act, dev, "lin_in_qkv")?;
+        let hdmd = hadamard_act_shared(h, &self.in_proj_qkv);
+        let qkv = proj_shared_hdmd(&self.in_proj_qkv, h, &act, hdmd.as_ref(), dev, "lin_in_qkv")?;
         let a = prof(dev, "lin_in_a", || self.in_proj_a.forward(h))?;
         let b = prof(dev, "lin_in_b", || self.in_proj_b.forward(h))?;
-        let z = proj_shared(&self.in_proj_z, h, &act, dev, "lin_in_z")?;
+        let z = proj_shared_hdmd(&self.in_proj_z, h, &act, hdmd.as_ref(), dev, "lin_in_z")?;
 
         let mut parts = Vec::with_capacity(s);
         for t in 0..s {
@@ -5662,6 +5728,29 @@ fn quant_act_shared(h: &Tensor, fmt: Option<DType>) -> Option<(Tensor, Tensor, D
         }
         _ => None,
     }
+}
+
+/// Поворачивает `h` преобразованием Адамара ОДИН раз для проекций с общим входом
+/// (`q/k/v`, `in_qkv/z`, `gate/up` у PrismML Bonsai).
+fn hadamard_act_shared(h: &Tensor, ql: &QLinear) -> Option<Tensor> {
+    let (bs, signs) = ql.hadamard_spec()?;
+    h.hadamard_block(signs, bs, false).ok()
+}
+
+fn proj_shared_hdmd(
+    ql: &QLinear,
+    h: &Tensor,
+    act: &Option<(Tensor, Tensor, DType)>,
+    hdmd: Option<&Tensor>,
+    dev: Device,
+    name: &'static str,
+) -> Result<Tensor, ModelError> {
+    if let Some(xh) = hdmd {
+        if ql.hadamard_spec().is_some() {
+            return prof(dev, name, || ql.forward_pre_hadamard(xh, h));
+        }
+    }
+    proj_shared(ql, h, act, dev, name)
 }
 
 /// Проекция из `h` через общую квант-активацию `act` (без повторного quantize),

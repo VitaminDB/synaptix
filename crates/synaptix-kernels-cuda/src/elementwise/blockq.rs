@@ -70,6 +70,7 @@ pub fn entry_suffix(dtype: DType) -> Option<&'static str> {
                 Iq1M => "iq1_m",
                 Tq1_0 => "tq1_0",
                 Tq2_0 => "tq2_0",
+                Ptq1_0 => "ptq1_0",
                 _ => return None,
             }
         }
@@ -81,6 +82,7 @@ const SUFFIXES: &[&str] = &[
     "sq1", "sq2", "sq3", "sq4", "sq5", "sq6", "sq7", "sq8", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0",
     "q1_0", "q2_0", "mxfp4", "nvfp4", "iq4_nl", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "iq4_xs",
     "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq3_s128", "iq1_s", "iq1_m", "tq1_0", "tq2_0",
+    "ptq1_0",
 ];
 /// Только деквант (форматы активаций dp4a и NVFP4/MXFP8 движка).
 const DEQ_ONLY_SUFFIXES: &[&str] = &["q8_1", "q8_k", "nvfp4_syn", "mxfp8_syn"];
@@ -306,6 +308,9 @@ pub struct BlockqGemvKernels {
     grouped: HashMap<&'static str, CudaFunction>,
     indexed_acc: HashMap<&'static str, CudaFunction>,
     indexed_swiglu: HashMap<&'static str, CudaFunction>,
+    q8_quant: CudaFunction,
+    ptq1_dp4a: [CudaFunction; 8],
+    q8_scratch: CudaSlice<u8>,
 }
 
 static GEMV_CACHE: OnceLock<Mutex<Vec<(usize, Arc<BlockqGemvKernels>)>>> = OnceLock::new();
@@ -373,7 +378,35 @@ impl BlockqGemvKernels {
             indexed_acc.insert(*suf, load_fn(&module, &format!("gemv_{suf}_indexed_acc"))?);
         }
         indexed_swiglu.insert("iq3_s128", load_fn(&module, "gemv_iq3_s128_indexed_swiglu")?);
-        let new = Arc::new(Self { _module: module, fns, batched, indexed, grouped, indexed_acc, indexed_swiglu });
+        let q8_quant = load_fn(&module, "quantize_q8_1_syn")?;
+        let ptq1_dp4a = [
+            load_fn(&module, "gemv_ptq1_0_dp4a_m1")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m2")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m3")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m4")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m5")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m6")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m7")?,
+            load_fn(&module, "gemv_ptq1_0_dp4a_m8")?,
+        ];
+        // 512 КБ постоянный scratch-буфер под Q8_1 активации (до M=8, K=49152) —
+        // ноль аллокаций на декоде и 100% совместимость с CUDA-графами.
+        let q8_scratch = ctx
+            .default_stream()
+            .alloc_zeros::<u8>(512 * 1024)
+            .map_err(|e| SynaptixError::Cuda(format!("q8_scratch alloc: {e:?}")))?;
+        let new = Arc::new(Self {
+            _module: module,
+            fns,
+            batched,
+            indexed,
+            grouped,
+            indexed_acc,
+            indexed_swiglu,
+            q8_quant,
+            ptq1_dp4a,
+            q8_scratch,
+        });
         cache.lock().unwrap().push((key, new.clone()));
         Ok(new)
     }
@@ -444,6 +477,36 @@ pub fn blockq_gemv(
     let rb = gemv_row_bytes(dtype, k as usize)?;
     if n == 0 {
         return Ok(());
+    }
+    if dtype == DType::Ggml(GgmlType::Ptq1_0) && (k as usize) % 128 == 0 {
+        let q8_bytes = (m as usize) * (k as usize / 32) * 40;
+        if q8_bytes <= kernels.q8_scratch.len() {
+            let total_q8_blocks = m * (k / 32);
+            let qgrid = total_q8_blocks.div_ceil(4);
+            let mut qbld = stream.launch_builder(&kernels.q8_quant);
+            qbld.arg(x).arg(&kernels.q8_scratch).arg(&k).arg(&m).arg(&x_stride);
+            unsafe {
+                qbld.launch(LaunchConfig { grid_dim: (qgrid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                    .map_err(|e| SynaptixError::Cuda(format!("launch quantize_q8_1_syn: {e:?}")))?;
+            }
+            let lpr = gemv_lpr(k);
+            let grid = n.div_ceil(GEMV_WARPS * (32 / lpr));
+            let func = &kernels.ptq1_dp4a[(m as usize) - 1];
+            let mut bld = stream.launch_builder(func);
+            bld.arg(w)
+                .arg(&kernels.q8_scratch)
+                .arg(&mut *out)
+                .arg(&n)
+                .arg(&k)
+                .arg(&out_stride)
+                .arg(&rb)
+                .arg(&lpr);
+            unsafe {
+                bld.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (GEMV_THREADS, 1, 1), shared_mem_bytes: 0 })
+                    .map_err(|e| SynaptixError::Cuda(format!("launch gemv_ptq1_0_dp4a: {e:?}")))?;
+            }
+            return Ok(());
+        }
     }
     let f = kernels.func(dtype)?;
     let lpr = gemv_lpr(k);
@@ -550,6 +613,9 @@ static GG_CACHE: OnceLock<Mutex<Vec<(GgKey, Arc<GroupedGemmKernel>)>>> = OnceLoc
 fn gg_instantiation(suf: &str) -> Option<String> {
     if suf == "iq3_s128" {
         return Some("GG_BLOB(gg, deq_iq3_s128, 56, 4)\n".into());
+    }
+    if suf == "ptq1_0" {
+        return Some("GG_BLOB(gg, deq_ptq1_0, 28, 4)\n".into());
     }
     let src = include_str!("../cu/elementwise/blockq_gemv.cu");
     for (from, to) in [("GEMV_BLOB(", "GG_BLOB("), ("GEMV_SYN(", "GG_SYN(")] {

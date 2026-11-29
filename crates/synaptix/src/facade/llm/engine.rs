@@ -431,7 +431,9 @@ fn optimal_profile_blackwell(path: &Path) -> OptimalProfile {
     // графом даёт 103 → 120 ток/с (15.10.2026). Плотным гибридам граф по-
     // прежнему не нужен: они упираются в чтение весов (27B: 30.6 против 30.0).
     let moe_hybrid = matches!(arch, Some(LlmArch::Hybrid)) && crate::facade::arch::has_moe_experts(path);
-    let graph_decode = matches!(arch, Some(LlmArch::Gemma4) | Some(LlmArch::Qwen3) | Some(LlmArch::Gemma3)) || moe_hybrid;
+    let ptq_hybrid = matches!(arch, Some(LlmArch::Hybrid))
+        && crate::facade::arch::bundle_quant_formats(path).iter().any(|(f, _)| f == "ggml:ptq1_0");
+    let graph_decode = matches!(arch, Some(LlmArch::Gemma4) | Some(LlmArch::Qwen3) | Some(LlmArch::Gemma3)) || moe_hybrid || ptq_hybrid;
     OptimalProfile {
         policy,
         graph_decode,

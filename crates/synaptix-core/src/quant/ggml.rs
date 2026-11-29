@@ -59,6 +59,9 @@ pub enum GgmlType {
     Nvfp4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
+    /// PrismML тернарный формат (группа 128, 28 байт = 1.75 бит/вес):
+    /// `qs[24]` (5 тритов/байт → 120) + `qh[2]` (4 трита/байт → 8) + `d: f16`.
+    Ptq1_0 = 143,
     /// Собственный формат synaptix, не из ggml: математика IQ3_S (сетка
     /// 512 четвёрок нечётных уровней 1…15, знаки отдельно, 4-битная шкала на
     /// 32 значения `d·(1+2·sc)`), но суперблок 128 значений вместо 256 —
@@ -68,12 +71,12 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
-    pub const ALL: [GgmlType; 36] = {
+    pub const ALL: [GgmlType; 37] = {
         use GgmlType::*;
         [
             F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2K, Q3K, Q4K, Q5K, Q6K, Q8K, Iq2Xxs,
             Iq2Xs, Iq3Xxs, Iq1S, Iq4Nl, Iq3S, Iq2S, Iq4Xs, I8, I16, I32, I64, F64, Iq1M, BF16,
-            Tq1_0, Tq2_0, Mxfp4, Nvfp4, Q1_0, Q2_0, Iq3S128,
+            Tq1_0, Tq2_0, Mxfp4, Nvfp4, Q1_0, Q2_0, Ptq1_0, Iq3S128,
         ]
     };
 
@@ -115,6 +118,7 @@ impl GgmlType {
             40 => Nvfp4,
             41 => Q1_0,
             42 => Q2_0,
+            143 => Ptq1_0,
             1000 => Iq3S128,
             _ => return None,
         })
@@ -159,6 +163,7 @@ impl GgmlType {
             Nvfp4 => "NVFP4",
             Q1_0 => "Q1_0",
             Q2_0 => "Q2_0",
+            Ptq1_0 => "PTQ1_0",
             Iq3S128 => "IQ3_S128",
         }
     }
@@ -182,6 +187,7 @@ impl GgmlType {
             Nvfp4 => 64,
             Q2_0 => 64,
             Q1_0 => 128,
+            Ptq1_0 => 128,
             Iq3S128 => 128,
             _ => QK_K,
         }
@@ -222,6 +228,7 @@ impl GgmlType {
             Nvfp4 => 4 + 32,
             Q1_0 => 2 + 16,
             Q2_0 => 2 + 16,
+            Ptq1_0 => 24 + 2 + 2,
             Iq3S128 => IQ3S128_BYTES,
         }
     }

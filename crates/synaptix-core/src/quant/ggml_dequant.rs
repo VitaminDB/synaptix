@@ -146,6 +146,7 @@ pub fn dequantize(ty: GgmlType, src: &[u8], n: usize, dst: &mut [f32]) -> Result
         Nvfp4 => blocks(ty, src, n, dst, deq_nvfp4),
         Q1_0 => blocks(ty, src, n, dst, deq_q1_0),
         Q2_0 => blocks(ty, src, n, dst, deq_q2_0),
+        Ptq1_0 => blocks(ty, src, n, dst, deq_ptq1_0),
     }
     Ok(())
 }
@@ -721,6 +722,41 @@ fn deq_tq1_0(b: &[u8], y: &mut [f32]) {
     for n in 0..4 {
         for j in 0..4 {
             let q = qh[j].wrapping_mul(POW3[n]);
+            let xi = ((q as u16 * 3) >> 8) as i16;
+            y[out] = (xi - 1) as f32 * d;
+            out += 1;
+        }
+    }
+}
+
+fn deq_ptq1_0(b: &[u8], y: &mut [f32]) {
+    const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
+    let qs = &b[0..24];
+    let qh = &b[24..26];
+    let d = rd_f16(b, 26);
+    let mut out = 0usize;
+    for n in 0..5 {
+        let p = POW3[n];
+        for m in 0..16 {
+            let q = qs[m].wrapping_mul(p);
+            let xi = ((q as u16 * 3) >> 8) as i16;
+            y[out] = (xi - 1) as f32 * d;
+            out += 1;
+        }
+    }
+    for n in 0..5 {
+        let p = POW3[n];
+        for m in 0..8 {
+            let q = qs[16 + m].wrapping_mul(p);
+            let xi = ((q as u16 * 3) >> 8) as i16;
+            y[out] = (xi - 1) as f32 * d;
+            out += 1;
+        }
+    }
+    for n in 0..4 {
+        let p = POW3[n];
+        for h in 0..2 {
+            let q = qh[h].wrapping_mul(p);
             let xi = ((q as u16 * 3) >> 8) as i16;
             y[out] = (xi - 1) as f32 * d;
             out += 1;

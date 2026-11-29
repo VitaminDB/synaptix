@@ -74,6 +74,13 @@ fn bf16_native_on() -> bool {
 pub enum QLinear {
     Dense(Linear),
     Quant(QuantWeight),
+    /// Квант-вес в повёрнутом базисе Адамара (`W_f = W · D · H`, PrismML Bonsai):
+    /// вход `x` перед умножением преобразуется `H · (D · x)`.
+    Hadamard {
+        weight: QuantWeight,
+        block_size: usize,
+        signs: Option<Tensor>,
+    },
 }
 
 impl QLinear {
@@ -126,6 +133,7 @@ impl QLinear {
     pub fn quant_dtype(&self) -> Option<DType> {
         match self {
             QLinear::Quant(w) => Some(w.dtype()),
+            QLinear::Hadamard { weight, .. } => Some(weight.dtype()),
             QLinear::Dense(_) => None,
         }
     }
@@ -149,6 +157,23 @@ impl QLinear {
         }
     }
 
+    /// Параметры поворота Адамара, если проекция в повёрнутом базисе (PrismML Bonsai).
+    pub fn hadamard_spec(&self) -> Option<(usize, Option<&Tensor>)> {
+        match self {
+            QLinear::Hadamard { block_size, signs, .. } => Some((*block_size, signs.as_ref())),
+            _ => None,
+        }
+    }
+
+    /// Проекция от УЖЕ повёрнутой активации `xh` (без повторного `hadamard_block`).
+    pub fn forward_pre_hadamard(&self, xh: &Tensor, orig_x: &Tensor) -> Result<Tensor, ModelError> {
+        let y = match self {
+            QLinear::Hadamard { weight, .. } => Self::forward_quant(xh, weight)?,
+            _ => return self.forward(orig_x),
+        };
+        crate::model::lora::apply(self, orig_x, y).map_err(|e| ModelError::Forward(format!("LoRA: {e}")))
+    }
+
     pub fn forward(&self, x: &Tensor) -> Result<Tensor, ModelError> {
         let y = self.forward_base(x)?;
         crate::model::lora::apply(self, x, y).map_err(|e| ModelError::Forward(format!("LoRA: {e}")))
@@ -159,31 +184,39 @@ impl QLinear {
         crate::model::lora::has(self)
     }
 
+    fn forward_quant(x: &Tensor, w: &QuantWeight) -> Result<Tensor, ModelError> {
+        let in_dt = x.dtype();
+        if in_dt == DType::F16 {
+            return x.linear_quant(w).map_err(|e| ModelError::Forward(e.to_string()));
+        }
+        // BF16-активация: квант-ядра умеют читать её и писать выход в
+        // BF16 сами (NVFP4 — везде, MXFP8 — на декоде); cast'ы туда-обратно
+        // стоили по два ядра на проекцию. Где нативного пути нет
+        // (`Unsupported`), остаётся прежний обход через F16.
+        if (in_dt == DType::BF16 && bf16_native_on()) || in_dt == DType::F32 {
+            match x.linear_quant(w) {
+                Ok(y) => return Ok(y),
+                Err(synaptix_core::error::SynaptixError::Unsupported(_)) => {}
+                Err(e) => return Err(ModelError::Forward(e.to_string())),
+            }
+        }
+        let xf = x.to_dtype(DType::F16).map_err(|e| ModelError::Forward(e.to_string()))?;
+        let yf = xf.linear_quant(w).map_err(|e| ModelError::Forward(e.to_string()))?;
+        yf.to_dtype(in_dt).map_err(|e| ModelError::Forward(e.to_string()))
+    }
+
     fn forward_base(&self, x: &Tensor) -> Result<Tensor, ModelError> {
         match self {
             QLinear::Dense(l) => {
                 use synaptix_nn::module::Module;
                 l.forward(x).map_err(|e| ModelError::Forward(e.to_string()))
             }
-            QLinear::Quant(w) => {
-                let in_dt = x.dtype();
-                if in_dt == DType::F16 {
-                    return x.linear_quant(w).map_err(|e| ModelError::Forward(e.to_string()));
-                }
-                // BF16-активация: квант-ядра умеют читать её и писать выход в
-                // BF16 сами (NVFP4 — везде, MXFP8 — на декоде); cast'ы туда-обратно
-                // стоили по два ядра на проекцию. Где нативного пути нет
-                // (`Unsupported`), остаётся прежний обход через F16.
-                if (in_dt == DType::BF16 && bf16_native_on()) || in_dt == DType::F32 {
-                    match x.linear_quant(w) {
-                        Ok(y) => return Ok(y),
-                        Err(synaptix_core::error::SynaptixError::Unsupported(_)) => {}
-                        Err(e) => return Err(ModelError::Forward(e.to_string())),
-                    }
-                }
-                let xf = x.to_dtype(DType::F16).map_err(|e| ModelError::Forward(e.to_string()))?;
-                let yf = xf.linear_quant(w).map_err(|e| ModelError::Forward(e.to_string()))?;
-                yf.to_dtype(in_dt).map_err(|e| ModelError::Forward(e.to_string()))
+            QLinear::Quant(w) => Self::forward_quant(x, w),
+            QLinear::Hadamard { weight, block_size, signs } => {
+                let xh = x
+                    .hadamard_block(signs.as_ref(), *block_size, false)
+                    .map_err(|e| ModelError::Forward(format!("hadamard: {e}")))?;
+                Self::forward_quant(&xh, weight)
             }
         }
     }
@@ -192,7 +225,7 @@ impl QLinear {
     /// несколько экспертов одним запуском.
     pub fn quant_weight(&self) -> Option<&QuantWeight> {
         match self {
-            QLinear::Quant(w) => Some(w),
+            QLinear::Quant(w) | QLinear::Hadamard { weight: w, .. } => Some(w),
             QLinear::Dense(_) => None,
         }
     }
@@ -206,7 +239,7 @@ impl QLinear {
                 w.dtype().bytes_for_numel(w.numel())
                     + l.bias().map_or(0, |b| b.dtype().bytes_for_numel(b.numel()))
             }
-            QLinear::Quant(w) => {
+            QLinear::Quant(w) | QLinear::Hadamard { weight: w, .. } => {
                 // У NVFP4 первое умножение строит перемешанную копию и тут же
                 // освобождает исходную, так что постоянный размер — один
                 // packed плюс масштабы; двойной вес держится лишь мгновение.
@@ -231,6 +264,14 @@ impl QLinear {
             QLinear::Quant(w) => QLinear::Quant(
                 w.to_device(dev).map_err(|e| ModelError::Load(e.to_string()))?,
             ),
+            QLinear::Hadamard { weight, block_size, signs } => QLinear::Hadamard {
+                weight: weight.to_device(dev).map_err(|e| ModelError::Load(e.to_string()))?,
+                block_size: *block_size,
+                signs: match signs {
+                    Some(s) => Some(s.to_device(dev).map_err(|e| ModelError::Load(e.to_string()))?),
+                    None => None,
+                },
+            },
         })
     }
 }

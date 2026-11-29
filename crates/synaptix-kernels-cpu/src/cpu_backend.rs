@@ -320,6 +320,18 @@ impl Backend for CpuBackend {
         act::ternary_fused(kind, x, b, c, dst, stream)
     }
 
+    fn hadamard_block(
+        &self,
+        x: (&Storage, &Layout),
+        signs: Option<(&Storage, &Layout)>,
+        dst: (&mut Storage, &Layout),
+        block_size: usize,
+        inverse: bool,
+        stream: &Stream,
+    ) -> Result<()> {
+        act::hadamard_block(x, signs, dst, block_size, inverse, stream)
+    }
+
     fn snake(
         &self,
         x: (&Storage, &Layout),
