@@ -1217,11 +1217,10 @@ impl Qwen4ExpPipeline {
         let mut accepted = 0usize;
         let mut suffix_hits = 0usize;
         let mut runs = 0usize;
-        // Скользящая доля принятия драфтов: при sampling (temp > 0) на творческом
-        // тексте принятие падает до ~45–60 % — сужаем окно MTP до 1 драфта (T=2),
-        // чтобы не платить 4× MoE за отклонённые 3-токенные пачки; на коде/JSON/greedy
-        // (>= 70 %) держим полное окно T∈{2, 4}.
-        let mut accept_ema = if cfg.temperature > 0.05 { 0.60f32 } else { 0.85f32 };
+        // Скользящая доля принятия драфтов: при очень низком принятии (< 55 %)
+        // сужаем окно MTP до 1 драфта (T=2), чтобы не платить 4× MoE впустую;
+        // при >= 55 % держим полное окно T∈{2, 4}.
+        let mut accept_ema = if cfg.temperature > 0.05 { 0.65f32 } else { 0.85f32 };
 
         let mut token = sampler.sample(&logits)?;
         if let Some(s) = spec.as_mut() {
@@ -1261,7 +1260,7 @@ impl Qwen4ExpPipeline {
                     suffix_hits += 1;
                     s_drafts
                 } else if let Some(spec) = spec.as_mut() {
-                    let mtp_k = if accept_ema >= 0.70 { max_k.min(3) } else { max_k.min(1) };
+                    let mtp_k = if accept_ema >= 0.55 { max_k.min(3) } else { max_k.min(1) };
                     let mut d = crate::norm::stage("spec:draft", || no_grad(|| self.draft_chain(spec, mtp_k)))?;
                     if d.len() == 2 {
                         d.truncate(1);
@@ -1842,9 +1841,9 @@ impl Qwen4ExpPipeline {
         // Плюс место соседям по карте: слоты забирали всю свободную VRAM, и любая малая модель службы,
         // пришедшая между ходами или во время хода (озвучка, распознавание речи — 0,3–1,7 ГБ), либо
         // вытесняла эту модель целиком (перезагрузка на каждом сообщении), либо роняла ход по OOM.
-        // `SYN_QWEN4EXP_ZC_HEADROOM_MB` (2048; 0 — всё под слоты).
-        let headroom = std::env::var("SYN_QWEN4EXP_ZC_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2048) << 20;
-        let reserve = decode_reserve(&self.config) + (768usize << 20) + headroom;
+        // `SYN_QWEN4EXP_ZC_HEADROOM_MB` (1536; 0 — всё под слоты).
+        let headroom = std::env::var("SYN_QWEN4EXP_ZC_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1536) << 20;
+        let reserve = decode_reserve(&self.config) + headroom;
         let layers = self.config.num_hidden_layers + self.mtp.is_some() as usize;
         // Реальный размер эксперта из стопок бандла (IQ3_S-128 = 7/16, NVFP4 = 9/16 и т.д.).
         let m = &self.config.moe;
