@@ -629,8 +629,7 @@ impl Hy4Model {
             stage(l, "mlp_z", &z);
             kern::hc_post(&x, post.as_ref().expect("post"), &z)?;
             if synaptix_llm_common::ablit::is_active() {
-                let x_new = synaptix_llm_common::ablit::apply_active(l, x.clone())?;
-                x.copy_from(&x_new).map_err(fe)?;
+                x = synaptix_llm_common::ablit::apply_active(l, x)?;
             }
             trace(l, &x);
         }

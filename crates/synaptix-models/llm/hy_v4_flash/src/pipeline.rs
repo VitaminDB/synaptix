@@ -147,11 +147,11 @@ fn zc_prefill_cache_bytes() -> usize {
     (gb * (1u64 << 30) as f64) as usize
 }
 
-/// Ёмкость старого кэша на декоде с zero-copy: `SYN_HY4_ZC_DECODE_CACHE_MB` (2560).
-/// Меньше — больше слотов (выше попадания), но на загруженной машине замеры
-/// выигрыша не показали.
+/// Ёмкость старого кэша на декоде с zero-copy: `SYN_HY4_ZC_DECODE_CACHE_MB` (256).
+/// Старый кэш на декоде не нужен (короткий префилл и декод идут через слоты
+/// zero-copy), поэтому держим небольшой остаток и отдаём VRAM слотам.
 fn zc_decode_cache_bytes() -> usize {
-    std::env::var("SYN_HY4_ZC_DECODE_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2560) << 20
+    std::env::var("SYN_HY4_ZC_DECODE_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256) << 20
 }
 
 /// Запас VRAM под KV и активации хода: `SYN_HY4_VRAM_RESERVE_GB` (3).
@@ -286,13 +286,20 @@ impl Hy4Pipeline {
                 gb(free as u64), gb(total as u64), gb(au), gb(ar), gb(wu), gb(wr), gb(eu), gb(er), gb(du), gb(dr), gb(self.model.kv_bytes_per_token() as u64 * 8192)
             );
         }
-        let headroom = std::env::var("SYN_HY4_ZC_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2048) << 20;
+        let headroom = std::env::var("SYN_HY4_ZC_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1536) << 20;
         let reserve = headroom + (768usize << 20);
         let c = &self.config;
         let layers = c.dense.iter().filter(|d| !**d).count().max(1);
-        // gate_up [2I, H] + down [H, I] в NVFP4: 4,5 бита на вес с масштабами.
+        // Реальный размер одного эксперта из зеркала (учитывает IQ3_S128, NVFP4,
+        // MXFP8 и т.д.); фолбэк — оценка NVFP4 (4,5 бита на вес с масштабами).
         let (h, i) = (c.moe_hidden, c.moe_intermediate);
-        let per_expert = (3 * h * i) * 9 / 16;
+        let fallback_per_expert = (3 * h * i) * 9 / 16;
+        let per_expert = self
+            ._mirror
+            .as_ref()
+            .map(|m| m.progress().1 / (layers * c.n_experts).max(1))
+            .filter(|&b| b > 0)
+            .unwrap_or(fallback_per_expert);
         let slots = (free.saturating_sub(reserve) / layers / per_expert.max(1)).min(c.n_experts);
         pool.set_slots_per_layer(slots);
         eprintln!(
