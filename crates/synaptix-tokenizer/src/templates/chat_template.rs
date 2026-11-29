@@ -165,6 +165,9 @@ impl ChatTemplate {
             .map(serde_json::to_value)
             .collect::<std::result::Result<_, _>>()?;
         objectify_tool_call_arguments(&mut messages_json);
+        if self.source.contains("message.thinking") {
+            mirror_reasoning_to_thinking(&mut messages_json);
+        }
         let tools_json: Vec<JsonValue> = opts
             .tools
             .iter()
@@ -246,5 +249,29 @@ fn objectify_tool_call_arguments(messages: &mut [JsonValue]) {
                 function.insert("arguments".into(), obj);
             }
         }
+    }
+}
+
+/// Шаблон GPT-OSS (Harmony) читает размышления из `message.thinking`, а не из
+/// `message.reasoning_content`, и запрещает передавать одновременно `content`
+/// и `thinking` в сообщении с `tool_calls`. Переносим `reasoning_content` →
+/// `thinking`, чтобы сохранялись цепочка рассуждений и префикс-KV на шагах с инструментами.
+fn mirror_reasoning_to_thinking(messages: &mut [JsonValue]) {
+    for msg in messages.iter_mut() {
+        let Some(obj) = msg.as_object_mut() else { continue };
+        let Some(rc) = obj
+            .get("reasoning_content")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let has_calls = obj.get("tool_calls").and_then(JsonValue::as_array).is_some_and(|a| !a.is_empty());
+        let has_content = obj.get("content").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty());
+        if has_calls && has_content {
+            obj.insert("content".into(), JsonValue::String(String::new()));
+        }
+        obj.entry("thinking".to_string()).or_insert(JsonValue::String(rc));
     }
 }

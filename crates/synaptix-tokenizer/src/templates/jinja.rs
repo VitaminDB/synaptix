@@ -162,6 +162,7 @@ mod tests {
             )
             .unwrap();
         assert!(out.contains("Current date: "), "missing date in {out}");
+        assert!(out.contains("Calls to these tools must go to the commentary channel"), "missing commentary instruction in {out}");
         assert!(out.contains("namespace functions"), "missing tools in {out}");
         assert!(out.ends_with("<|start|>assistant"), "bad suffix in {out}");
     }

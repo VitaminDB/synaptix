@@ -92,20 +92,25 @@ fn main() {
 
     let user_msg = &args[2];
     let max_tokens: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(80);
+    let raw_prompt = if user_msg.starts_with('@') {
+        Some(std::fs::read_to_string(&user_msg[1..]).expect("read raw prompt"))
+    } else {
+        None
+    };
 
     let t0 = Instant::now();
-    let pipe = GptOssPipeline::load(path, Device::Cuda(0), Some(4096)).expect("load gpt_oss");
+    let pipe = GptOssPipeline::load(path, Device::Cuda(0), Some(32768)).expect("load gpt_oss");
     println!("Загружено за {:.2} с", t0.elapsed().as_secs_f64());
 
-    let prompt = format!(
+    let prompt = raw_prompt.unwrap_or_else(|| format!(
         "<|start|>system<|message|>You are a helpful assistant.\nReasoning: low<|end|>\
          <|start|>user<|message|>{user_msg}<|end|>\
          <|start|>assistant"
-    );
+    ));
     let ids = pipe.tokenizer.encode(&prompt, false).expect("encode").ids;
     println!("Промпт: {} токенов\n---", ids.len());
 
-    let mut session = pipe.new_session(4096).expect("session");
+    let mut session = pipe.new_session(ids.len() + max_tokens + 64).expect("session");
     let mut cfg = GenerationConfig::default();
     cfg.max_new_tokens = max_tokens;
     cfg.temperature = 0.0;

@@ -162,6 +162,9 @@ const OMNI_RECOMMENDED: SamplingPreset = preset("recommended", None, 0.6, 0.95, 
 const MOSS_AUDIO_RECOMMENDED: SamplingPreset = preset("recommended", None, 1.0, 1.0, 50, 0.0);
 /// Gemma-4 и Muse Glimmer: один набор на все задачи.
 const TOP_K64_RECOMMENDED: SamplingPreset = preset("recommended", None, 1.0, 0.95, 64, 0.0);
+/// GPT-OSS (OpenAI Harmony): официальный профиль (без обрезки `top_k=20`, которая
+/// режет вероятности спецтокенов переключения канала `commentary`/`functions`).
+const GPT_OSS_RECOMMENDED: SamplingPreset = preset("recommended", None, 1.0, 1.0, 0, 0.0);
 /// Модель ничего не рекомендует: умеренная температура и узкое ядро — то,
 /// на чём агентный цикл synthos работал до пресетов.
 const GENERIC: SamplingPreset = preset("generic", None, 0.6, 0.95, 20, 0.0);
@@ -187,6 +190,7 @@ pub(crate) fn profile_from_parts(
         // `Qwen3` у детектора — ещё и «всё неизвестное», поэтому по ключу.
         Some(LlmArch::Qwen3) if key.starts_with("qwen3") => vec![QWEN3_THINKING, QWEN3_INSTRUCT],
         Some(LlmArch::Gemma4 | LlmArch::MuseGlimmer) => vec![TOP_K64_RECOMMENDED],
+        Some(LlmArch::GptOss) => vec![GPT_OSS_RECOMMENDED],
         _ => Vec::new(),
     };
     // `generation_config.json` — то, что авторы положили рядом с весами.

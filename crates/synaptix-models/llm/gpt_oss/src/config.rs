@@ -89,7 +89,7 @@ impl GptOssConfig {
             _ => {}
         }
         // Harmony stop tokens: <|return|> (200002), <|call|> (200012), <|endoftext|> (199999)
-        for id in [200002u32, 199999u32] {
+        for id in [200002u32, 200012u32, 199999u32] {
             if !out.contains(&id) {
                 out.push(id);
             }
