@@ -113,6 +113,60 @@ mod tests {
     }
 
     #[test]
+    fn pycompat_strftime_now() {
+        let env = JinjaEnv::new();
+        let out = env.render("{{ strftime_now('%Y-%m-%d') }}", context! {}).unwrap();
+        assert_eq!(out.len(), 10, "expected YYYY-MM-DD, got {out}");
+        assert_eq!(&out[4..5], "-");
+        assert_eq!(&out[7..8], "-");
+    }
+
+    #[test]
+    fn gpt_oss_real_template_with_tools() {
+        let path = "/home/master/Storage/Нейросети/Модели/_hf/gpt-oss-120b/chat_template.jinja";
+        let Ok(src) = std::fs::read_to_string(path) else { return };
+        let env = JinjaEnv::new();
+        let msgs = serde_json::json!([
+            {"role": "system", "content": "You are a helpful director."},
+            {"role": "user", "content": "Create a 3D movie."},
+            {"role": "assistant", "content": "Thinking...", "tool_calls": [{"type": "function", "function": {"name": "read_doc", "arguments": {"name": "00_orig"}}}]},
+            {"role": "tool", "content": "Script text"},
+            {"role": "user", "content": "Continue."}
+        ]);
+        let tools = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_doc",
+                    "description": "Read a project document",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Doc name"},
+                            "limit": {"type": "integer", "default": 100}
+                        },
+                        "required": ["name"]
+                    }
+                }
+            }
+        ]);
+        let out = env
+            .render(
+                &src,
+                context! {
+                    messages => msgs,
+                    tools => tools,
+                    add_generation_prompt => true,
+                    reasoning_effort => "medium",
+                },
+            )
+            .unwrap();
+        assert!(out.contains("Current date: "), "missing date in {out}");
+        assert!(out.contains("namespace functions"), "missing tools in {out}");
+        assert!(out.ends_with("<|start|>assistant"), "bad suffix in {out}");
+    }
+
+    #[test]
     fn pycompat_python_string_method_args() {
         // Qwen3: `.split('</think>')[-1].lstrip('\n')` на ходах ассистента в
         // истории — раньше strip-семейство не принимало аргумент.

@@ -3,6 +3,7 @@ use minijinja::{Environment, Error as MjError, ErrorKind};
 
 pub fn register_all(env: &mut Environment<'_>) {
     env.add_function("raise_exception", raise_exception);
+    env.add_function("strftime_now", fn_strftime_now);
     env.add_function("startswith", fn_startswith);
     env.add_function("endswith", fn_endswith);
     env.add_function("strip", fn_strip);
@@ -31,6 +32,66 @@ pub fn register_all(env: &mut Environment<'_>) {
 
 fn raise_exception(msg: String) -> Result<Value, MjError> {
     Err(MjError::new(ErrorKind::InvalidOperation, format!("template raised: {msg}")))
+}
+
+/// Встроенная функция HF `transformers` для chat_template (используется в GPT-OSS, Llama-3.x и др.):
+/// форматирует текущую UTC-дату/время по спецификаторам strftime (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%B`, `%b`).
+fn fn_strftime_now(fmt: String) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    // Алгоритм Howard Hinnant: дни с 1970-01-01 → (год, месяц 1..=12, день 1..=31)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('Y') => out.push_str(&format!("{year:04}")),
+                Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                Some('m') => out.push_str(&format!("{month:02}")),
+                Some('d') => out.push_str(&format!("{day:02}")),
+                Some('H') => out.push_str(&format!("{hour:02}")),
+                Some('M') => out.push_str(&format!("{min:02}")),
+                Some('S') => out.push_str(&format!("{sec:02}")),
+                Some('B') => out.push_str(MONTHS[(month as usize).saturating_sub(1).min(11)]),
+                Some('b') => out.push_str(MONTHS_SHORT[(month as usize).saturating_sub(1).min(11)]),
+                Some('%') => out.push('%'),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn as_str_required(v: &Value, what: &str) -> Result<String, MjError> {
