@@ -618,6 +618,18 @@ pub fn moe_zc_lru(device: crate::device::Device, a: &crate::backend::ZcLaunch) -
     registry::backend_for(device)?.moe_zc_lru(device, a)
 }
 
+/// Дождаться асинхронного CPU-пула и прибавить `y_out` к `out_ptr` (см. `Backend::moe_zc_cpu_wait_add`).
+pub fn moe_zc_cpu_wait_add(
+    device: crate::device::Device,
+    mailbox: u64,
+    cpu_state: u64,
+    out_ptr: u64,
+    out_dtype: crate::dtype::DType,
+    numel: usize,
+) -> Result<()> {
+    registry::backend_for(device)?.moe_zc_cpu_wait_add(device, mailbox, cpu_state, out_ptr, out_dtype, numel)
+}
+
 #[allow(dead_code)]
 const REDUCE_STAGE_MIN: usize = 1 << 16;
 

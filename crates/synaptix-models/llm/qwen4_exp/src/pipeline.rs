@@ -1223,7 +1223,7 @@ impl Qwen4ExpPipeline {
                 let (mut s_drafts, m_len) = suffix.propose(max_k.min(3));
                 // Суффикс-драфтер (бесплатный lookup по контексту) берём только при
                 // длинном совпадении (>= 6 токенов, ~93 % принятия), чтобы не платить
-                // PCIe-промахи за отклонённые токены.
+                // PCIe/DDR5-промахи за отклонённые токены.
                 let use_suffix = (s_drafts.len() >= 2 && m_len >= 6)
                     || (spec.is_none() && !s_drafts.is_empty());
                 if use_suffix {

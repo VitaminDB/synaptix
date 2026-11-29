@@ -10,7 +10,8 @@ description = "Общее config-driven ядро декодер-LLM (DecoderMode
 default = []
 
 [dependencies]
-synaptix-core      = { workspace = true }
+synaptix-core        = { workspace = true }
+synaptix-kernels-cpu = { workspace = true }
 synaptix-ops       = { workspace = true }
 synaptix-nn        = { workspace = true }
 synaptix-infer     = { workspace = true }

@@ -59,6 +59,40 @@ impl PinnedBuf {
         Self { ptr, len, is_cuda_pinned: false }
     }
 
+    /// Аллокация zero-copy mapped page-locked памяти (`CU_MEMHOSTALLOC_PORTABLE |
+    /// CU_MEMHOSTALLOC_DEVICEMAP`), обнулённой и доступной напрямую из GPU-ядер по
+    /// [`Self::device_ptr`] (для асинхронного GPU↔CPU ring-buffer / mailbox).
+    pub fn new_mapped(len: usize) -> Self {
+        let allocated = len.max(1);
+        if let Ok(ptr) = try_cuda_alloc_flags(allocated, 0x01 | 0x02) {
+            unsafe { std::ptr::write_bytes(ptr, 0, allocated) };
+            return Self { ptr, len, is_cuda_pinned: true };
+        }
+        Self::new(len)
+    }
+
+    /// Устройство-адрес (`CUdeviceptr`) для mapped pinned-буфера (для передачи в CUDA-ядра).
+    pub fn device_ptr(&self) -> Option<u64> {
+        if !self.is_cuda_pinned || self.ptr.is_null() {
+            return None;
+        }
+        let ctx = crate::device::cuda::get(0).ok()?;
+        ctx.bind_to_thread().ok()?;
+        let mut dev_ptr: cudarc::driver::sys::CUdeviceptr = 0;
+        let st = unsafe {
+            cudarc::driver::sys::cuMemHostGetDevicePointer_v2(
+                &mut dev_ptr as *mut _,
+                self.ptr as *mut std::ffi::c_void,
+                0,
+            )
+        };
+        if st == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            Some(dev_ptr)
+        } else {
+            None
+        }
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -95,12 +129,16 @@ impl Drop for PinnedBuf {
 }
 
 fn try_cuda_alloc(num_bytes: usize) -> Result<*mut u8, ()> {
+    // flag = PORTABLE (1) — page-locked доступен из любого CUDA-контекста, что важно
+    // для multi-GPU / multi-thread inference.
+    try_cuda_alloc_flags(num_bytes, 0x01)
+}
+
+fn try_cuda_alloc_flags(num_bytes: usize, flags: u32) -> Result<*mut u8, ()> {
     // cuMemHostAlloc требует initialized CUDA context. Возвращаем Err если что-то не так
     // — тогда вызов upgradeитcя на std::alloc fallback. Никогда не паникуем.
     let ctx = crate::device::cuda::get(0).map_err(|_| ())?;
     ctx.bind_to_thread().map_err(|_| ())?;
-    // flag = PORTABLE (1) — page-locked доступен из любого CUDA-контекста, что важно
-    // для multi-GPU / multi-thread inference.
-    let ptr = unsafe { cudarc::driver::result::malloc_host(num_bytes, 0x01) }.map_err(|_| ())?;
+    let ptr = unsafe { cudarc::driver::result::malloc_host(num_bytes, flags) }.map_err(|_| ())?;
     Ok(ptr as *mut u8)
 }

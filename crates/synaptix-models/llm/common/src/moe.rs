@@ -2084,14 +2084,33 @@ impl MoeFfn {
         let h = self.cfg.hidden_size;
         let xa = if matches!(x.dtype(), DType::F16 | DType::BF16) { x.clone() } else { to_f16(x)? };
         let xa = if xa.is_contiguous() { xa } else { xa.contiguous().map_err(ferr)? };
+        let inter = layer.dn_shape().1;
+        let (act_kind, act_clamp) = match self.cfg.activation {
+            Activation::Silu => (0u32, 0.0f32),
+            Activation::SiluClamp(c) => (1u32, c as f32),
+            _ => (0u32, 0.0f32),
+        };
+        let hyb_cfg = |x_ref, wts| {
+            crate::moe_zc::ZcHybridSpec {
+                x: x_ref,
+                wts,
+                rows: t,
+                k,
+                h,
+                inter,
+                act_kind,
+                act_clamp,
+                cpu_pct: 55,
+            }
+        };
         // Роутер, top-k, softmax и кэш экспертов — одной пачкой ядер (F16/BF16-вход);
         // иначе выбор считается тензорными операциями.
         let routed_on_dev = !sigmoid && router_in.is_none() && matches!(xa.dtype(), DType::F16 | DType::BF16) && self.router.dtype() == DType::F32 && self.router.is_contiguous() && self.cfg.num_experts <= 1024 && k <= 64 && h % 4 == 0;
-        let (idx, w, gu_t, dn_t, iota) = if routed_on_dev {
+        let (idx, w, gu_t, dn_t, iota, hybrid_wait) = if routed_on_dev {
             let idx = Tensor::empty_uninit(vec![t * k], DType::U32, self.device).map_err(ferr)?;
             let w = Tensor::empty_uninit(vec![t * k], DType::F32, self.device).map_err(ferr)?;
-            let (gu_t, dn_t, iota) = layer.stage_routed(pool, &idx, Some((&self.router, &xa, &w)))?;
-            (idx, w, gu_t, dn_t, iota)
+            let (gu_t, dn_t, iota, hw) = layer.stage_hybrid(pool, &idx, Some((&self.router, &xa, &w)), Some(hyb_cfg(&xa, &w)))?;
+            (idx, w, gu_t, dn_t, iota, hw)
         } else if sigmoid {
             // Как `route_sigmoid`, но на карте: выбор по σ + поправка, веса —
             // σ выбранных, нормированные, × масштаб.
@@ -2132,8 +2151,8 @@ impl MoeFfn {
                 .map_err(ferr)?;
             let idx = idx.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
             let w = w.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
-            let (gu_t, dn_t, iota) = layer.stage(pool, &idx)?;
-            (idx, w, gu_t, dn_t, iota)
+            let (gu_t, dn_t, iota, hw) = layer.stage_hybrid(pool, &idx, None, Some(hyb_cfg(&xa, &w)))?;
+            (idx, w, gu_t, dn_t, iota, hw)
         } else {
             let logits = x.to_dtype(DType::F32).and_then(|xf| xf.linear(&self.router)).map_err(ferr)?;
             let (vals, idx) = logits.topk_rows(k).map_err(ferr)?;
@@ -2145,8 +2164,8 @@ impl MoeFfn {
                 .map_err(ferr)?;
             let idx = idx.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
             let w = w.flatten_all().and_then(|t| t.contiguous()).map_err(ferr)?;
-            let (gu_t, dn_t, iota) = layer.stage(pool, &idx)?;
-            (idx, w, gu_t, dn_t, iota)
+            let (gu_t, dn_t, iota, hw) = layer.stage_hybrid(pool, &idx, None, Some(hyb_cfg(&xa, &w)))?;
+            (idx, w, gu_t, dn_t, iota, hw)
         };
         let _ = &idx;
         let x_rows = if t == 1 {
@@ -2208,13 +2227,28 @@ impl MoeFfn {
             }
         };
         let mixed = self.to_compute(mixed)?;
-        Ok(Some(match &self.shared {
+        let out = match &self.shared {
             Some(shared) => {
                 let s = self.shared_forward(shared, x)?;
                 mixed.add(&s).map_err(ferr)?
             }
             None => mixed,
-        }))
+        };
+        if let Some((mb_ptr, st_ptr)) = hybrid_wait {
+            let out = if out.is_contiguous() { out } else { out.contiguous().map_err(ferr)? };
+            let out_ptr = out.device_address().ok_or_else(|| ferr(SynError::Unsupported("MoE hybrid: out не на карте")))?;
+            synaptix_core::tensor::ops::moe_zc_cpu_wait_add(
+                self.device,
+                mb_ptr,
+                st_ptr,
+                out_ptr,
+                out.dtype(),
+                out.numel(),
+            )
+            .map_err(ferr)?;
+            return Ok(Some(out));
+        }
+        Ok(Some(out))
     }
 
     /// Top-`k` экспертов, которых роутер ЭТОГО слоя выбрал бы для `x: [1, H]`

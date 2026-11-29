@@ -42,31 +42,56 @@ pub struct ActQ {
 }
 
 impl ActQ {
-    pub fn new(x: &[f32]) -> Self {
+    pub fn with_capacity(max_k: usize) -> Self {
+        Self {
+            k: 0,
+            lo: vec![0i8; max_k / 2],
+            hi: vec![0i8; max_k / 2],
+            sx: vec![0f32; max_k / 16],
+        }
+    }
+
+    /// Переиспользовать предвыделенные буферы без аллокаций на куче.
+    pub fn fill_from_slice(&mut self, x: &[f32]) {
         let k = x.len();
-        assert!(k % 64 == 0, "nvfp4 cpu: K={k} не кратно 64");
-        let mut q = vec![0i8; k];
-        let mut sx = vec![0f32; k / 16];
-        for (b, blk) in x.chunks_exact(16).enumerate() {
-            let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
-            if amax > 0.0 {
-                let s = amax / 127.0;
-                let inv = 1.0 / s;
-                for (o, v) in q[b * 16..b * 16 + 16].iter_mut().zip(blk) {
-                    *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
-                }
-                sx[b] = s * 0.5;
-            }
+        debug_assert!(k % 64 == 0, "nvfp4 cpu: K={k} не кратно 64");
+        self.k = k;
+        if self.lo.len() < k / 2 {
+            self.lo.resize(k / 2, 0);
+            self.hi.resize(k / 2, 0);
+            self.sx.resize(k / 16, 0.0);
         }
-        let mut lo = vec![0i8; k / 2];
-        let mut hi = vec![0i8; k / 2];
+        let mut q = [0i8; 64];
         for c in 0..k / 64 {
+            for b in 0..4 {
+                let blk = &x[c * 64 + b * 16..c * 64 + b * 16 + 16];
+                let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                if amax > 0.0 {
+                    let s = amax / 127.0;
+                    let inv = 1.0 / s;
+                    for j in 0..16 {
+                        q[b * 16 + j] = (blk[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    }
+                    self.sx[c * 4 + b] = s * 0.5;
+                } else {
+                    for j in 0..16 {
+                        q[b * 16 + j] = 0;
+                    }
+                    self.sx[c * 4 + b] = 0.0;
+                }
+            }
+            let base = c * 32;
             for j in 0..32 {
-                lo[c * 32 + j] = q[c * 64 + 2 * j];
-                hi[c * 32 + j] = q[c * 64 + 2 * j + 1];
+                self.lo[base + j] = q[2 * j];
+                self.hi[base + j] = q[2 * j + 1];
             }
         }
-        Self { k, lo, hi, sx }
+    }
+
+    pub fn new(x: &[f32]) -> Self {
+        let mut a = Self::with_capacity(x.len());
+        a.fill_from_slice(x);
+        a
     }
 }
 
