@@ -2486,6 +2486,9 @@ impl MoeFfn {
             if let Some(out) = self.forward_chunk_segmented(x, &experts, &weights)? {
                 return Ok(out);
             }
+            if let Some(out) = self.forward_chunk_cached_grouped_dense(x, &experts, &weights)? {
+                return Ok(out);
+            }
             stage("moe:prefetch", || self.prefetch(&experts, &weights, false));
         }
         if let Some(out) = self.forward_chunk_grouped_dense(x, &experts, &weights)? {
@@ -2710,6 +2713,152 @@ impl MoeFfn {
         let parts = stage("moe:gg_down", || down.gemm_grouped_dense_rows(&h, None, &segments, fp8)).map_err(ferr)?;
         let parts = if parts.dtype() == self.compute { parts } else { self.to_compute(parts)? };
         self.mix_back(parts, &order, weights, t, x).map(Some)
+    }
+
+    /// Префилл по кэшу оффлоада для всех блочно-квантованных форматов (IQ3_S-128,
+    /// Q4_K, MXFP8 и т.д.): двойная буферизация подкачки из RAM по группам
+    /// `segmented_group()` + по одному FP8/FP16 групповому GEMM (`gemm_grouped_dense_rows`)
+    /// с деквантом в smem вместо 512 отдельных деквантов в глобальную память и 512 GEMM.
+    fn forward_chunk_cached_grouped_dense(
+        &self,
+        x: &Tensor,
+        experts: &[u32],
+        weights: &[f32],
+    ) -> Result<Option<Tensor>, ModelError> {
+        use crate::profile::stage;
+        let Some(cache) = &self.cache else { return Ok(None) };
+        if !self.device.is_cuda()
+            || !matches!(x.dtype(), DType::F16 | DType::BF16)
+            || self.cfg.skip_below > 0.0
+            || moe_grouped_dense_off()
+        {
+            return Ok(None);
+        }
+        let t = x.dims()[0];
+        let k = self.cfg.num_experts_per_tok;
+        let ferr = |e: SynError| ModelError::Forward(format!("MoE групповой GEMM (кэш): {e}"));
+        let mut order: Vec<u32> = (0..(t * k) as u32).collect();
+        order.sort_unstable_by_key(|p| (experts[*p as usize], *p));
+        let mut raw_groups: Vec<(usize, usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < order.len() {
+            let e = experts[order[pos] as usize] as usize;
+            let mut end = pos + 1;
+            while end < order.len() && experts[order[end] as usize] as usize == e {
+                end += 1;
+            }
+            raw_groups.push((e, pos, end));
+            pos = end;
+        }
+        if raw_groups.is_empty() {
+            return Ok(None);
+        }
+        // Резидентные в кэше эксперты идут первыми: GPU сразу считает первую
+        // группу, пока фоновый поток подкачивает следующую из RAM.
+        raw_groups.sort_unstable_by_key(|&(e, _, _)| (!cache.contains((self.layer_id, e)), e));
+
+        // Перекладываем `order` и `rows` в порядке `raw_groups`.
+        let mut order_sorted: Vec<u32> = Vec::with_capacity(t * k);
+        let mut rows_sorted: Vec<u32> = Vec::with_capacity(t * k);
+        let mut segs: Vec<(usize, usize, usize)> = Vec::with_capacity(raw_groups.len());
+        for &(e, p0, p1) in &raw_groups {
+            let s0 = order_sorted.len();
+            for &p in &order[p0..p1] {
+                order_sorted.push(p);
+                rows_sorted.push(p / k as u32);
+            }
+            segs.push((e, s0, order_sorted.len()));
+        }
+
+        let xc = if x.is_contiguous() { x.clone() } else { x.contiguous().map_err(ferr)? };
+        let fp8 = !moe_fp8_off();
+        let group_n = segmented_group();
+        let mut parts: Vec<Tensor> = Vec::new();
+        let mut unsupported = false;
+
+        std::thread::scope(|scope| -> Result<(), ModelError> {
+            let mut g0 = 0usize;
+            let mut bg_fetch: Option<std::thread::ScopedJoinHandle<'_, ()>> = None;
+            if !segs.is_empty() {
+                let g1 = group_n.min(segs.len());
+                let ids: Vec<u32> = segs[0..g1].iter().map(|(e, _, _)| *e as u32).collect();
+                if let Some(job) = self.fetch_job(&ids, &vec![1.0; ids.len()], false) {
+                    stage("moe:prefetch", || job.run());
+                }
+            }
+            while g0 < segs.len() {
+                let g1 = (g0 + group_n).min(segs.len());
+                if let Some(h) = bg_fetch.take() {
+                    let _ = h.join();
+                }
+                let ids: Vec<u32> = segs[g0..g1].iter().map(|(e, _, _)| *e as u32).collect();
+                if let Some(job) = self.fetch_job(&ids, &vec![1.0; ids.len()], false) {
+                    stage("moe:prefetch", || job.run());
+                }
+                let mut held: Vec<Arc<Expert>> = Vec::with_capacity(g1 - g0);
+                for (e, _, _) in &segs[g0..g1] {
+                    held.push(self.resident_expert(*e, cache)?);
+                }
+                let gu_q: Option<Vec<&QuantWeight>> = held.iter().map(|ex| ex.gate_up.quant_weight()).collect();
+                let dn_q: Option<Vec<&QuantWeight>> = held.iter().map(|ex| ex.down.quant_weight()).collect();
+                let tables = match (gu_q, dn_q) {
+                    (Some(gq), Some(dq)) => {
+                        match (ExpertTable::build_dense(&gq), ExpertTable::build_dense(&dq)) {
+                            (Some(gt), Some(dt)) => Some((gt, dt)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some((gu_t, dn_t)) = tables else {
+                    if g0 == 0 {
+                        unsupported = true;
+                        break;
+                    }
+                    return Err(ModelError::Forward("MoE групповой GEMM (кэш): неоднородный формат экспертов в слое".into()));
+                };
+                // Фоновая подкачка следующей группы, пока GPU считает текущую.
+                if g1 < segs.len() {
+                    let g2 = (g1 + group_n).min(segs.len());
+                    let next_ids: Vec<u32> = segs[g1..g2].iter().map(|(e, _, _)| *e as u32).collect();
+                    if let Some(job) = self.fetch_job(&next_ids, &vec![1.0; next_ids.len()], false) {
+                        bg_fetch = Some(scope.spawn(move || job.run()));
+                    }
+                }
+                let (r0, r1) = (segs[g0].1, segs[g1 - 1].2);
+                let segments: Vec<(u32, u32, u32)> = segs[g0..g1]
+                    .iter()
+                    .enumerate()
+                    .map(|(u, &(_, s0, s1))| (u as u32, (s0 - r0) as u32, (s1 - r0) as u32))
+                    .collect();
+                let row_idx = Tensor::from_vec::<_, u32>(rows_sorted[r0..r1].to_vec(), vec![r1 - r0], self.device)
+                    .map_err(ferr)?;
+                let gu = stage("moe:gg_gate_up", || gu_t.gemm_grouped_dense_rows(&xc, Some(&row_idx), &segments, fp8))
+                    .map_err(ferr)?;
+                let h = self.swiglu(&gu)?;
+                let h = if h.is_contiguous() { h } else { h.contiguous().map_err(ferr)? };
+                let out_g = stage("moe:gg_down", || dn_t.gemm_grouped_dense_rows(&h, None, &segments, fp8))
+                    .map_err(ferr)?;
+                parts.push(out_g);
+                g0 = g1;
+            }
+            if let Some(h) = bg_fetch.take() {
+                let _ = h.join();
+            }
+            Ok(())
+        })?;
+
+        if unsupported {
+            return Ok(None);
+        }
+        let stacked = if parts.len() == 1 {
+            parts.pop().expect("одна группа")
+        } else {
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            Tensor::cat(&refs, 0).map_err(ferr)?
+        };
+        let stacked = if stacked.dtype() == self.compute { stacked } else { self.to_compute(stacked)? };
+        self.mix_back(stacked, &order_sorted, weights, t, x).map(Some)
     }
 
     /// Префилл по резидентным NVFP4-экспертам без оффлоада: строки каждого
