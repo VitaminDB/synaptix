@@ -1528,19 +1528,28 @@ impl Llm {
         self.with_decoder(|d| d.load_lora(name, dir))
     }
 
-    /// Есть ли готовый sidecar `<model>.ablit` в памяти или на диске.
+    /// Есть ли готовый `ablit.bin` в памяти или внутри `.syn`-бандла.
     pub fn has_ablit(&self) -> bool {
         if self.ablit.lock().ok().is_some_and(|g| g.is_some()) {
             return true;
         }
-        synaptix_llm_common::ablit::AblitDirs::sidecar_path(&self.model_path).exists()
+        synaptix_llm_common::ablit::AblitDirs::exists_in_model(&self.model_path)
     }
 
-    /// Вычислить направления отказа для этой модели (24+24 промптов, ~10–25 с),
-    /// сохранить `<model>.ablit` рядом с бандлом и загрузить на устройство.
-    pub fn abliterate(&self, tokenizer: &LlmTokenizer) -> Result<PathBuf, LlmError> {
+    /// Вычислить направления отказа для этой модели (по пользовательским парам
+    /// или стандартным 24+24), записать `ablit.bin` прямо внутрь `.syn`-бандла
+    /// и загрузить на устройство.
+    pub fn abliterate(&self, tokenizer: &LlmTokenizer, custom_pairs: Option<&[(String, String)]>) -> Result<(), LlmError> {
         use synaptix_llm_common::ablit::{
-            compute_directions, enter_collector, AblitCollector, AblitDirs, HARMLESS_PROMPTS, HARMFUL_PROMPTS,
+            compute_directions, enter_collector, AblitCollector, AblitDirs, BUNDLE_ENTRY,
+        };
+        let owned;
+        let pairs: &[(String, String)] = match custom_pairs {
+            Some(p) if !p.is_empty() => p,
+            _ => {
+                owned = AblitDirs::default_pairs();
+                &owned
+            }
         };
         let run_set = |prompts: &[&str]| -> Result<Vec<Vec<f64>>, LlmError> {
             let col = AblitCollector::new();
@@ -1573,49 +1582,50 @@ impl Llm {
             Ok(col.means())
         };
         let t0 = std::time::Instant::now();
-        let harmful = run_set(HARMFUL_PROMPTS)?;
-        let harmless = run_set(HARMLESS_PROMPTS)?;
+        let harmful_s: Vec<&str> = pairs.iter().map(|(a, _)| a.as_str()).collect();
+        let harmless_s: Vec<&str> = pairs.iter().map(|(_, b)| b.as_str()).collect();
+        let harmful = run_set(&harmful_s)?;
+        let harmless = run_set(&harmless_s)?;
         let (dirs, hidden) = compute_directions(&harmful, &harmless);
         if hidden == 0 || dirs.is_empty() {
             return Err(LlmError("abliterate: модель не вернула скрытых состояний слоёв".into()));
         }
-        let path = AblitDirs::sidecar_path(&self.model_path);
-        AblitDirs::save(&path, &dirs, hidden).map_err(LlmError)?;
+        AblitDirs::save_to_model(&self.model_path, &dirs, hidden).map_err(LlmError)?;
         let active_n = dirs.iter().filter(|d| d.is_some()).count();
         eprintln!(
-            "[ablit] сохранено {} ({active_n}/{} слоёв, H={hidden}, за {:.1} с)",
-            path.display(),
+            "[ablit] записано {BUNDLE_ENTRY} внутрь {} ({active_n}/{} слоёв, H={hidden}, {} пар, за {:.1} с)",
+            self.model_path.display(),
             dirs.len(),
+            pairs.len(),
             t0.elapsed().as_secs_f32()
         );
-        if let Ok(loaded) = AblitDirs::load(&path) {
+        if let Ok(loaded) = AblitDirs::load_from_model(&self.model_path) {
             if let Ok(gpu) = loaded.to_device_cache(self.device, self.compute_dtype) {
                 if let Ok(mut g) = self.ablit.lock() {
                     *g = Some(gpu);
                 }
             }
         }
-        Ok(path)
+        Ok(())
     }
 
-    /// Вернуть загруженные на устройство направления отказа; если `.ablit` ещё
-    /// нет на диске, автоматически вычислить и сохранить его один раз.
+    /// Вернуть загруженные на устройство направления отказа; если `ablit.bin`
+    /// ещё нет внутри `.syn`, автоматически вычислить и записать его один раз.
     pub fn ensure_ablit(&self, tokenizer: &LlmTokenizer) -> Option<std::sync::Arc<synaptix_llm_common::ablit::AblitDirs>> {
         if let Ok(g) = self.ablit.lock() {
             if let Some(d) = g.as_ref() {
                 return Some(d.clone());
             }
         }
-        let path = synaptix_llm_common::ablit::AblitDirs::sidecar_path(&self.model_path);
-        if !path.exists() {
-            eprintln!("[ablit] {} не найден — вычисляю направления отказа один раз…", path.display());
-            if let Err(e) = self.abliterate(tokenizer) {
+        if !synaptix_llm_common::ablit::AblitDirs::exists_in_model(&self.model_path) {
+            eprintln!("[ablit] ablit.bin не найден в {} — вычисляю направления отказа один раз…", self.model_path.display());
+            if let Err(e) = self.abliterate(tokenizer, None) {
                 eprintln!("[ablit] не удалось вычислить: {e}");
                 return None;
             }
             return self.ablit.lock().ok().and_then(|g| g.clone());
         }
-        let loaded = synaptix_llm_common::ablit::AblitDirs::load(&path).ok()?;
+        let loaded = synaptix_llm_common::ablit::AblitDirs::load_from_model(&self.model_path).ok()?;
         let gpu = loaded.to_device_cache(self.device, self.compute_dtype).ok()?;
         if let Ok(mut g) = self.ablit.lock() {
             *g = Some(gpu.clone());

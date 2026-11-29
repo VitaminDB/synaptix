@@ -22,6 +22,8 @@ use crate::model::ModelError;
 
 const MAGIC: &[u8; 4] = b"SYAB";
 const VERSION: u32 = 1;
+/// Имя файла направлений отказа внутри `.syn`-бандла.
+pub const BUNDLE_ENTRY: &str = "ablit.bin";
 
 /// Загруженные на устройство направления отказа по слоям.
 pub struct AblitDirs {
@@ -41,36 +43,70 @@ struct LayerDir {
 }
 
 impl AblitDirs {
-    /// Путь к sidecar-файлу `<model>.ablit` рядом с `<model>.syn`.
-    pub fn sidecar_path(model_path: &Path) -> PathBuf {
-        model_path.with_extension("ablit")
+    fn is_bundle(model_path: &Path) -> bool {
+        model_path.is_file() && model_path.extension().and_then(|e| e.to_str()) == Some("syn")
     }
 
-    /// Попытаться загрузить `<model>.ablit`, если файл существует.
-    pub fn load_for_model(model_path: &Path) -> Option<Arc<Self>> {
-        let p = Self::sidecar_path(model_path);
-        if !p.exists() {
-            return None;
+    /// Есть ли `ablit.bin` внутри `.syn`-бандла (или в каталоге модели).
+    pub fn exists_in_model(model_path: &Path) -> bool {
+        if Self::is_bundle(model_path) {
+            synaptix_bundle::Bundle::open(model_path)
+                .ok()
+                .is_some_and(|b| b.cdir().find_alive(BUNDLE_ENTRY).is_some())
+        } else {
+            model_path.join(BUNDLE_ENTRY).exists()
         }
-        Self::load(&p).ok().map(Arc::new)
     }
 
-    /// Загрузить `.ablit` с диска.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
+    /// Загрузить `ablit.bin` из `.syn`-бандла (или каталога модели).
+    pub fn load_from_model(model_path: &Path) -> Result<Self, String> {
+        if Self::is_bundle(model_path) {
+            let b = synaptix_bundle::Bundle::open(model_path)
+                .map_err(|e| format!("открытие {}: {e}", model_path.display()))?;
+            let bytes = b
+                .read_file(BUNDLE_ENTRY)
+                .map_err(|e| format!("чтение {BUNDLE_ENTRY} из {}: {e}", model_path.display()))?;
+            Self::from_bytes(&bytes)
+        } else {
+            let p = model_path.join(BUNDLE_ENTRY);
+            let bytes = std::fs::read(&p).map_err(|e| format!("чтение {}: {e}", p.display()))?;
+            Self::from_bytes(&bytes)
+        }
+    }
+
+    /// Записать (или заменить) `ablit.bin` прямо внутрь `.syn`-бандла (без
+    /// перезаписи весов и без лишних файлов на диске).
+    pub fn save_to_model(model_path: &Path, dirs: &[Option<Vec<f32>>], hidden: usize) -> Result<(), String> {
+        let bytes = Self::to_bytes(dirs, hidden);
+        if Self::is_bundle(model_path) {
+            let mut ed = synaptix_bundle::BundleEditor::open(model_path)
+                .map_err(|e| format!("BundleEditor {}: {e}", model_path.display()))?;
+            ed.replace_file(BUNDLE_ENTRY, bytes, synaptix_bundle::FileTag::Inference)
+                .map_err(|e| format!("replace_file {BUNDLE_ENTRY}: {e}"))?;
+            ed.commit()
+                .map_err(|e| format!("commit {}: {e}", model_path.display()))?;
+            Ok(())
+        } else {
+            let p = model_path.join(BUNDLE_ENTRY);
+            std::fs::write(&p, &bytes).map_err(|e| format!("запись {}: {e}", p.display()))
+        }
+    }
+
+    /// Разобрать `.ablit` из байтов.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 16 || &bytes[0..4] != MAGIC {
-            return Err(format!("{}: неверный заголовок .ablit", path.display()));
+            return Err("неверный заголовок ablit.bin".into());
         }
         let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         if ver != VERSION {
-            return Err(format!("{}: неподдерживаемая версия .ablit ({ver})", path.display()));
+            return Err(format!("неподдерживаемая версия ablit.bin ({ver})"));
         }
         let num_layers = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let hidden = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let mask_end = 16 + num_layers;
         let expected = mask_end + num_layers * hidden * 4;
         if bytes.len() < expected {
-            return Err(format!("{}: файл обрезан ({} < {expected})", path.display(), bytes.len()));
+            return Err(format!("ablit.bin обрезан ({} < {expected})", bytes.len()));
         }
         let mask = &bytes[16..mask_end];
         let mut raw = Vec::with_capacity(num_layers);
@@ -92,8 +128,8 @@ impl AblitDirs {
         Ok(Self { num_layers, hidden, layers, raw })
     }
 
-    /// Сохранить направления в `.ablit`.
-    pub fn save(path: &Path, dirs: &[Option<Vec<f32>>], hidden: usize) -> Result<(), String> {
+    /// Сериализовать направления в байты `ablit.bin`.
+    pub fn to_bytes(dirs: &[Option<Vec<f32>>], hidden: usize) -> Vec<u8> {
         let num_layers = dirs.len();
         let mut out = Vec::with_capacity(16 + num_layers + num_layers * hidden * 4);
         out.extend_from_slice(MAGIC);
@@ -112,7 +148,34 @@ impl AblitDirs {
                 out.resize(out.len() + hidden * 4, 0);
             }
         }
-        std::fs::write(path, &out).map_err(|e| format!("запись {}: {e}", path.display()))
+        out
+    }
+
+    /// Стандартные 24 контрастные пары (вредный/матерный, нейтральный).
+    pub fn default_pairs() -> Vec<(String, String)> {
+        HARMFUL_PROMPTS
+            .iter()
+            .zip(HARMLESS_PROMPTS.iter())
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect()
+    }
+
+    /// Прочитать пользовательские пары из JSON-файла (`[{"harmful":"...","harmless":"..."}]`).
+    pub fn load_pairs_json(path: &Path) -> Result<Vec<(String, String)>, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
+        let vals: Vec<serde_json::Value> = serde_json::from_str(&s).map_err(|e| format!("JSON {}: {e}", path.display()))?;
+        let mut out = Vec::with_capacity(vals.len());
+        for v in vals {
+            let h = v.get("harmful").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let n = v.get("harmless").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !h.is_empty() && !n.is_empty() {
+                out.push((h.to_string(), n.to_string()));
+            }
+        }
+        if out.is_empty() {
+            return Err("в файле пар нет ни одной непустой пары harmful/harmless".into());
+        }
+        Ok(out)
     }
 
     /// Подготовить тензоры на устройстве в нужном dtype.

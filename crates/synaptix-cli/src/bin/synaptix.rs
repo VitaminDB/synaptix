@@ -498,6 +498,15 @@ enum Commands {
         #[arg(long, default_value_t = 256)]
         limit: usize,
     },
+    /// Вычислить направления отказа (`ablit.bin`) и записать прямо внутрь `.syn`-бандла.
+    Abliterate {
+        model: PathBuf,
+        /// JSON-файл с парами `[{"harmful":"...","harmless":"..."}]`; без флага — встроенные 24 пары (RU+EN).
+        #[arg(long)]
+        prompts: Option<PathBuf>,
+        #[arg(long, default_value = "cuda")]
+        device: String,
+    },
     /// Собрать графы NPU модели для всех форм входа (корзины длины): дальше — из кэша.
     Warmup {
         model: PathBuf,
@@ -1509,6 +1518,21 @@ fn main() -> ExitCode {
         Commands::Calibrate { model, audio, output, device, limit } => {
             synaptix_cli::commands::calibrate::run(synaptix_cli::commands::calibrate::CalibrateArgs { model, audio, output, device, limit })
         }
+        Commands::Abliterate { model, prompts, device } => (|| -> Result<(), Box<dyn std::error::Error>> {
+            let dev = if device.eq_ignore_ascii_case("cpu") {
+                synaptix_core::device::Device::Cpu
+            } else {
+                synaptix_core::device::Device::Cuda(0)
+            };
+            let pairs = match prompts {
+                Some(p) => Some(synaptix_llm_common::ablit::AblitDirs::load_pairs_json(&p).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?),
+                None => None,
+            };
+            let prec = synaptix_core::precision::PrecisionConfig::nvfp4();
+            let (llm, tok) = synaptix::facade::llm::load_llm(&model, dev, prec, Some(512))?;
+            llm.abliterate(&tok, pairs.as_deref())?;
+            Ok(())
+        })(),
         Commands::Transcribe { model, audio, language, task, device, compute_dtype, timestamps, engine, format, output, encoder_device } => {
             transcribe::run(transcribe::TranscribeArgs {
                 model,
