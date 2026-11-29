@@ -1095,6 +1095,55 @@ impl ExpertTable {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
+    /// Слитый `gate_up + SiLU(gate)*up` портируемой таблицы (`IQ3_S-128`):
+    /// `self.n == 2 * inter`, выход `[pairs, inter]` в dtype `x`.
+    pub fn gemv_indexed_dense_swiglu(&self, idx: &Tensor, x: &Tensor, rows_per_pair: bool) -> Result<Tensor> {
+        use crate::backend::registry;
+        use crate::stream::Stream;
+        use crate::tensor::layout::Layout;
+        use crate::tensor::shape::Shape;
+
+        let Some(dtype) = self.dense else {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_swiglu: таблица NVFP4"));
+        };
+        if self.n % 2 != 0 {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_swiglu: N должно быть чётным"));
+        }
+        if idx.dtype() != DType::U32 {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_swiglu: idx должен быть U32"));
+        }
+        if !matches!(x.dtype(), DType::F16 | DType::BF16) || x.dims().last() != Some(&self.k) {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_swiglu: активация [r, K] F16/BF16"));
+        }
+        let pairs = idx.numel();
+        let x_rows = x.numel() / self.k;
+        if rows_per_pair && x_rows < pairs {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_swiglu: строк активации меньше пар"));
+        }
+        let inter = self.n / 2;
+        let x_c = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+        let idx_c = if idx.is_contiguous() { idx.clone() } else { idx.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(vec![pairs, inter]), x.dtype());
+        let backend = registry::backend_for(self.device)?;
+        let mut storage = backend.alloc_uninit(x.dtype().bytes_for_numel(pairs * inter), self.device)?;
+        let stream = Stream::default_for(self.device)?;
+        backend.quant_gemv_indexed_swiglu(
+            &self.w_table.storage,
+            &self.s_table.storage,
+            dtype,
+            (&idx_c.storage, &idx_c.layout),
+            (&x_c.storage, x_c.dtype()),
+            (&mut storage, &out_layout),
+            inter,
+            self.k,
+            self.count,
+            pairs,
+            rows_per_pair,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
     pub fn n(&self) -> usize {
         self.n
     }

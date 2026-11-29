@@ -128,3 +128,88 @@ extern "C" __global__ void copy16(const uint4* __restrict__ s, uint4* __restrict
     let back: Vec<u8> = stream.clone_dtoh(&dev).unwrap();
     assert_eq!(back[123], 7);
 }
+
+#[test]
+fn indexed_swiglu_matches_unfused() {
+    use cudarc::driver::DevicePtr;
+    use synaptix_kernels_cuda::elementwise::blockq::blockq_gemv_indexed_swiglu;
+
+    let Ok(ctx) = synaptix_core::device::cuda::get(0) else { return };
+    let stream = synaptix_core::device::cuda::default_stream(0).unwrap();
+    let (n, k, e) = (1280usize, 2560usize, 10usize);
+    let inter = n / 2;
+    let dt = DType::Ggml(GgmlType::Iq3S128);
+    let blob = quantize_iq3_s128(&noise(17, n * k), n, k, None);
+    let bytes = blob.len();
+    let mut all = Vec::with_capacity(bytes * e);
+    for _ in 0..e {
+        all.extend_from_slice(&blob);
+    }
+    let dev = stream.clone_htod(&all).unwrap();
+    let dev_base = dev.device_ptr(&stream).0;
+    let tab: Vec<u64> = (0..e).map(|i| dev_base + (i * bytes) as u64).collect();
+    let tabd = stream.clone_htod(&tab).unwrap();
+    let x: Vec<f16> = noise(23, k).iter().map(|v| f16::from_f32(*v * 20.0)).collect();
+    let xd = stream.clone_htod(&x).unwrap();
+    let idx: Vec<u32> = (0..e as u32).collect();
+    let idxd = stream.clone_htod(&idx).unwrap();
+    let kernels = BlockqGemvKernels::for_context(&ctx).unwrap();
+
+    // Unfused reference
+    let mut out_gu = stream.alloc_zeros::<u8>(e * n * 2).unwrap();
+    let xv = unsafe { xd.transmute::<u8>(k * 2).unwrap() };
+    blockq_gemv_indexed(
+        &kernels,
+        &stream,
+        dt,
+        &tabd.as_view(),
+        &tabd.as_view(),
+        &idxd.as_view(),
+        &xv,
+        &mut out_gu.as_view_mut(),
+        e as u32,
+        e as u32,
+        n as u32,
+        k as u32,
+        false,
+    )
+    .unwrap();
+    let gu_bytes: Vec<u8> = stream.clone_dtoh(&out_gu).unwrap();
+    let gu_f16 = bytemuck::cast_slice::<u8, f16>(&gu_bytes);
+
+    // Fused swiglu
+    let out_fused = stream.alloc_zeros::<u8>(e * inter * 2).unwrap();
+    let tab_ptr = tabd.device_ptr(&stream).0;
+    let idx_ptr = idxd.device_ptr(&stream).0;
+    let x_ptr = xd.device_ptr(&stream).0;
+    let out_ptr = out_fused.device_ptr(&stream).0;
+    blockq_gemv_indexed_swiglu(
+        &kernels, &stream, dt, tab_ptr, tab_ptr, idx_ptr, x_ptr, out_ptr, e as u32, e as u32, inter as u32, k as u32, false,
+    )
+    .unwrap();
+    stream.synchronize().unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..20 {
+        blockq_gemv_indexed_swiglu(
+            &kernels, &stream, dt, tab_ptr, tab_ptr, idx_ptr, x_ptr, out_ptr, e as u32, e as u32, inter as u32, k as u32, false,
+        )
+        .unwrap();
+    }
+    stream.synchronize().unwrap();
+    let us = t.elapsed().as_secs_f64() / 20.0 * 1e6;
+
+    let fused_bytes: Vec<u8> = stream.clone_dtoh(&out_fused).unwrap();
+    let fused_f16 = bytemuck::cast_slice::<u8, f16>(&fused_bytes);
+    let mut max_diff = 0.0f32;
+    for p in 0..e {
+        for r in 0..inter {
+            let g = gu_f16[p * n + r].to_f32();
+            let u = gu_f16[p * n + inter + r].to_f32();
+            let want = (g / (1.0 + (-g).exp())) * u;
+            let got = fused_f16[p * inter + r].to_f32();
+            max_diff = max_diff.max((want - got).abs());
+        }
+    }
+    eprintln!("fused IQ3_S128 gate_up+swiglu (10 экспертов): {us:.0} мкс, max_diff={max_diff:.5}");
+    assert!(max_diff < 5e-3, "max_diff={max_diff}");
+}

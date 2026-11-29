@@ -273,7 +273,150 @@ GEMV_BLOB(gemv_iq2_xs, deq_iq2_xs, 74, 8)
 GEMV_BLOB(gemv_iq2_s, deq_iq2_s, 82, 8)
 GEMV_BLOB(gemv_iq3_xxs, deq_iq3_xxs, 98, 8)
 GEMV_BLOB(gemv_iq3_s, deq_iq3_s, 110, 8)
-GEMV_BLOB(gemv_iq3_s128, deq_iq3_s128, 56, 4)
+// Специализированное скалярное произведение для IQ3_S-128: без промежуточного
+// y[32], 1 умножение на db на под-блок (вместо 32), 32-битные чтения сетки и
+// знаков. Используется во всех точках входа gemv_iq3_s128* и слитом swiglu.
+__device__ __forceinline__ float dot32_iq3_s128(const uint8_t *__restrict__ b, int sb, const act_t *__restrict__ x) {
+    float d = rd_f16(b, 0);
+    float db = d * (float)(1 + 2 * (int)((b[54 + (sb >> 1)] >> (4 * (sb & 1))) & 0xF));
+    unsigned qh = b[34 + sb];
+    const uint8_t *qs = b + 2 + sb * 8;
+    unsigned sg = (unsigned)b[38 + sb * 4]
+                | ((unsigned)b[39 + sb * 4] << 8)
+                | ((unsigned)b[40 + sb * 4] << 16)
+                | ((unsigned)b[41 + sb * 4] << 24);
+    const uint4 *xp = reinterpret_cast<const uint4 *>(x);
+    float sum = 0.f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        uint4 xv = xp[q];
+        const act2_t *h = reinterpret_cast<const act2_t *>(&xv);
+        unsigned g0 = (unsigned)qs[q * 2]     | (((qh >> (q * 2))     & 1u) << 8);
+        unsigned g1 = (unsigned)qs[q * 2 + 1] | (((qh >> (q * 2 + 1)) & 1u) << 8);
+        uint32_t w0 = __ldg(iq3s_grid + g0);
+        uint32_t w1 = __ldg(iq3s_grid + g1);
+        unsigned s8 = (sg >> (q * 8)) & 0xFFu;
+        float2 f0 = act2_to_f2(h[0]);
+        float2 f1 = act2_to_f2(h[1]);
+        float2 f2 = act2_to_f2(h[2]);
+        float2 f3 = act2_to_f2(h[3]);
+        sum = fmaf((s8 & 0x01u) ? -(float)(w0 & 0xFFu)        : (float)(w0 & 0xFFu),        f0.x, sum);
+        sum = fmaf((s8 & 0x02u) ? -(float)((w0 >> 8) & 0xFFu) : (float)((w0 >> 8) & 0xFFu), f0.y, sum);
+        sum = fmaf((s8 & 0x04u) ? -(float)((w0 >> 16) & 0xFFu): (float)((w0 >> 16) & 0xFFu),f1.x, sum);
+        sum = fmaf((s8 & 0x08u) ? -(float)(w0 >> 24)          : (float)(w0 >> 24),          f1.y, sum);
+        sum = fmaf((s8 & 0x10u) ? -(float)(w1 & 0xFFu)        : (float)(w1 & 0xFFu),        f2.x, sum);
+        sum = fmaf((s8 & 0x20u) ? -(float)((w1 >> 8) & 0xFFu) : (float)((w1 >> 8) & 0xFFu), f2.y, sum);
+        sum = fmaf((s8 & 0x40u) ? -(float)((w1 >> 16) & 0xFFu): (float)((w1 >> 16) & 0xFFu),f3.x, sum);
+        sum = fmaf((s8 & 0x80u) ? -(float)(w1 >> 24)          : (float)(w1 >> 24),          f3.y, sum);
+    }
+    return db * sum;
+}
+
+#define GEMV_IQ3S128_BODY_EPI(WROW_EXPR, STORE)                                                    \
+    const unsigned sub = threadIdx.x & (lpr - 1);                                                  \
+    const unsigned subs = K / 32;                                                                  \
+    float acc[GEMV_MAX_M];                                                                         \
+    _Pragma("unroll") for (int m = 0; m < GEMV_MAX_M; ++m) acc[m] = 0.f;                           \
+    if (row_ok) {                                                                                  \
+        const uint8_t *wrow_ = (WROW_EXPR);                                                        \
+        for (unsigned s = sub; s < subs; s += lpr) {                                               \
+            const uint8_t *blk = wrow_ + (size_t)(s >> 2) * 56;                                    \
+            int sb = (int)(s & 3u);                                                                \
+            const act_t *xs = x + (size_t)s * 32;                                                  \
+            for (int m = 0; m < M; ++m) acc[m] += dot32_iq3_s128(blk, sb, xs + (size_t)m * x_stride); \
+        }                                                                                          \
+    }                                                                                              \
+    _Pragma("unroll") for (int m = 0; m < GEMV_MAX_M; ++m) {                                       \
+        float v = acc[m];                                                                          \
+        for (unsigned o = lpr >> 1; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o, lpr); \
+        acc[m] = v;                                                                                \
+    }                                                                                              \
+    if (row_ok && sub == 0) {                                                                      \
+        for (int m = 0; m < M; ++m) STORE(m, acc[m]);                                              \
+    }
+
+extern "C" __global__ void gemv_iq3_s128(const uint8_t *__restrict__ w, const uint8_t *__restrict__ sw,
+                                         const act_t *__restrict__ x, act_t *__restrict__ out,
+                                         unsigned N, unsigned K, int M, unsigned x_stride,
+                                         unsigned out_stride, unsigned row_bytes, unsigned lpr) {
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    (void)sw;
+    GEMV_IQ3S128_BODY_EPI(w + (size_t)row * row_bytes,
+                          ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_iq3_s128_batched(
+    const unsigned long long *__restrict__ w_ptrs, const unsigned long long *__restrict__ sw_ptrs,
+    const unsigned long long *__restrict__ x_ptrs, const unsigned long long *__restrict__ out_ptrs,
+    unsigned N, unsigned K, unsigned row_bytes, unsigned lpr) {
+    const unsigned e = blockIdx.y;
+    const uint8_t *w = (const uint8_t *)w_ptrs[e];
+    const act_t *x = (const act_t *)x_ptrs[e];
+    act_t *out = (act_t *)out_ptrs[e];
+    (void)sw_ptrs;
+    const int M = 1;
+    const unsigned x_stride = 0, out_stride = 0;
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    GEMV_IQ3S128_BODY_EPI(w + (size_t)row * row_bytes,
+                          ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_iq3_s128_indexed(GEMV_INDEXED_ARGS) {
+    GEMV_INDEXED_HEAD
+    (void)sw_table;
+    GEMV_IQ3S128_BODY_EPI((const uint8_t *)w_table[e] + (size_t)row * row_bytes,
+                          ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_iq3_s128_grouped(GEMV_GROUPED_ARGS) {
+    GEMV_GROUPED_HEAD
+    GEMV_IQ3S128_BODY_EPI(w + (size_t)lrow * row_bytes,
+                          ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_iq3_s128_indexed_acc(GEMV_INDEXED_ACC_ARGS) {
+    GEMV_INDEXED_ACC_HEAD
+    (void)sw_table;
+    GEMV_IQ3S128_BODY_EPI((const uint8_t *)w_table[e] + (size_t)row * row_bytes,
+                          ([&](int, float v) { atomicAdd(accum + row, wp * v); }))
+}
+
+// Слитый gate_up + SiLU(gate)*up для IQ3_S-128: N = inter (половина строк gate_up),
+// выход `[pairs, inter]`, активация x читается один раз на пару строк (gate, up).
+extern "C" __global__ void gemv_iq3_s128_indexed_swiglu(GEMV_INDEXED_ARGS) {
+    const unsigned p = blockIdx.y;
+    const unsigned e = idx[p];
+    if (e >= experts) return;
+    (void)sw_table;
+    const act_t *x = xb + (rows_per_pair ? (size_t)p * K : 0);
+    act_t *out = ob + (size_t)p * N;
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    const unsigned sub = threadIdx.x & (lpr - 1);
+    const unsigned subs = K / 32;
+    float acc_g = 0.f, acc_u = 0.f;
+    if (row_ok) {
+        const uint8_t *wbase = (const uint8_t *)w_table[e];
+        const uint8_t *wg = wbase + (size_t)row * row_bytes;
+        for (unsigned s = sub; s < subs; s += lpr) {
+            acc_g += dot32_iq3_s128(wg + (size_t)(s >> 2) * 56, (int)(s & 3u), x + (size_t)s * 32);
+        }
+        const uint8_t *wu = wbase + (size_t)(row + N) * row_bytes;
+        for (unsigned s = sub; s < subs; s += lpr) {
+            acc_u += dot32_iq3_s128(wu + (size_t)(s >> 2) * 56, (int)(s & 3u), x + (size_t)s * 32);
+        }
+    }
+    for (unsigned o = lpr >> 1; o > 0; o >>= 1) {
+        acc_g += __shfl_down_sync(0xffffffffu, acc_g, o, lpr);
+        acc_u += __shfl_down_sync(0xffffffffu, acc_u, o, lpr);
+    }
+    if (row_ok && sub == 0) {
+        float silu_g = acc_g / (1.f + __expf(-acc_g));
+        out[row] = to_act(silu_g * acc_u);
+    }
+}
 GEMV_BLOB(gemv_iq1_s, deq_iq1_s, 50, 8)
 GEMV_BLOB(gemv_iq1_m, deq_iq1_m, 56, 8)
 GEMV_BLOB(gemv_tq1_0, deq_tq1_0, 54, 8)

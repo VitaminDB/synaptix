@@ -305,6 +305,7 @@ pub struct BlockqGemvKernels {
     indexed: HashMap<&'static str, CudaFunction>,
     grouped: HashMap<&'static str, CudaFunction>,
     indexed_acc: HashMap<&'static str, CudaFunction>,
+    indexed_swiglu: HashMap<&'static str, CudaFunction>,
 }
 
 static GEMV_CACHE: OnceLock<Mutex<Vec<(usize, Arc<BlockqGemvKernels>)>>> = OnceLock::new();
@@ -363,6 +364,7 @@ impl BlockqGemvKernels {
         let mut indexed = HashMap::new();
         let mut grouped = HashMap::new();
         let mut indexed_acc = HashMap::new();
+        let mut indexed_swiglu = HashMap::new();
         for suf in SUFFIXES.iter().chain(["nvfp4_syn", "mxfp8_syn"].iter()) {
             fns.insert(*suf, load_fn(&module, &format!("gemv_{suf}"))?);
             batched.insert(*suf, load_fn(&module, &format!("gemv_{suf}_batched"))?);
@@ -370,7 +372,8 @@ impl BlockqGemvKernels {
             grouped.insert(*suf, load_fn(&module, &format!("gemv_{suf}_grouped"))?);
             indexed_acc.insert(*suf, load_fn(&module, &format!("gemv_{suf}_indexed_acc"))?);
         }
-        let new = Arc::new(Self { _module: module, fns, batched, indexed, grouped, indexed_acc });
+        indexed_swiglu.insert("iq3_s128", load_fn(&module, "gemv_iq3_s128_indexed_swiglu")?);
+        let new = Arc::new(Self { _module: module, fns, batched, indexed, grouped, indexed_acc, indexed_swiglu });
         cache.lock().unwrap().push((key, new.clone()));
         Ok(new)
     }
@@ -389,6 +392,7 @@ impl BlockqGemvKernels {
         let suf = entry_suffix(dtype).ok_or(SynaptixError::Unsupported("blockq_gemv: формат не квантованный вес"))?;
         let m = match map {
             "grouped" => &self.grouped,
+            "indexed_swiglu" => &self.indexed_swiglu,
             _ => &self.indexed_acc,
         };
         m.get(suf).ok_or(SynaptixError::Unsupported("blockq_gemv: нет ядра для формата"))
@@ -544,6 +548,9 @@ static GG_CACHE: OnceLock<Mutex<Vec<(GgKey, Arc<GroupedGemmKernel>)>>> = OnceLoc
 /// `GG_BLOB(gg, FN, BB, SPB)` / `GG_SYN(gg, FN)` для суффикса — из строки
 /// `GEMV_BLOB(gemv_<suf>, …)` / `GEMV_SYN(gemv_<suf>, …)` исходника GEMV.
 fn gg_instantiation(suf: &str) -> Option<String> {
+    if suf == "iq3_s128" {
+        return Some("GG_BLOB(gg, deq_iq3_s128, 56, 4)\n".into());
+    }
     let src = include_str!("../cu/elementwise/blockq_gemv.cu");
     for (from, to) in [("GEMV_BLOB(", "GG_BLOB("), ("GEMV_SYN(", "GG_SYN(")] {
         let head = format!("{from}gemv_{suf},");
@@ -838,6 +845,41 @@ pub fn blockq_gemv_indexed_acc(
     unsafe {
         bld.launch(LaunchConfig { grid_dim: (grid, pairs, 1), block_dim: (GEMV_THREADS, 1, 1), shared_mem_bytes: 0 })
             .map_err(|e| SynaptixError::Cuda(format!("launch blockq_gemv_indexed_acc {dtype:?}: {e:?}")))?;
+    }
+    Ok(())
+}
+
+/// Слитый индексный `gate_up + SiLU(gate)*up` для IQ3_S-128: `inter = N / 2`,
+/// выход `[pairs, inter]`, активация `x` читается один раз на пару строк.
+#[allow(clippy::too_many_arguments)]
+pub fn blockq_gemv_indexed_swiglu(
+    kernels: &BlockqGemvKernels,
+    stream: &Arc<CudaStream>,
+    dtype: DType,
+    w_table: u64,
+    s_table: u64,
+    idx: u64,
+    x: u64,
+    out: u64,
+    experts: u32,
+    pairs: u32,
+    inter: u32,
+    k: u32,
+    rows_per_pair: bool,
+) -> Result<()> {
+    let rb = gemv_row_bytes(dtype, k as usize)?;
+    if inter == 0 || pairs == 0 {
+        return Ok(());
+    }
+    let f = kernels.func_by("indexed_swiglu", dtype)?;
+    let lpr = gemv_lpr(k);
+    let grid = inter.div_ceil(GEMV_WARPS * (32 / lpr));
+    let rpp: i32 = rows_per_pair as i32;
+    let mut bld = stream.launch_builder(f);
+    bld.arg(&w_table).arg(&s_table).arg(&idx).arg(&x).arg(&out).arg(&inter).arg(&k).arg(&rb).arg(&experts).arg(&rpp).arg(&lpr);
+    unsafe {
+        bld.launch(LaunchConfig { grid_dim: (grid, pairs, 1), block_dim: (GEMV_THREADS, 1, 1), shared_mem_bytes: 0 })
+            .map_err(|e| SynaptixError::Cuda(format!("launch blockq_gemv_indexed_swiglu {dtype:?}: {e:?}")))?;
     }
     Ok(())
 }

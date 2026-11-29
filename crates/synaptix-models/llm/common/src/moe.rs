@@ -2187,8 +2187,18 @@ impl MoeFfn {
             };
             dn_t.gemv_indexed(&iota, &ph, &sh, true).map_err(ferr)?
         } else {
-            let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
-            let hh = self.swiglu(&gu)?;
+            let hh = if matches!(self.cfg.activation, Activation::Silu) {
+                match gu_t.gemv_indexed_dense_swiglu(&iota, &x_rows, t > 1) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
+                        self.swiglu(&gu)?
+                    }
+                }
+            } else {
+                let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
+                self.swiglu(&gu)?
+            };
             let hh = if hh.is_contiguous() { hh } else { hh.contiguous().map_err(ferr)? };
             // down — строками по парам и детерминированная взвешенная сумма по
             // k слотам токена (атомарное накопление давало разный порядок сумм

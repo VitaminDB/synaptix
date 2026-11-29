@@ -5489,6 +5489,53 @@ impl Backend for CudaBackend {
         )
     }
 
+    fn quant_gemv_indexed_swiglu(
+        &self,
+        w_table: &Storage,
+        s_table: &Storage,
+        dtype: DType,
+        idx: (&Storage, &Layout),
+        x: (&Storage, DType),
+        out: (&mut Storage, &Layout),
+        inter: usize,
+        k: usize,
+        experts: usize,
+        pairs: usize,
+        rows_per_pair: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        use crate::elementwise::blockq as bq;
+        if !matches!(dtype, DType::Ggml(synaptix_core::quant::ggml::GgmlType::Iq3S128)) {
+            return Err(SynaptixError::Unsupported("quant_gemv_indexed_swiglu: только IQ3_S-128"));
+        }
+        let bf16 = match x.1 {
+            DType::F16 => false,
+            DType::BF16 => true,
+            _ => return Err(SynaptixError::Unsupported("quant_gemv_indexed_swiglu: x только F16/BF16")),
+        };
+        let (ctx, stream) = ctx_stream_of(w_table, "quant_gemv_indexed_swiglu")?;
+        let kernels = if bf16 {
+            bq::BlockqGemvKernels::for_context_bf16(&ctx)?
+        } else {
+            bq::BlockqGemvKernels::for_context(&ctx)?
+        };
+        bq::blockq_gemv_indexed_swiglu(
+            &kernels,
+            &stream,
+            dtype,
+            dptr(w_table, 0, "quant_gemv_indexed_swiglu: таблица")?,
+            dptr(s_table, 0, "quant_gemv_indexed_swiglu: масштабы")?,
+            dptr(idx.0, 0, "quant_gemv_indexed_swiglu: idx")?,
+            dptr(x.0, 0, "quant_gemv_indexed_swiglu: x")?,
+            dptr(out.0, 0, "quant_gemv_indexed_swiglu: out")?,
+            experts as u32,
+            pairs as u32,
+            inter as u32,
+            k as u32,
+            rows_per_pair,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dec_attn_prep(
         &self,

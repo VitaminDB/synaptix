@@ -1601,6 +1601,27 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("quant_gemv_indexed_acc не поддержан этим backend"))
     }
 
+    /// Слитый индексный `gate_up + SiLU(gate)*up` для экспертов: `n = inter`
+    /// (половина строк `gate_up`), выход `[pairs, inter]` в dtype `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn quant_gemv_indexed_swiglu(
+        &self,
+        _w_table: &Storage,
+        _s_table: &Storage,
+        _dtype: DType,
+        _idx: (&Storage, &Layout),
+        _x: (&Storage, DType),
+        _out: (&mut Storage, &Layout),
+        _inter: usize,
+        _k: usize,
+        _experts: usize,
+        _pairs: usize,
+        _rows_per_pair: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("quant_gemv_indexed_swiglu не поддержан этим backend"))
+    }
+
     /// Нормы голов q/k(/v) + RoPE q/k + запись k/v в кэш `[nkv, max_seq, hd]`
     /// на позицию `kv_pos` (U32[1] на карте). `v = None` — V берётся из сырого
     /// K (`attention_k_eq_v`). `cos`/`sin` — `[cap, rotary_dim]`, позиция RoPE —
