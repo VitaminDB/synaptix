@@ -1196,6 +1196,11 @@ impl Qwen4ExpPipeline {
         let mut accepted = 0usize;
         let mut suffix_hits = 0usize;
         let mut runs = 0usize;
+        // Скользящая доля принятия драфтов: при sampling (temp > 0) на творческом
+        // тексте принятие падает до ~45–60 % — сужаем окно MTP до 1 драфта (T=2),
+        // чтобы не платить 4× MoE за отклонённые 3-токенные пачки; на коде/JSON/greedy
+        // (>= 70 %) держим полное окно T∈{2, 4}.
+        let mut accept_ema = if cfg.temperature > 0.05 { 0.60f32 } else { 0.85f32 };
 
         let mut token = sampler.sample(&logits)?;
         if let Some(s) = spec.as_mut() {
@@ -1235,7 +1240,7 @@ impl Qwen4ExpPipeline {
                     suffix_hits += 1;
                     s_drafts
                 } else if let Some(spec) = spec.as_mut() {
-                    let mtp_k = max_k.min(3);
+                    let mtp_k = if accept_ema >= 0.70 { max_k.min(3) } else { max_k.min(1) };
                     let mut d = crate::norm::stage("spec:draft", || no_grad(|| self.draft_chain(spec, mtp_k)))?;
                     if d.len() == 2 {
                         d.truncate(1);
@@ -1274,12 +1279,14 @@ impl Qwen4ExpPipeline {
                 let next_i = sampler.sample(&row(&logits_all, i)?)?;
                 if next_i == d {
                     accepted += 1;
+                    accept_ema = 0.85 * accept_ema + 0.15;
                     out.push(next_i);
                     suffix.push(next_i);
                     if !sink.on_token(next_i) || eos.contains(&next_i) || out.len() >= cfg.max_new_tokens {
                         break 'decode;
                     }
                 } else {
+                    accept_ema = 0.85 * accept_ema;
                     mismatch = Some((i, next_i));
                     break;
                 }
