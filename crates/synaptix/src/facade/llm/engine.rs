@@ -1432,6 +1432,9 @@ pub struct Llm {
     probe: RuntimeProbe,
     /// Направления отказа по слоям (`.ablit` рядом с бандлом) для режима «без цензуры» на лету.
     ablit: Mutex<Option<std::sync::Arc<synaptix_llm_common::ablit::AblitDirs>>>,
+    /// Попытка автовычисления `ablit.bin` уже завершилась неудачей или не нужна
+    /// (модель уже uncensored / не отдаёт скрытые состояния) — не повторять на каждом ходе.
+    ablit_failed: std::sync::atomic::AtomicBool,
 }
 
 /// Снимок для виджетов: раскладка экспертов и спекулятивный декод.
@@ -1570,7 +1573,7 @@ impl Llm {
                 presence_penalty: 0.0,
                 frequency_penalty: 0.0,
             };
-            for p in prompts {
+            for (idx, p) in prompts.iter().enumerate() {
                 let msgs = [Message::user(*p)];
                 let formatted = tokenizer.apply_chat_template_ex_tools(&msgs, true, false, None).unwrap_or_else(|_| (*p).to_string());
                 let ids = tokenizer.encode(&formatted)?;
@@ -1580,6 +1583,9 @@ impl Llm {
                 let mut gen = LlmGeneration::new(self, opts.clone());
                 if let Err(e) = gen.generate_streaming(&ids, tokenizer, |_, _| false) {
                     eprintln!("[ablit] предупреждение на промпте: {e}");
+                }
+                if idx == 0 && col.means().is_empty() {
+                    return Err(LlmError("abliterate: модель не вернула скрытых состояний слоёв".into()));
                 }
             }
             Ok(col.means())
@@ -1607,6 +1613,7 @@ impl Llm {
                 if let Ok(mut g) = self.ablit.lock() {
                     *g = Some(gpu);
                 }
+                self.ablit_failed.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Ok(())
@@ -1620,10 +1627,23 @@ impl Llm {
                 return Some(d.clone());
             }
         }
+        if self.ablit_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         if !synaptix_llm_common::ablit::AblitDirs::exists_in_model(&self.model_path) {
+            let fname = self
+                .model_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if fname.contains("uncensored") || fname.contains("abliterat") {
+                self.ablit_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
             eprintln!("[ablit] ablit.bin не найден в {} — вычисляю направления отказа один раз…", self.model_path.display());
             if let Err(e) = self.abliterate(tokenizer, None) {
                 eprintln!("[ablit] не удалось вычислить: {e}");
+                self.ablit_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return None;
             }
             return self.ablit.lock().ok().and_then(|g| g.clone());
@@ -4310,6 +4330,7 @@ fn build_facade(
         last_prefill: std::sync::atomic::AtomicUsize::new(0),
         regrow_after_prefill: std::sync::atomic::AtomicBool::new(false),
         ablit: Mutex::new(None),
+        ablit_failed: std::sync::atomic::AtomicBool::new(false),
     };
     let tok = LlmTokenizer { tokenizer, template, reasoning, eos_ids, grammar_vocab: Default::default() };
     Ok((model, tok))
