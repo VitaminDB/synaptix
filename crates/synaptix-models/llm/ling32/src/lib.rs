@@ -10,5 +10,5 @@ pub mod pipeline;
 pub use config::Ling32Config;
 pub use convert::convert_hf_to_syn;
 pub use loader::{Ling32Weights, LoadError};
-pub use model::{HeadState, Ling32Model, ModelCache};
+pub use model::{Ling32Model, ModelCache};
 pub use pipeline::{Ling32Pipeline, Ling32Session, PipelineError};

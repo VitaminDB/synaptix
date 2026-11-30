@@ -8,6 +8,7 @@ use synaptix_core::device::cuda::OffloadPinCacheGuard;
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
+use synaptix_llm_common::kv_head::{KvHeadBundle, TensorBlob};
 use synaptix_llm_common::moe::ExpertSource;
 use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool};
 use synaptix_llm_common::{ModelError, QLinear};
@@ -44,149 +45,6 @@ struct DecodeGraph {
 pub struct KdaSnapshot {
     pub len: usize,
     layers: Vec<(usize, Tensor, Tensor, Tensor, Tensor)>,
-}
-
-/// Сериализуемое состояние головы KV-сессии Ling-3.2 на хосте (KDA + Conv1D + сжатый MLA KV)
-/// для переживания полной выгрузки модели с карты и парковки на диск.
-#[derive(Clone)]
-pub struct HeadState {
-    pub len: usize,
-    /// (layer_idx, conv_q_shape, conv_q_bf16, conv_k_bf16, conv_v_bf16, kda_shape, kda_f32)
-    pub kda: Vec<(usize, Vec<usize>, Vec<u16>, Vec<u16>, Vec<u16>, Vec<usize>, Vec<f32>)>,
-    /// (layer_idx, kv_dim, kv_bf16 [len * kv_dim])
-    pub mla: Vec<(usize, usize, Vec<u16>)>,
-}
-
-impl HeadState {
-    pub fn bytes(&self) -> usize {
-        let kda_b: usize = self
-            .kda
-            .iter()
-            .map(|(_, _, cq, ck, cv, _, ks)| (cq.len() + ck.len() + cv.len()) * 2 + ks.len() * 4)
-            .sum();
-        let mla_b: usize = self.mla.iter().map(|(_, _, kv)| kv.len() * 2).sum();
-        kda_b + mla_b
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.bytes() + 256);
-        out.extend_from_slice(b"LING32H1");
-        out.extend_from_slice(&(self.len as u64).to_le_bytes());
-        out.extend_from_slice(&(self.kda.len() as u32).to_le_bytes());
-        for (l, csh, cq, ck, cv, ksh, ks) in &self.kda {
-            out.extend_from_slice(&(*l as u32).to_le_bytes());
-            out.extend_from_slice(&(csh.len() as u32).to_le_bytes());
-            for &d in csh {
-                out.extend_from_slice(&(d as u64).to_le_bytes());
-            }
-            out.extend_from_slice(&(cq.len() as u64).to_le_bytes());
-            for &v in cq {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in ck {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in cv {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            out.extend_from_slice(&(ksh.len() as u32).to_le_bytes());
-            for &d in ksh {
-                out.extend_from_slice(&(d as u64).to_le_bytes());
-            }
-            out.extend_from_slice(&(ks.len() as u64).to_le_bytes());
-            for &v in ks {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        out.extend_from_slice(&(self.mla.len() as u32).to_le_bytes());
-        for (l, kv_dim, kv) in &self.mla {
-            out.extend_from_slice(&(*l as u32).to_le_bytes());
-            out.extend_from_slice(&(*kv_dim as u64).to_le_bytes());
-            out.extend_from_slice(&(kv.len() as u64).to_le_bytes());
-            for &v in kv {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        out
-    }
-
-    pub fn from_bytes(b: &[u8]) -> R<Self> {
-        let bad = || ModelError::Forward("ling32 HeadState: повреждён формат".into());
-        let mut p = b.strip_prefix(b"LING32H1".as_slice()).ok_or_else(bad)?;
-        let take_u32 = |p: &mut &[u8]| -> R<u32> {
-            let (h, t) = p.split_at_checked(4).ok_or_else(bad)?;
-            *p = t;
-            Ok(u32::from_le_bytes(h.try_into().unwrap()))
-        };
-        let take_u64 = |p: &mut &[u8]| -> R<u64> {
-            let (h, t) = p.split_at_checked(8).ok_or_else(bad)?;
-            *p = t;
-            Ok(u64::from_le_bytes(h.try_into().unwrap()))
-        };
-        let take_u16s = |p: &mut &[u8], n: usize| -> R<Vec<u16>> {
-            let nb = n.checked_mul(2).ok_or_else(bad)?;
-            let (h, t) = p.split_at_checked(nb).ok_or_else(bad)?;
-            *p = t;
-            Ok(h.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
-        };
-        let take_f32s = |p: &mut &[u8], n: usize| -> R<Vec<f32>> {
-            let nb = n.checked_mul(4).ok_or_else(bad)?;
-            let (h, t) = p.split_at_checked(nb).ok_or_else(bad)?;
-            *p = t;
-            Ok(h.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
-        };
-
-        let len = take_u64(&mut p)? as usize;
-        let n_kda = take_u32(&mut p)? as usize;
-        let mut kda = Vec::with_capacity(n_kda);
-        for _ in 0..n_kda {
-            let l = take_u32(&mut p)? as usize;
-            let csh_n = take_u32(&mut p)? as usize;
-            let mut csh = Vec::with_capacity(csh_n);
-            for _ in 0..csh_n {
-                csh.push(take_u64(&mut p)? as usize);
-            }
-            let cn = take_u64(&mut p)? as usize;
-            let cq = take_u16s(&mut p, cn)?;
-            let ck = take_u16s(&mut p, cn)?;
-            let cv = take_u16s(&mut p, cn)?;
-            let ksh_n = take_u32(&mut p)? as usize;
-            let mut ksh = Vec::with_capacity(ksh_n);
-            for _ in 0..ksh_n {
-                ksh.push(take_u64(&mut p)? as usize);
-            }
-            let kn = take_u64(&mut p)? as usize;
-            let ks = take_f32s(&mut p, kn)?;
-            kda.push((l, csh, cq, ck, cv, ksh, ks));
-        }
-        let n_mla = take_u32(&mut p)? as usize;
-        let mut mla = Vec::with_capacity(n_mla);
-        for _ in 0..n_mla {
-            let l = take_u32(&mut p)? as usize;
-            let kv_dim = take_u64(&mut p)? as usize;
-            let kn = take_u64(&mut p)? as usize;
-            let kv = take_u16s(&mut p, kn)?;
-            mla.push((l, kv_dim, kv));
-        }
-        Ok(Self { len, kda, mla })
-    }
-}
-
-fn bf16_tensor_to_u16(t: &Tensor) -> R<Vec<u16>> {
-    let cpu = t.to_device(Device::Cpu).map_err(fe)?;
-    let flat = cpu.flatten_all().map_err(fe)?;
-    let v: Vec<half::bf16> = flat.to_vec1::<half::bf16>().map_err(fe)?;
-    Ok(v.into_iter().map(half::bf16::to_bits).collect())
-}
-
-fn u16_to_bf16_tensor(bits: &[u16], shape: &[usize], dev: Device) -> R<Tensor> {
-    let v: Vec<half::bf16> = bits.iter().copied().map(half::bf16::from_bits).collect();
-    Tensor::from_slice(&v, shape, dev).map_err(fe)
-}
-
-fn f32_tensor_to_vec(t: &Tensor) -> R<Vec<f32>> {
-    let cpu = t.to_device(Device::Cpu).map_err(fe)?;
-    cpu.flatten_all().map_err(fe)?.to_vec1::<f32>().map_err(fe)
 }
 
 pub enum LayerState {
@@ -395,105 +253,96 @@ impl ModelCache {
         Ok(())
     }
 
-    /// Экспорт головы кэша на хост (из `snap`, если он есть, иначе из текущего конца `ids`).
-    pub fn export_head(&self, snap: Option<&KdaSnapshot>) -> R<Option<(Vec<u32>, HeadState)>> {
+    /// Экспорт головы кэша в единый [`KvHeadBundle`] (`arch = "ling32"`).
+    pub fn export_kv_head(&self, snap: Option<&KdaSnapshot>) -> R<Option<KvHeadBundle>> {
         let len = snap.map(|s| s.len).unwrap_or(self.ids.len());
         if len == 0 || len > self.ids.len() {
             return Ok(None);
         }
-        let mut kda = Vec::new();
+        let mut tensors = Vec::new();
         if let Some(cp) = snap {
             for (l, cq, ck, cv, ks) in &cp.layers {
-                kda.push((
-                    *l,
-                    cq.dims().to_vec(),
-                    bf16_tensor_to_u16(cq)?,
-                    bf16_tensor_to_u16(ck)?,
-                    bf16_tensor_to_u16(cv)?,
-                    ks.dims().to_vec(),
-                    f32_tensor_to_vec(ks)?,
-                ));
+                tensors.push(TensorBlob::from_tensor(format!("kda.{l}.cq"), cq)?);
+                tensors.push(TensorBlob::from_tensor(format!("kda.{l}.ck"), ck)?);
+                tensors.push(TensorBlob::from_tensor(format!("kda.{l}.cv"), cv)?);
+                tensors.push(TensorBlob::from_tensor(format!("kda.{l}.s"), ks)?);
             }
         } else {
             for (l, s) in self.layers.iter().enumerate() {
                 if let LayerState::Kda { conv_q, conv_k, conv_v, kda_state } = s {
-                    kda.push((
-                        l,
-                        conv_q.dims().to_vec(),
-                        bf16_tensor_to_u16(conv_q)?,
-                        bf16_tensor_to_u16(conv_k)?,
-                        bf16_tensor_to_u16(conv_v)?,
-                        kda_state.dims().to_vec(),
-                        f32_tensor_to_vec(kda_state)?,
-                    ));
+                    tensors.push(TensorBlob::from_tensor(format!("kda.{l}.cq"), conv_q)?);
+                    tensors.push(TensorBlob::from_tensor(format!("kda.{l}.ck"), conv_k)?);
+                    tensors.push(TensorBlob::from_tensor(format!("kda.{l}.cv"), conv_v)?);
+                    tensors.push(TensorBlob::from_tensor(format!("kda.{l}.s"), kda_state)?);
                 }
             }
         }
-        let mut mla = Vec::new();
         for (l, s) in self.layers.iter().enumerate() {
             if let LayerState::Mla { kv } = s {
-                let kv_dim = kv.dims()[1];
                 let slice = kv.narrow(0, 0, len).map_err(fe)?.contiguous().map_err(fe)?;
-                mla.push((l, kv_dim, bf16_tensor_to_u16(&slice)?));
+                tensors.push(TensorBlob::from_tensor(format!("mla.{l}.kv"), &slice)?);
             }
         }
-        Ok(Some((self.ids[..len].to_vec(), HeadState { len, kda, mla })))
+        Ok(Some(KvHeadBundle::new("ling32", self.ids[..len].to_vec(), tensors)))
     }
 
-    /// Импорт головы кэша в пустой `ModelCache` (заполняет KDA, MLA KV и возвращает `KdaSnapshot`).
-    pub fn import_head(&mut self, ids: &[u32], head: &HeadState) -> R<KdaSnapshot> {
-        if ids.len() != head.len || head.len > self.max_seq {
-            return Err(ModelError::Forward(format!(
-                "ling32 import_head: длина {} != {} или > max_seq {}",
-                ids.len(),
-                head.len,
-                self.max_seq
-            )));
+    /// Импорт головы кэша из единого [`KvHeadBundle`] (`arch = "ling32"`).
+    pub fn import_kv_head(&mut self, head: &KvHeadBundle) -> R<KdaSnapshot> {
+        if head.arch != "ling32" {
+            return Err(ModelError::Forward(format!("ling32 import_kv_head: чужая архитектура {}", head.arch)));
+        }
+        let len = head.ids.len();
+        if len > self.max_seq {
+            return Err(ModelError::Forward(format!("ling32 import_kv_head: длина {len} > max_seq {}", self.max_seq)));
         }
         let dev = self.split_m.device();
-        let mut snap_layers = Vec::with_capacity(head.kda.len());
-        for (l, csh, cq, ck, cv, ksh, ks) in &head.kda {
-            let Some(LayerState::Kda { conv_q, conv_k, conv_v, kda_state }) = self.layers.get_mut(*l) else {
-                return Err(ModelError::Forward(format!("ling32 import_head: слой {l} не KDA")));
-            };
-            if conv_q.dims() != csh.as_slice() || kda_state.dims() != ksh.as_slice() {
-                return Err(ModelError::Forward(format!("ling32 import_head: несовпадение форм KDA на слое {l}")));
-            }
-            let cq_cpu = u16_to_bf16_tensor(cq, csh, Device::Cpu)?;
-            let ck_cpu = u16_to_bf16_tensor(ck, csh, Device::Cpu)?;
-            let cv_cpu = u16_to_bf16_tensor(cv, csh, Device::Cpu)?;
-            let ks_cpu = Tensor::from_slice(ks, ksh.as_slice(), Device::Cpu).map_err(fe)?;
-            *conv_q = cq_cpu.to_device(dev).map_err(fe)?;
-            *conv_k = ck_cpu.to_device(dev).map_err(fe)?;
-            *conv_v = cv_cpu.to_device(dev).map_err(fe)?;
-            *kda_state = ks_cpu.to_device(dev).map_err(fe)?;
-            snap_layers.push((*l, cq_cpu, ck_cpu, cv_cpu, ks_cpu));
-        }
-        for (l, kv_dim, kv_bits) in &head.mla {
-            let Some(LayerState::Mla { kv }) = self.layers.get_mut(*l) else {
-                return Err(ModelError::Forward(format!("ling32 import_head: слой {l} не MLA")));
-            };
-            if kv.dims()[1] != *kv_dim || kv_bits.len() != head.len * *kv_dim {
-                return Err(ModelError::Forward(format!("ling32 import_head: несовпадение форм MLA на слое {l}")));
-            }
-            if head.len > 0 {
-                let src = u16_to_bf16_tensor(kv_bits, &[head.len, *kv_dim], dev)?;
-                let bytes = head.len * *kv_dim * ACT.bytes_for_numel(1);
-                if let Device::Cuda(ord) = dev {
-                    let (d, _) = kv.cuda_region().map_err(fe)?;
-                    let (s, _) = src.cuda_region().map_err(fe)?;
-                    let ds = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
-                    synaptix_core::device::cuda::dtod_into_region(&ds, d, s, bytes).map_err(fe)?;
-                } else {
-                    let pad = kern::zeros(vec![self.max_seq - head.len, *kv_dim], ACT, dev)?;
-                    *kv = Tensor::cat(&[&src, &pad], 0).map_err(fe)?;
+        let mut snap_layers = Vec::new();
+        for (l, s) in self.layers.iter_mut().enumerate() {
+            match s {
+                LayerState::Kda { conv_q, conv_k, conv_v, kda_state } => {
+                    let cq_b = head.tensor(&format!("kda.{l}.cq")).ok_or_else(|| ModelError::Forward(format!("нет kda.{l}.cq")))?;
+                    let ck_b = head.tensor(&format!("kda.{l}.ck")).ok_or_else(|| ModelError::Forward(format!("нет kda.{l}.ck")))?;
+                    let cv_b = head.tensor(&format!("kda.{l}.cv")).ok_or_else(|| ModelError::Forward(format!("нет kda.{l}.cv")))?;
+                    let ks_b = head.tensor(&format!("kda.{l}.s")).ok_or_else(|| ModelError::Forward(format!("нет kda.{l}.s")))?;
+                    if conv_q.dims() != cq_b.shape.as_slice() || kda_state.dims() != ks_b.shape.as_slice() {
+                        return Err(ModelError::Forward(format!("ling32 import_kv_head: форма KDA слоя {l}")));
+                    }
+                    let cq_cpu = cq_b.to_tensor(Device::Cpu)?;
+                    let ck_cpu = ck_b.to_tensor(Device::Cpu)?;
+                    let cv_cpu = cv_b.to_tensor(Device::Cpu)?;
+                    let ks_cpu = ks_b.to_tensor(Device::Cpu)?;
+                    *conv_q = cq_cpu.to_device(dev).map_err(fe)?;
+                    *conv_k = ck_cpu.to_device(dev).map_err(fe)?;
+                    *conv_v = cv_cpu.to_device(dev).map_err(fe)?;
+                    *kda_state = ks_cpu.to_device(dev).map_err(fe)?;
+                    snap_layers.push((l, cq_cpu, ck_cpu, cv_cpu, ks_cpu));
+                }
+                LayerState::Mla { kv } => {
+                    let kv_b = head.tensor(&format!("mla.{l}.kv")).ok_or_else(|| ModelError::Forward(format!("нет mla.{l}.kv")))?;
+                    let kv_dim = kv.dims()[1];
+                    if kv_b.shape != [len, kv_dim] {
+                        return Err(ModelError::Forward(format!("ling32 import_kv_head: форма MLA слоя {l}")));
+                    }
+                    if len > 0 {
+                        let src = kv_b.to_tensor(dev)?;
+                        let bytes = len * kv_dim * ACT.bytes_for_numel(1);
+                        if let Device::Cuda(ord) = dev {
+                            let (d, _) = kv.cuda_region().map_err(fe)?;
+                            let (src_p, _) = src.cuda_region().map_err(fe)?;
+                            let ds = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
+                            synaptix_core::device::cuda::dtod_into_region(&ds, d, src_p, bytes).map_err(fe)?;
+                        } else {
+                            let pad = kern::zeros(vec![self.max_seq - len, kv_dim], ACT, dev)?;
+                            *kv = Tensor::cat(&[&src, &pad], 0).map_err(fe)?;
+                        }
+                    }
                 }
             }
         }
-        self.ids = ids.to_vec();
+        self.ids = head.ids.clone();
         self.decode_graph = None;
         self.warm_steps = 0;
-        Ok(KdaSnapshot { len: head.len, layers: snap_layers })
+        Ok(KdaSnapshot { len, layers: snap_layers })
     }
 }
 

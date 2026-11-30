@@ -972,8 +972,10 @@ pub struct KvHead {
 
 #[derive(Clone)]
 enum KvHeadState {
+    /// Единый формат (`SYNKVH2`) для всех архитектур через `synaptix_llm_common::kv_head`.
+    Bundle(synaptix_llm_common::kv_head::KvHeadBundle),
+    /// Легаси-формат (`SYNKVH1q4`) для сохранённых ранее голов `Qwen4Exp`.
     Qwen4Exp(synaptix_llm_qwen4_exp::HeadState),
-    Ling32(synaptix_llm_ling32::HeadState),
 }
 
 impl KvHead {
@@ -986,8 +988,8 @@ impl KvHead {
     pub fn bytes(&self) -> usize {
         4 * self.ids.len()
             + match &self.state {
+                KvHeadState::Bundle(b) => b.bytes(),
                 KvHeadState::Qwen4Exp(h) => h.bytes(),
-                KvHeadState::Ling32(h) => h.bytes(),
             }
     }
 
@@ -995,38 +997,36 @@ impl KvHead {
     /// (каталог по модели): голова чужой модели при загрузке отвергается
     /// по формам, но одинаковые формы у разных весов не отличить.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let (magic, body): (&[u8], Vec<u8>) = match &self.state {
-            KvHeadState::Qwen4Exp(h) => (b"SYNKVH1q4", h.to_bytes()),
-            KvHeadState::Ling32(h) => (b"SYNKVH1l3", h.to_bytes()),
-        };
-        let mut out = Vec::with_capacity(body.len() + 4 * self.ids.len() + 32);
-        out.extend_from_slice(magic);
-        out.extend_from_slice(&(self.ids.len() as u64).to_le_bytes());
-        for t in &self.ids {
-            out.extend_from_slice(&t.to_le_bytes());
+        match &self.state {
+            KvHeadState::Bundle(b) => b.to_bytes(),
+            KvHeadState::Qwen4Exp(h) => {
+                let body = h.to_bytes();
+                let mut out = Vec::with_capacity(body.len() + 4 * self.ids.len() + 32);
+                out.extend_from_slice(b"SYNKVH1q4");
+                out.extend_from_slice(&(self.ids.len() as u64).to_le_bytes());
+                for t in &self.ids {
+                    out.extend_from_slice(&t.to_le_bytes());
+                }
+                out.extend_from_slice(&body);
+                out
+            }
         }
-        out.extend_from_slice(&body);
-        out
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, LlmError> {
         let bad = || LlmError("голова сессии: не тот формат".into());
-        let (is_ling32, rest) = if let Some(r) = b.strip_prefix(b"SYNKVH1q4".as_slice()) {
-            (false, r)
-        } else if let Some(r) = b.strip_prefix(b"SYNKVH1l3".as_slice()) {
-            (true, r)
-        } else {
-            return Err(bad());
-        };
+        if b.starts_with(b"SYNKVH2\0") {
+            let bundle = synaptix_llm_common::kv_head::KvHeadBundle::from_bytes(b)
+                .map_err(|e| LlmError(e.to_string()))?;
+            let ids = bundle.ids.clone();
+            return Ok(Self { ids, lora_gen: 0, state: KvHeadState::Bundle(bundle) });
+        }
+        let rest = b.strip_prefix(b"SYNKVH1q4".as_slice()).ok_or_else(bad)?;
         let n = u64::from_le_bytes(rest.get(..8).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
         let ids_end = 8usize.checked_add(n.checked_mul(4).ok_or_else(bad)?).ok_or_else(bad)?;
         let ids = rest.get(8..ids_end).ok_or_else(bad)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let state = if is_ling32 {
-            KvHeadState::Ling32(synaptix_llm_ling32::HeadState::from_bytes(&rest[ids_end..]).map_err(|e| LlmError(e.to_string()))?)
-        } else {
-            KvHeadState::Qwen4Exp(synaptix_llm_qwen4_exp::HeadState::from_bytes(&rest[ids_end..]).map_err(|e| LlmError(e.to_string()))?)
-        };
-        Ok(Self { ids, lora_gen: 0, state })
+        let state = synaptix_llm_qwen4_exp::HeadState::from_bytes(&rest[ids_end..]).map_err(|e| LlmError(e.to_string()))?;
+        Ok(Self { ids, lora_gen: 0, state: KvHeadState::Qwen4Exp(state) })
     }
 }
 
@@ -1379,15 +1379,28 @@ impl LlmKvSession {
     /// Голова сессии на хосте (см. [`KvHead`]): состояние на точке возврата.
     /// `None` — архитектура этого не умеет, точки нет или в ней медиа.
     pub fn export_head(&self) -> Result<Option<KvHead>, LlmError> {
+        use synaptix_llm_common::kv_head::KvHeadSession as _;
+        if !self.media.is_empty() {
+            return Ok(None);
+        }
         match &self.kind {
             SessionKind::Qwen4Exp(s) => Ok(s
                 .export_head()
                 .map_err(|e| LlmError(e.to_string()))?
                 .map(|(ids, h)| KvHead { ids, lora_gen: self.lora_gen, state: KvHeadState::Qwen4Exp(h) })),
             SessionKind::Ling32(s) => Ok(s
-                .export_head()
+                .export_kv_head()
                 .map_err(|e| LlmError(e.to_string()))?
-                .map(|(ids, h)| KvHead { ids, lora_gen: self.lora_gen, state: KvHeadState::Ling32(h) })),
+                .map(|b| KvHead { ids: b.ids.clone(), lora_gen: self.lora_gen, state: KvHeadState::Bundle(b) })),
+            SessionKind::GptOss(s) => Ok(s
+                .export_kv_head()
+                .map_err(|e| LlmError(e.to_string()))?
+                .map(|b| KvHead { ids: b.ids.clone(), lora_gen: self.lora_gen, state: KvHeadState::Bundle(b) })),
+            SessionKind::Plain => Ok(self
+                .kv
+                .export_kv_head(&self.ids, self.resume_at)
+                .map_err(|e| LlmError(e.to_string()))?
+                .map(|b| KvHead { ids: b.ids.clone(), lora_gen: self.lora_gen, state: KvHeadState::Bundle(b) })),
             _ => Ok(None),
         }
     }
@@ -1819,6 +1832,7 @@ impl Llm {
         let _runtime = self.runtime_scope();
         let ctx = ctx_tokens.max(head.ids.len() + 2);
         self.fit_vram(self.kv_session_bytes(ctx), 0);
+        use synaptix_llm_common::kv_head::KvHeadPipeline as _;
         let pipeline = self.pipeline.lock().map_err(|_| LlmError("pipeline mutex poisoned".into()))?;
         match (&*pipeline, &head.state) {
             (LlmPipeline::Qwen4Exp(p), KvHeadState::Qwen4Exp(h)) => {
@@ -1833,8 +1847,10 @@ impl Llm {
                     lora_gen: head.lora_gen,
                 }))
             }
-            (LlmPipeline::Ling32(p), KvHeadState::Ling32(h)) => {
-                let session = p.import_head(&head.ids, h, ctx).map_err(|e| LlmError(e.to_string()))?;
+            (LlmPipeline::Ling32(p), KvHeadState::Bundle(b)) => {
+                let Some(session) = p.import_kv_head(b, ctx).map_err(|e| LlmError(e.to_string()))? else {
+                    return Ok(None);
+                };
                 Ok(Some(LlmKvSession {
                     kv: LlmKvCache { layers: Vec::new(), seq_len: 0, max_seq: ctx, decode_graph: Default::default() },
                     ids: Vec::new(),
@@ -1844,6 +1860,48 @@ impl Llm {
                     resume_at: None,
                     lora_gen: head.lora_gen,
                 }))
+            }
+            (LlmPipeline::GptOss(p), KvHeadState::Bundle(b)) => {
+                let Some(session) = p.import_kv_head(b, ctx).map_err(|e| LlmError(e.to_string()))? else {
+                    return Ok(None);
+                };
+                Ok(Some(LlmKvSession {
+                    kv: LlmKvCache { layers: Vec::new(), seq_len: 0, max_seq: ctx, decode_graph: Default::default() },
+                    ids: Vec::new(),
+                    ctx_tokens: ctx,
+                    kind: SessionKind::GptOss(Box::new(session)),
+                    media: Vec::new(),
+                    resume_at: None,
+                    lora_gen: head.lora_gen,
+                }))
+            }
+            (LlmPipeline::Qwen3(p), KvHeadState::Bundle(b)) if b.arch == "plain" => {
+                let mut kv = p.model.make_kv_cache(1, ctx).map_err(|e| LlmError(e.to_string()))?;
+                if !kv.import_kv_head(b).map_err(|e| LlmError(e.to_string()))? {
+                    return Ok(None);
+                }
+                Ok(Some(LlmKvSession { kv, ids: b.ids.clone(), ctx_tokens: ctx, kind: SessionKind::Plain, media: Vec::new(), resume_at: None, lora_gen: head.lora_gen }))
+            }
+            (LlmPipeline::Llama(p), KvHeadState::Bundle(b)) if b.arch == "plain" => {
+                let mut kv = p.model.make_kv_cache(1, ctx).map_err(|e| LlmError(e.to_string()))?;
+                if !kv.import_kv_head(b).map_err(|e| LlmError(e.to_string()))? {
+                    return Ok(None);
+                }
+                Ok(Some(LlmKvSession { kv, ids: b.ids.clone(), ctx_tokens: ctx, kind: SessionKind::Plain, media: Vec::new(), resume_at: None, lora_gen: head.lora_gen }))
+            }
+            (LlmPipeline::Gemma3(p), KvHeadState::Bundle(b)) if b.arch == "plain" => {
+                let mut kv = p.model.make_kv_cache(1, ctx).map_err(|e| LlmError(e.to_string()))?;
+                if !kv.import_kv_head(b).map_err(|e| LlmError(e.to_string()))? {
+                    return Ok(None);
+                }
+                Ok(Some(LlmKvSession { kv, ids: b.ids.clone(), ctx_tokens: ctx, kind: SessionKind::Plain, media: Vec::new(), resume_at: None, lora_gen: head.lora_gen }))
+            }
+            (LlmPipeline::Gemma4(p), KvHeadState::Bundle(b)) if b.arch == "plain" => {
+                let mut kv = p.model.make_kv_cache(1, ctx).map_err(|e| LlmError(e.to_string()))?;
+                if !kv.import_kv_head(b).map_err(|e| LlmError(e.to_string()))? {
+                    return Ok(None);
+                }
+                Ok(Some(LlmKvSession { kv, ids: b.ids.clone(), ctx_tokens: ctx, kind: SessionKind::Plain, media: Vec::new(), resume_at: None, lora_gen: head.lora_gen }))
             }
             #[allow(unreachable_patterns)]
             _ => Ok(None),

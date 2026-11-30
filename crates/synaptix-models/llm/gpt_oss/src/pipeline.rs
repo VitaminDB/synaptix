@@ -10,6 +10,7 @@ use synaptix_core::grad::no_grad;
 use synaptix_llm_common::ablit::AblitDirs;
 use synaptix_llm_common::expert_mirror as em;
 use synaptix_llm_common::generate::{eos_set, GenerationConfig, GenerationStats, StreamSink, TokenSampler, INTERRUPTED};
+use synaptix_llm_common::kv_head::{KvHeadBundle, KvHeadPipeline, KvHeadSession};
 use synaptix_llm_common::moe::ExpertSource;
 use synaptix_llm_common::moe_zc::ZcPool;
 use synaptix_llm_common::ModelError;
@@ -96,6 +97,31 @@ impl GptOssSession {
         let n = ids.iter().zip(prompt_ids).take_while(|(a, b)| a == b).count();
         let n = n.min(prompt_ids.len().saturating_sub(1));
         if ids.len() - n > PREFILL_CHUNK { 0 } else { n }
+    }
+}
+
+impl KvHeadSession for GptOssSession {
+    fn export_kv_head(&self) -> Result<Option<KvHeadBundle>, ModelError> {
+        self.cache.export_kv_head(self.resume_at)
+    }
+}
+
+impl KvHeadPipeline for GptOssPipeline {
+    type Session = GptOssSession;
+
+    fn import_kv_head(&self, head: &KvHeadBundle, max_seq: usize) -> Result<Option<Self::Session>, ModelError> {
+        if head.arch != "gpt_oss" {
+            return Ok(None);
+        }
+        let cap = max_seq.max(head.ids.len() + 2).min(self.max_seq).max(16);
+        let mut cache = ModelCache::new(&self.config, cap, PREFILL_CHUNK, self.model.device)?;
+        cache.import_kv_head(head)?;
+        Ok(Some(GptOssSession {
+            cache,
+            resume_at: None,
+            parked: false,
+            device: self.model.device,
+        }))
     }
 }
 

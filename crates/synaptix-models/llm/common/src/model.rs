@@ -1098,6 +1098,91 @@ fn grow_dim2(t: &mut Tensor, len: usize) -> Result<(), ModelError> {
     Ok(())
 }
 
+impl KvCache {
+    /// Экспорт головы плотного KV-кэша (`Plain`: Qwen3, Llama, Gemma3/4 и т.д.) в общий [`crate::kv_head::KvHeadBundle`].
+    pub fn export_kv_head(&self, ids: &[u32], at: Option<usize>) -> Result<Option<crate::kv_head::KvHeadBundle>, ModelError> {
+        let len = at.filter(|&a| a > 0 && a <= ids.len()).unwrap_or(ids.len());
+        if len == 0 || len > self.seq_len || self.layers.is_empty() {
+            return Ok(None);
+        }
+        let mut tensors = Vec::with_capacity(self.layers.len() * 2);
+        for (l, layer) in self.layers.iter().enumerate() {
+            let LayerCache::Full(lc) = layer else {
+                return Ok(None);
+            };
+            if lc.start > 0 || lc.k.dims().len() != 4 || lc.k.dims()[2] < len {
+                return Ok(None);
+            }
+            let ks = lc.k.narrow(2, 0, len).coerr()?.contiguous().coerr()?;
+            let vs = lc.v.narrow(2, 0, len).coerr()?.contiguous().coerr()?;
+            tensors.push(crate::kv_head::TensorBlob::from_tensor(format!("kv.{l}.k"), &ks)?);
+            tensors.push(crate::kv_head::TensorBlob::from_tensor(format!("kv.{l}.v"), &vs)?);
+            if let Some(s) = &lc.k_scale {
+                let ss = s.narrow(2, 0, len).coerr()?.contiguous().coerr()?;
+                tensors.push(crate::kv_head::TensorBlob::from_tensor(format!("kv.{l}.ks"), &ss)?);
+            }
+            if let Some(s) = &lc.v_scale {
+                let ss = s.narrow(2, 0, len).coerr()?.contiguous().coerr()?;
+                tensors.push(crate::kv_head::TensorBlob::from_tensor(format!("kv.{l}.vs"), &ss)?);
+            }
+        }
+        Ok(Some(crate::kv_head::KvHeadBundle::new("plain", ids[..len].to_vec(), tensors)))
+    }
+
+    /// Импорт головы плотного KV-кэша из [`crate::kv_head::KvHeadBundle`].
+    pub fn import_kv_head(&mut self, head: &crate::kv_head::KvHeadBundle) -> Result<bool, ModelError> {
+        if head.arch != "plain" {
+            return Ok(false);
+        }
+        let len = head.ids.len();
+        if len == 0 || len > self.max_seq {
+            return Err(ModelError::Forward(format!("plain import_kv_head: длина {len} > max_seq {}", self.max_seq)));
+        }
+        for (l, layer) in self.layers.iter_mut().enumerate() {
+            let LayerCache::Full(lc) = layer else {
+                return Err(ModelError::Forward(format!("plain import_kv_head: слой {l} не Full")));
+            };
+            let kb = head.tensor(&format!("kv.{l}.k")).ok_or_else(|| ModelError::Forward(format!("нет kv.{l}.k")))?;
+            let vb = head.tensor(&format!("kv.{l}.v")).ok_or_else(|| ModelError::Forward(format!("нет kv.{l}.v")))?;
+            let cap = lc.k.dims()[2];
+            if kb.shape.len() != 4
+                || kb.shape[2] != len
+                || kb.shape[0] != lc.k.dims()[0]
+                || kb.shape[1] != lc.k.dims()[1]
+                || kb.shape[3] != lc.k.dims()[3]
+                || kb.dtype != lc.k.dtype()
+                || vb.shape != kb.shape
+                || vb.dtype != lc.v.dtype()
+            {
+                return Err(ModelError::Forward(format!("plain import_kv_head: несовпадение формы/dtype слоя {l}")));
+            }
+            let dev = lc.k.device();
+            let mut kt = kb.to_tensor(dev)?;
+            let mut vt = vb.to_tensor(dev)?;
+            grow_dim2(&mut kt, cap)?;
+            grow_dim2(&mut vt, cap)?;
+            lc.k = kt;
+            lc.v = vt;
+            if let Some(ks_dst) = lc.k_scale.as_mut() {
+                let b = head.tensor(&format!("kv.{l}.ks")).ok_or_else(|| ModelError::Forward(format!("нет kv.{l}.ks")))?;
+                let mut t = b.to_tensor(dev)?;
+                grow_dim2(&mut t, cap)?;
+                *ks_dst = t;
+            }
+            if let Some(vs_dst) = lc.v_scale.as_mut() {
+                let b = head.tensor(&format!("kv.{l}.vs")).ok_or_else(|| ModelError::Forward(format!("нет kv.{l}.vs")))?;
+                let mut t = b.to_tensor(dev)?;
+                grow_dim2(&mut t, cap)?;
+                *vs_dst = t;
+            }
+            lc.start = 0;
+        }
+        self.seq_len = len;
+        self.decode_graph.clear();
+        Ok(true)
+    }
+}
+
 fn park_tensor(t: &mut Tensor) -> Result<usize, ModelError> {
     if t.device() == Device::Cpu {
         return Ok(0);

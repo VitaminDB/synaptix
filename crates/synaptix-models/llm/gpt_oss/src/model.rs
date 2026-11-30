@@ -11,6 +11,7 @@ use synaptix_core::quant::ggml::GgmlType;
 use synaptix_core::tensor::Tensor;
 use synaptix_llm_common::ablit::AblitDirs;
 use synaptix_llm_common::config::Activation;
+use synaptix_llm_common::kv_head::{KvHeadBundle, TensorBlob};
 use synaptix_llm_common::moe::ExpertSource;
 use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool, ZC_GENERATION};
 use synaptix_llm_common::rope_scaling;
@@ -146,6 +147,78 @@ impl ModelCache {
 
     pub fn truncate(&mut self, len: usize) {
         self.ids.truncate(len);
+    }
+
+    pub fn export_kv_head(&self, at: Option<usize>) -> R<Option<KvHeadBundle>> {
+        let len = at.filter(|&a| a > 0 && a <= self.ids.len()).unwrap_or(self.ids.len());
+        if len == 0 {
+            return Ok(None);
+        }
+        // Если скользящее окно уже перезаписало хвост после `len` — экспорт невозможен
+        let extra = self.ids.len().saturating_sub(len);
+        for lc in &self.layers {
+            if lc.cap < self.max_seq && extra >= lc.cap {
+                return Ok(None);
+            }
+        }
+        let mut tensors = Vec::with_capacity(self.layers.len() * 2);
+        for (l, lc) in self.layers.iter().enumerate() {
+            let rows = len.min(lc.cap);
+            let ks = lc.k.narrow(0, 0, rows).map_err(fe)?.contiguous().map_err(fe)?;
+            let vs = lc.v.narrow(0, 0, rows).map_err(fe)?.contiguous().map_err(fe)?;
+            tensors.push(TensorBlob::from_tensor(format!("kv.{l}.k"), &ks)?);
+            tensors.push(TensorBlob::from_tensor(format!("kv.{l}.v"), &vs)?);
+        }
+        Ok(Some(KvHeadBundle::new("gpt_oss", self.ids[..len].to_vec(), tensors)))
+    }
+
+    pub fn import_kv_head(&mut self, head: &KvHeadBundle) -> R<()> {
+        if head.arch != "gpt_oss" {
+            return Err(ModelError::Forward(format!("gpt_oss import_kv_head: чужая архитектура {}", head.arch)));
+        }
+        let len = head.ids.len();
+        if len > self.max_seq {
+            return Err(ModelError::Forward(format!("gpt_oss import_kv_head: длина {len} > max_seq {}", self.max_seq)));
+        }
+        let dev = self.split_m.device();
+        for (l, lc) in self.layers.iter_mut().enumerate() {
+            let kb = head.tensor(&format!("kv.{l}.k")).ok_or_else(|| ModelError::Forward(format!("нет kv.{l}.k")))?;
+            let vb = head.tensor(&format!("kv.{l}.v")).ok_or_else(|| ModelError::Forward(format!("нет kv.{l}.v")))?;
+            let rows = len.min(lc.cap);
+            if kb.shape.first().copied() != Some(rows) || vb.shape != kb.shape || kb.shape[1..] != lc.k.dims()[1..] {
+                return Err(ModelError::Forward(format!("gpt_oss import_kv_head: форма слоя {l}")));
+            }
+            if rows > 0 {
+                let kt = kb.to_tensor(dev)?;
+                let vt = vb.to_tensor(dev)?;
+                let bytes = kt.numel() * ACT.bytes_for_numel(1);
+                if let Device::Cuda(ord) = dev {
+                    let ds = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
+                    let (dk, _) = lc.k.cuda_region().map_err(fe)?;
+                    let (sk, _) = kt.cuda_region().map_err(fe)?;
+                    synaptix_core::device::cuda::dtod_into_region(&ds, dk, sk, bytes).map_err(fe)?;
+                    let (dv, _) = lc.v.cuda_region().map_err(fe)?;
+                    let (sv, _) = vt.cuda_region().map_err(fe)?;
+                    synaptix_core::device::cuda::dtod_into_region(&ds, dv, sv, bytes).map_err(fe)?;
+                } else {
+                    let tail = lc.cap - rows;
+                    if tail > 0 {
+                        let mut psh = lc.k.dims().to_vec();
+                        psh[0] = tail;
+                        let pad = kern::zeros(psh, ACT, dev)?;
+                        lc.k = Tensor::cat(&[&kt, &pad], 0).map_err(fe)?;
+                        lc.v = Tensor::cat(&[&vt, &pad], 0).map_err(fe)?;
+                    } else {
+                        lc.k = kt;
+                        lc.v = vt;
+                    }
+                }
+            }
+        }
+        self.ids = head.ids.clone();
+        self.decode_graph = None;
+        self.warm_steps = 0;
+        Ok(())
     }
 
     pub fn has_decode_graph(&self) -> bool {

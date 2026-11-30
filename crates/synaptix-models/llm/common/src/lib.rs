@@ -2,6 +2,7 @@ pub mod ablit;
 pub mod config;
 pub mod expert_mirror;
 pub mod generate;
+pub mod kv_head;
 pub mod logit_eval;
 pub mod model;
 pub mod mrope;
