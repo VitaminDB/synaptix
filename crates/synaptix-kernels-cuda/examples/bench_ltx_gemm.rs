@@ -325,9 +325,9 @@ fn main() {
             let x = Tensor::randn(vec![m, k], Device::Cpu).unwrap().to_device(dev).unwrap().mul_scalar(0.1).unwrap().to_dtype(DType::F16).unwrap();
             let w = Tensor::randn(vec![n, k], Device::Cpu).unwrap().to_device(dev).unwrap().mul_scalar(0.1).unwrap().to_dtype(DType::F16).unwrap();
             let qw = w.quantize_to_nvfp4().unwrap();
-            synaptix_kernels_cuda::elementwise::quant::set_nvfp4_quant_slow(true);
+            synaptix_kernels_cuda::ops::quant::mxfp8::set_nvfp4_quant_slow(true);
             let ys = x.linear_quant(&qw).unwrap().to_dtype(DType::F32).unwrap();
-            synaptix_kernels_cuda::elementwise::quant::set_nvfp4_quant_slow(false);
+            synaptix_kernels_cuda::ops::quant::mxfp8::set_nvfp4_quant_slow(false);
             let yf = x.linear_quant(&qw).unwrap().to_dtype(DType::F32).unwrap();
             std::env::set_var("SYN_NVFP4_NO_BIGTILE", "1");
             let yo = x.linear_quant(&qw).unwrap().to_dtype(DType::F32).unwrap();
@@ -338,9 +338,9 @@ fn main() {
             let worst_bt = dbt.max([1usize]).unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
             println!("  nvfp4 M={m:6} N={n:6} K={k:6}: quant-fast per-row max|Δ|={worst:.6}  bigtile per-row max|Δ|={worst_bt:.6}");
             let qw8 = w.quantize_to_mxfp8().unwrap();
-            synaptix_kernels_cuda::elementwise::quant::set_mxfp8_quant_slow(true);
+            synaptix_kernels_cuda::ops::quant::mxfp8::set_mxfp8_quant_slow(true);
             let ys8 = x.linear_quant(&qw8).unwrap().to_dtype(DType::F32).unwrap();
-            synaptix_kernels_cuda::elementwise::quant::set_mxfp8_quant_slow(false);
+            synaptix_kernels_cuda::ops::quant::mxfp8::set_mxfp8_quant_slow(false);
             let yf8 = x.linear_quant(&qw8).unwrap().to_dtype(DType::F32).unwrap();
             let d8 = ys8.sub(&yf8).unwrap().abs().unwrap();
             let worst8 = d8.max([1usize]).unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
@@ -440,14 +440,14 @@ fn main() {
         for (m, n, k) in shapes {
             let x = Tensor::randn(vec![m, k], Device::Cpu).unwrap().to_device(dev).unwrap().mul_scalar(0.1).unwrap().to_dtype(DType::BF16).unwrap();
             let w = Tensor::randn(vec![n, k], Device::Cpu).unwrap().to_device(dev).unwrap().mul_scalar(0.1).unwrap().to_dtype(DType::BF16).unwrap();
-            synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(None);
+            synaptix_kernels_cuda::ops::gemm::dense::bf16::set_bf16_cfg_override(None);
             let yd = x.linear(&w).unwrap().to_dtype(DType::F32).unwrap();
-            synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(Some(&cfg));
+            synaptix_kernels_cuda::ops::gemm::dense::bf16::set_bf16_cfg_override(Some(&cfg));
             let yn = x.linear(&w).unwrap().to_dtype(DType::F32).unwrap();
             let m_sub = (m / 3).max(1);
             let x_sub = x.narrow(0, 0, m_sub).unwrap().contiguous().unwrap();
             let yn_sub = x_sub.linear(&w).unwrap().to_dtype(DType::F32).unwrap();
-            synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(None);
+            synaptix_kernels_cuda::ops::gemm::dense::bf16::set_bf16_cfg_override(None);
             // Независимый f32-референс (ядро gemm_f32, другой загрузчик) — ловит
             // системные баги общего bf16-загрузчика, которые cfg-vs-default скрыл бы.
             let x32 = x.to_dtype(DType::F32).unwrap();

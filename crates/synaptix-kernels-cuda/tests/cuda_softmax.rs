@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr, ValidAsZeroBits};
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::reduction::softmax::{run_softmax, SoftmaxKernels};
+use synaptix_kernels_cuda::ops::reduction::softmax::{run_softmax, SoftmaxKernels};
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

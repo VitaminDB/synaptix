@@ -8,7 +8,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::f16;
 
-use synaptix_kernels_cuda::gemm::f16::{gemm_f16, GemmF16Kernels};
+use synaptix_kernels_cuda::ops::gemm::dense::f16::{gemm_f16, GemmF16Kernels};
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

@@ -15,9 +15,9 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let k = crate::fused::seg_mod::SegModKernels::for_context(&ctx)?;
+        let k = crate::ops::norm::seg_mod::SegModKernels::for_context(&ctx)?;
         let o = out.as_cuda_mut().ok_or(SynaptixError::Unsupported("layer_norm_plain: out"))?;
-        crate::fused::seg_mod::layer_norm_plain(&k, &stream, (x_buf.slice(), x.1.byte_offset()), o.slice_mut(), rows, n, eps, x.1.dtype())
+        crate::ops::norm::seg_mod::layer_norm_plain(&k, &stream, (x_buf.slice(), x.1.byte_offset()), o.slice_mut(), rows, n, eps, x.1.dtype())
     }
 
     pub(super) fn qk_norm_rope_impl(
@@ -49,10 +49,10 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let k = crate::fused::seg_mod::SegModKernels::for_context(&ctx)?;
+        let k = crate::ops::norm::seg_mod::SegModKernels::for_context(&ctx)?;
         let (w_buf, c_buf, s_buf) = (buf(w.0)?, buf(cos.0)?, buf(sin.0)?);
         let o_buf = out.as_cuda_mut().ok_or(SynaptixError::Unsupported("qk_norm_rope: out non-cuda"))?;
-        crate::fused::seg_mod::qk_norm_rope(
+        crate::ops::norm::seg_mod::qk_norm_rope(
             &k,
             &stream,
             (x_buf.slice(), x.1.byte_offset()),
@@ -113,13 +113,13 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::reduction::rmsnorm::RmsNormKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::rms::RmsNormKernels::for_context(&ctx)?;
         let variant = if qwen_gain {
-            crate::reduction::rmsnorm::RmsVariant::Qwen
+            crate::ops::norm::rms::RmsVariant::Qwen
         } else {
-            crate::reduction::rmsnorm::RmsVariant::Plain
+            crate::ops::norm::rms::RmsVariant::Plain
         };
-        crate::reduction::rmsnorm::run_rms_norm_u8(
+        crate::ops::norm::rms::run_rms_norm_u8(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -187,11 +187,11 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::fused::rmsnorm_residual::RmsNormResidualKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::rms_residual::RmsNormResidualKernels::for_context(&ctx)?;
         let variant = if qwen_gain {
-            crate::reduction::rmsnorm::RmsVariant::Qwen
+            crate::ops::norm::rms::RmsVariant::Qwen
         } else {
-            crate::reduction::rmsnorm::RmsVariant::Plain
+            crate::ops::norm::rms::RmsVariant::Plain
         };
         let h_buf = h_st
             .as_cuda_mut()
@@ -201,7 +201,7 @@ impl CudaBackend {
         let y_buf = y_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda rms_norm_residual: y non-cuda"))?;
-        crate::fused::rmsnorm_residual::run_split_u8(
+        crate::ops::norm::rms_residual::run_split_u8(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -277,8 +277,8 @@ impl CudaBackend {
             }
             None => None,
         };
-        let kernels = crate::reduction::layernorm::LayerNormKernels::for_context(&ctx)?;
-        crate::reduction::layernorm::run_u8(
+        let kernels = crate::ops::norm::layer::LayerNormKernels::for_context(&ctx)?;
+        crate::ops::norm::layer::run_u8(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -344,8 +344,8 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::rope::RopeKernels::for_context(&ctx)?;
-        crate::elementwise::rope::run_rope_split_u8(
+        let kernels = crate::ops::rope::RopeKernels::for_context(&ctx)?;
+        crate::ops::rope::run_rope_split_u8(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -425,8 +425,8 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::rope::RopeKernels::for_context(&ctx)?;
-        crate::elementwise::rope::run_rope_split_partial_u8(
+        let kernels = crate::ops::rope::RopeKernels::for_context(&ctx)?;
+        crate::ops::rope::run_rope_split_partial_u8(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -487,8 +487,8 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::rope::RopeKernels::for_context(&ctx)?;
-        crate::elementwise::rope::run_rope_interleaved_u8(
+        let kernels = crate::ops::rope::RopeKernels::for_context(&ctx)?;
+        crate::ops::rope::run_rope_interleaved_u8(
             &kernels, &stream,
             x_buf.slice(), x_lo.byte_offset(),
             out_buf.slice_mut(), 0,
@@ -520,10 +520,10 @@ impl CudaBackend {
         let wb = w.0.as_cuda().ok_or(SynaptixError::Unsupported("group_rms: w non-cuda"))?;
         let ctx = xb.device().clone();
         let stream = synaptix_core::device::cuda::default_stream(xb.ordinal())?;
-        let k = crate::fused::qwen4_decode::Qwen4DecodeKernels::for_context(&ctx)?;
+        let k = crate::models::qwen4::Qwen4DecodeKernels::for_context(&ctx)?;
         let (xo, wo, oo) = (x.1.byte_offset(), w.1.byte_offset(), out.1.byte_offset());
         let ob = out.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("group_rms: out non-cuda"))?;
-        crate::fused::qwen4_decode::group_rms_f16(
+        crate::models::qwen4::group_rms_f16(
             &k,
             &stream,
             (xb.slice(), xo),
@@ -600,7 +600,7 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::rope::RopeKernels::for_context(&ctx)?;
+        let kernels = crate::ops::rope::RopeKernels::for_context(&ctx)?;
 
         let sp_off = sp_lo.byte_offset();
         let n_pos = sp_lo.numel().clamp(1, b.max(1));
@@ -611,7 +611,7 @@ impl CudaBackend {
                 .transmute::<u32>(n_pos)
                 .ok_or_else(|| SynaptixError::Cuda("rope_apply_dev: transmute start_pos".into()))?
         };
-        crate::elementwise::rope::apply_partial_u8_dev(
+        crate::ops::rope::apply_partial_u8_dev(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -682,7 +682,7 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::reduction::groupnorm::GroupNormKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::group::GroupNormKernels::for_context(&ctx)?;
         let affine = match (weight, bias) {
             (Some((w_st, w_lo)), Some((b_st, b_lo))) => {
                 if w_lo.dtype() != dtype || b_lo.dtype() != dtype {
@@ -716,7 +716,7 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda group_norm: out non-cuda"))?;
-        crate::reduction::groupnorm::run_u8(
+        crate::ops::norm::group::run_u8(
             &kernels,
             &stream,
             x_slice,
@@ -765,13 +765,13 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::reduction::pixelnorm::PixelNormKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::pixel::PixelNormKernels::for_context(&ctx)?;
         let x_slice = x_buf.slice();
         let x_off = x_lo.byte_offset();
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda pixel_norm: out non-cuda"))?;
-        crate::reduction::pixelnorm::run_u8(
+        crate::ops::norm::pixel::run_u8(
             &kernels,
             &stream,
             x_slice,

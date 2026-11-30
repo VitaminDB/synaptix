@@ -11,11 +11,11 @@ use synaptix_core::tensor::quant::QuantWeight;
 use synaptix_core::tensor::storage::{CudaBuf, Storage};
 use synaptix_core::tensor::Tensor;
 
-use synaptix_kernels_cuda::gemm::nvfp4::Nvfp4FullCfg;
-use synaptix_kernels_cuda::elementwise::quant::{
+use synaptix_kernels_cuda::ops::gemm::nvfp4::gemm::Nvfp4FullCfg;
+use synaptix_kernels_cuda::ops::quant::mxfp8::{
     nvfp4_dequant_f16, nvfp4_scale_buffer_size, quantize_f16_to_nvfp4, Nvfp4QuantKernels,
 };
-use synaptix_kernels_cuda::gemm::dispatch::{pick_nvfp4, Nvfp4Plan};
+use synaptix_kernels_cuda::ops::gemm::dispatch::{pick_nvfp4, Nvfp4Plan};
 
 // ─────────────────────────── pick_nvfp4 (без GPU) ───────────────────────────
 

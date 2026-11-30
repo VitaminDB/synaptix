@@ -31,21 +31,21 @@ impl CudaBackend {
         let ord = w_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let quant_k = crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?;
+        let quant_k = crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?;
 
         let nk = n * k;
         let w_view = unsafe { w_buf.slice().transmute::<f16>(nk) }
             .ok_or_else(|| SynaptixError::Cuda("quantize_nvfp4: transmute w→f16".into()))?;
 
         let packed_bytes = nk / 2;
-        let scales_bytes = crate::elementwise::quant::nvfp4_scale_buffer_size(n, k);
+        let scales_bytes = crate::ops::quant::mxfp8::nvfp4_scale_buffer_size(n, k);
         let mut packed = stream
             .alloc_zeros::<u8>(packed_bytes)
             .map_err(|e| SynaptixError::Cuda(format!("quantize_nvfp4: alloc packed: {e:?}")))?;
         let mut scales = stream
             .alloc_zeros::<u8>(scales_bytes)
             .map_err(|e| SynaptixError::Cuda(format!("quantize_nvfp4: alloc scales: {e:?}")))?;
-        crate::elementwise::quant::quantize_f16_to_nvfp4_view(
+        crate::ops::quant::mxfp8::quantize_f16_to_nvfp4_view(
             &quant_k,
             &stream,
             &w_view,
@@ -83,7 +83,7 @@ impl CudaBackend {
         let ord = w_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let quant_k = crate::elementwise::quant::Mxfp8QuantKernels::for_context(&ctx)?;
+        let quant_k = crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?;
 
         let nk = n * k;
         let w_view = unsafe { w_buf.slice().transmute::<f16>(nk) }
@@ -95,7 +95,7 @@ impl CudaBackend {
         let mut scales = stream
             .alloc_zeros::<u8>(n * (k / 32))
             .map_err(|e| SynaptixError::Cuda(format!("quantize_mxfp8: alloc scales: {e:?}")))?;
-        crate::elementwise::quant::mxfp8_quant_natural(
+        crate::ops::quant::mxfp8::mxfp8_quant_natural(
             &quant_k,
             &stream,
             &w_view,
@@ -125,8 +125,8 @@ impl CudaBackend {
         let (ctx, stream) = ctx_stream_of(w_st, "quantize_sq")?;
         let ord = w_st.as_cuda().map(|b| b.ordinal()).unwrap_or(0);
         let kernels = match w_lo.dtype() {
-            DType::F16 => crate::elementwise::sq_quant::SqQuantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::sq_quant::SqQuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::sq::SqQuantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::sq::SqQuantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("quantize_sq: вход только F16/BF16")),
         };
         let bytes = n * synaptix_core::quant::sq::row_bytes(bits, k);
@@ -137,7 +137,7 @@ impl CudaBackend {
         let off = w_lo.byte_offset();
         let src_v = src.slice(off..off + n * k * 2);
         let mut out_v = out.as_view_mut();
-        crate::elementwise::sq_quant::sq_quant(&kernels, &stream, &src_v, &mut out_v, bits, n as u32, k as u32)?;
+        crate::ops::quant::sq::sq_quant(&kernels, &stream, &src_v, &mut out_v, bits, n as u32, k as u32)?;
         Ok(Storage::Cuda(CudaBuf::new(ctx, stream, out, ord)))
     }
 
@@ -161,8 +161,8 @@ impl CudaBackend {
         let (ctx, stream) = ctx_stream_of(w_st, "quantize_ggml")?;
         let ord = w_st.as_cuda().map(|b| b.ordinal()).unwrap_or(0);
         let kernels = match w_lo.dtype() {
-            DType::F16 => crate::elementwise::iq3s128_quant::Iq3s128QuantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::iq3s128_quant::Iq3s128QuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::iq3s128::Iq3s128QuantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::iq3s128::Iq3s128QuantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("quantize_ggml: вход только F16/BF16")),
         };
         let mut out = stream
@@ -176,7 +176,7 @@ impl CudaBackend {
         let off = w_lo.byte_offset();
         let src_v = src.slice(off..off + n * k * 2);
         let mut out_v = out.as_view_mut();
-        crate::elementwise::iq3s128_quant::iq3s128_quant(&kernels, &stream, &src_v, imp_dev.as_ref(), &mut out_v, n as u32, k as u32)?;
+        crate::ops::quant::iq3s128::iq3s128_quant(&kernels, &stream, &src_v, imp_dev.as_ref(), &mut out_v, n as u32, k as u32)?;
         Ok(Storage::Cuda(CudaBuf::new(ctx, stream, out, ord)))
     }
 
@@ -190,13 +190,13 @@ impl CudaBackend {
         }
         let (ctx, stream) = ctx_stream_of(w_st, "nvfp4_encode_rows")?;
         let ord = w_st.as_cuda().map(|b| b.ordinal()).unwrap_or(0);
-        let kernels = crate::elementwise::nvfp4_encode::Nvfp4EncodeKernels::for_context(&ctx, &stream)?;
+        let kernels = crate::ops::quant::nvfp4::Nvfp4EncodeKernels::for_context(&ctx, &stream)?;
         let src = w_st.as_cuda().ok_or(SynaptixError::Unsupported("nvfp4_encode_rows: w не на карте"))?.slice();
         let off = w_lo.byte_offset();
         let bytes = src.slice(off..off + a.n * a.width * 4);
 
         let view = unsafe { bytes.transmute::<f32>(a.n * a.width) }.ok_or(SynaptixError::Unsupported("nvfp4_encode_rows: вид f32"))?;
-        let (p, s, deq) = crate::elementwise::nvfp4_encode::nvfp4_encode_rows(&kernels, &stream, &view, a)?;
+        let (p, s, deq) = crate::ops::quant::nvfp4::nvfp4_encode_rows(&kernels, &stream, &view, a)?;
         Ok((p, s, Storage::Cuda(CudaBuf::new(ctx, stream, deq, ord))))
     }
 
@@ -212,15 +212,15 @@ impl CudaBackend {
         let (out_st, out_lo) = out;
         let (ctx, stream) = ctx_stream_of(packed, "nvfp4_dequant")?;
         let kernels = match out_lo.dtype() {
-            DType::F16 => crate::elementwise::blockq::BlockqDequantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::blockq::BlockqDequantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::blockq::BlockqDequantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::blockq::BlockqDequantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("nvfp4_dequant: выход только F16/BF16")),
         };
         let p = packed.as_cuda().ok_or(SynaptixError::Unsupported("nvfp4_dequant: packed не на карте"))?.slice();
         let s = scales.as_cuda().ok_or(SynaptixError::Unsupported("nvfp4_dequant: scales не на карте"))?.slice();
         let dst = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("nvfp4_dequant: out не на карте"))?.slice_mut();
         let mut dst_v = dst.as_view_mut();
-        crate::elementwise::blockq::blockq_dequant_band_syn(
+        crate::ops::quant::blockq::blockq_dequant_band_syn(
             &kernels,
             &stream,
             DType::NVFP4,
@@ -254,8 +254,8 @@ impl CudaBackend {
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let quant_k = match x_lo.dtype() {
-            DType::F16 => crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::quant::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("nvfp4_quantize_act: x не F16/BF16")),
         };
         let p_buf = packed_out
@@ -267,7 +267,7 @@ impl CudaBackend {
             .0
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("nvfp4_quantize_act: scales non-cuda"))?;
-        crate::gemm::dispatch::nvfp4_quantize_act(
+        crate::ops::gemm::dispatch::nvfp4_quantize_act(
             &quant_k,
             &stream,
             x_buf.slice(),
@@ -324,10 +324,10 @@ impl CudaBackend {
     ) -> Result<()> {
         require_quant_native(x.0, DType::NVFP4, "rms_mod_quant_nvfp4: карта без FP4 MMA")?;
         let kind = match kind {
-            0 => crate::fused::rms_mod_quant::NormQuantKind::RmsMod,
-            1 => crate::fused::rms_mod_quant::NormQuantKind::LnMod,
-            2 => crate::fused::rms_mod_quant::NormQuantKind::RmsW { qwen: false },
-            3 => crate::fused::rms_mod_quant::NormQuantKind::RmsW { qwen: true },
+            0 => crate::ops::norm::rms_mod_quant::NormQuantKind::RmsMod,
+            1 => crate::ops::norm::rms_mod_quant::NormQuantKind::LnMod,
+            2 => crate::ops::norm::rms_mod_quant::NormQuantKind::RmsW { qwen: false },
+            3 => crate::ops::norm::rms_mod_quant::NormQuantKind::RmsW { qwen: true },
             other => {
                 return Err(SynaptixError::Cuda(format!(
                     "rms_mod_quant: неизвестный kind {other}"
@@ -353,7 +353,7 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::fused::rms_mod_quant::RmsModQuantKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::rms_mod_quant::RmsModQuantKernels::for_context(&ctx)?;
         let x_off = x_lo.byte_offset();
         let s_off = s_lo.byte_offset();
         let b_off = b_lo.byte_offset();
@@ -370,7 +370,7 @@ impl CudaBackend {
         let sc_buf = scales_out
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("rms_mod_quant: scales non-cuda"))?;
-        crate::fused::rms_mod_quant::run_rms_mod_quant_u8(
+        crate::ops::norm::rms_mod_quant::run_rms_mod_quant_u8(
             &kernels,
             &stream,
             x_sl,
@@ -421,12 +421,12 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::fused::rms_mod_quant::RmsModQuantKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::rms_mod_quant::RmsModQuantKernels::for_context(&ctx)?;
         let (s_buf, b_buf, r_buf) = (buf(scale.0)?, buf(shift.0)?, buf(ridx.0)?);
         let p_buf = packed_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_segmod_quant: packed non-cuda"))?;
         let p_sl = p_buf.slice_mut();
         let sc_buf = scales_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_segmod_quant: scales non-cuda"))?;
-        crate::fused::rms_mod_quant::run_rms_segmod_quant_u8(
+        crate::ops::norm::rms_mod_quant::run_rms_segmod_quant_u8(
             &kernels,
             &stream,
             (x_buf.slice(), x.1.byte_offset()),
@@ -468,10 +468,10 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let k = crate::fused::seg_mod::SegModKernels::for_context(&ctx)?;
+        let k = crate::ops::norm::seg_mod::SegModKernels::for_context(&ctx)?;
         let (y_buf, g_buf, r_buf) = (buf(y.0)?, buf(g.0)?, buf(ridx.0)?);
         let o_buf = out.as_cuda_mut().ok_or(SynaptixError::Unsupported("gate_residual_seg: out non-cuda"))?;
-        crate::fused::seg_mod::gate_residual_seg(
+        crate::ops::norm::seg_mod::gate_residual_seg(
             &k,
             &stream,
             (x_buf.slice(), x.1.byte_offset()),
@@ -501,11 +501,11 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let k = crate::fused::seg_mod::SegModKernels::for_context(&ctx)?;
+        let k = crate::ops::norm::seg_mod::SegModKernels::for_context(&ctx)?;
         let p = packed_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("silu_mul_quant_mxfp8: packed non-cuda"))?;
         let p_sl = p.slice_mut();
         let s = scales_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("silu_mul_quant_mxfp8: scales non-cuda"))?;
-        crate::fused::seg_mod::silu_mul_quant_mxfp8(&k, &stream, (x_buf.slice(), x.1.byte_offset()), p_sl, s.slice_mut(), m, f, x.1.dtype())
+        crate::ops::norm::seg_mod::silu_mul_quant_mxfp8(&k, &stream, (x_buf.slice(), x.1.byte_offset()), p_sl, s.slice_mut(), m, f, x.1.dtype())
     }
 
     pub(super) fn nvfp4_prescale_quant_impl(
@@ -528,8 +528,8 @@ impl CudaBackend {
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let qk = match x.1.dtype() {
-            DType::BF16 => crate::elementwise::quant::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
-            DType::F16 => crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("nvfp4_prescale_quant: dtype")),
         };
         let n = m * k;
@@ -542,7 +542,7 @@ impl CudaBackend {
         let sc = scales_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: scales"))?;
         let sc_sl = sc.slice_mut();
         let so = scale_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: scale"))?;
-        crate::elementwise::quant::nvfp4_prescale_quant(&qk, &stream, &xv, p_sl, sc_sl, &mut inv, so.slice_mut(), m as u32, k as u32, target)
+        crate::ops::quant::mxfp8::nvfp4_prescale_quant(&qk, &stream, &xv, p_sl, sc_sl, &mut inv, so.slice_mut(), m as u32, k as u32, target)
     }
 
     pub(super) fn rms_mod_quant_mxfp8_impl(
@@ -562,10 +562,10 @@ impl CudaBackend {
     ) -> Result<()> {
         require_quant_native(x.0, DType::MXFP8, "rms_mod_quant_mxfp8: карта без MXFP8 MMA")?;
         let kind = match kind {
-            0 => crate::fused::rms_mod_quant::NormQuantKind::RmsMod,
-            1 => crate::fused::rms_mod_quant::NormQuantKind::LnMod,
-            2 => crate::fused::rms_mod_quant::NormQuantKind::RmsW { qwen: false },
-            3 => crate::fused::rms_mod_quant::NormQuantKind::RmsW { qwen: true },
+            0 => crate::ops::norm::rms_mod_quant::NormQuantKind::RmsMod,
+            1 => crate::ops::norm::rms_mod_quant::NormQuantKind::LnMod,
+            2 => crate::ops::norm::rms_mod_quant::NormQuantKind::RmsW { qwen: false },
+            3 => crate::ops::norm::rms_mod_quant::NormQuantKind::RmsW { qwen: true },
             other => {
                 return Err(SynaptixError::Cuda(format!(
                     "rms_mod_quant_mxfp8: неизвестный kind {other}"
@@ -591,7 +591,7 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::fused::rms_mod_quant::RmsModQuantKernels::for_context(&ctx)?;
+        let kernels = crate::ops::norm::rms_mod_quant::RmsModQuantKernels::for_context(&ctx)?;
         let x_off = x_lo.byte_offset();
         let s_off = s_lo.byte_offset();
         let b_off = b_lo.byte_offset();
@@ -608,7 +608,7 @@ impl CudaBackend {
         let sc_buf = scales_out
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("rms_mod_quant_mxfp8: scales non-cuda"))?;
-        crate::fused::rms_mod_quant::run_rms_mod_quant_u8(
+        crate::ops::norm::rms_mod_quant::run_rms_mod_quant_u8(
             &kernels,
             &stream,
             x_sl,
@@ -657,9 +657,9 @@ impl CudaBackend {
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
 
         let qk = if bf16 {
-            crate::elementwise::quant::Mxfp8QuantKernels::for_context_bf16(&ctx)?
+            crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context_bf16(&ctx)?
         } else {
-            crate::elementwise::quant::Mxfp8QuantKernels::for_context(&ctx)?
+            crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?
         };
         let n_el = m * k;
         let x_off = x_lo.byte_offset();
@@ -678,7 +678,7 @@ impl CudaBackend {
             .0
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("mxfp8_quantize_act: scales non-cuda"))?;
-        crate::elementwise::quant::mxfp8_quant_natural(
+        crate::ops::quant::mxfp8::mxfp8_quant_natural(
             &qk,
             &stream,
             &x_view,
@@ -728,7 +728,7 @@ impl CudaBackend {
         let ctx = p_buf.device().clone();
         let ord = p_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::quant::Mxfp8QuantKernels::for_context(&ctx)?;
+        let kernels = crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?;
         let p_off = p_lo.byte_offset();
         let s_off = s_lo.byte_offset();
         let p_view = p_buf.slice().slice(p_off..p_off + numel);
@@ -736,7 +736,7 @@ impl CudaBackend {
         let o_buf = o_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("mxfp8_dequant: out non-cuda"))?;
         let mut o_view = unsafe { o_buf.slice_mut().transmute_mut::<half::f16>(numel) }
             .ok_or_else(|| SynaptixError::Cuda("mxfp8_dequant: transmute выхода".into()))?;
-        crate::elementwise::quant::mxfp8_dequant_to(
+        crate::ops::quant::mxfp8::mxfp8_dequant_to(
             &kernels,
             &stream,
             &p_view,
@@ -764,15 +764,15 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("block_dequant: packed не на карте"))?
             .slice();
         let kernels = match out_lo.dtype() {
-            DType::F16 => crate::elementwise::blockq::BlockqDequantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::blockq::BlockqDequantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::blockq::BlockqDequantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::blockq::BlockqDequantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("block_dequant: выход только F16/BF16")),
         };
         let dst = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("block_dequant: out не на карте"))?
             .slice_mut();
-        crate::elementwise::blockq::blockq_dequant(&kernels, &stream, dtype, src, dst, n as u32, k as u32)
+        crate::ops::quant::blockq::blockq_dequant(&kernels, &stream, dtype, src, dst, n as u32, k as u32)
     }
 
     pub(super) fn block_gather_dequant_impl(
@@ -799,8 +799,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("block_gather_dequant: таблица не на карте"))?
             .slice();
         let kernels = match out_lo.dtype() {
-            DType::F16 => crate::elementwise::blockq::BlockqDequantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::blockq::BlockqDequantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::blockq::BlockqDequantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::blockq::BlockqDequantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("block_gather_dequant: выход только F16/BF16")),
         };
         let n_ids = ids_lo.numel();
@@ -820,7 +820,7 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("block_gather_dequant: out не на карте"))?
             .slice_mut();
         let mut dst_v = dst.as_view_mut();
-        crate::elementwise::blockq::blockq_gather_dequant(
+        crate::ops::quant::blockq::blockq_gather_dequant(
             &kernels,
             &stream,
             dtype,
@@ -847,13 +847,13 @@ impl CudaBackend {
         let ctx = src.device().clone();
         let ord = src.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context(&ctx)?;
+        let kernels = crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context(&ctx)?;
         let src_slice = src.slice();
         let dst = out
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("nvfp4_repack: приёмник не на карте"))?;
         let mut dst_slice = dst.slice_mut();
-        crate::gemm::gemv_nvfp4::nvfp4_w_repack(
+        crate::ops::gemm::nvfp4::gemv::nvfp4_w_repack(
             &kernels,
             &stream,
             &src_slice,

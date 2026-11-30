@@ -58,14 +58,14 @@ impl CudaBackend {
         let ctx = cuda.device().clone();
         let ord = cuda.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::kv_append::KvAppendKernels::for_context(&ctx)?;
+        let kernels = crate::ops::kv::append::KvAppendKernels::for_context(&ctx)?;
         let src_buf = src_st
             .as_cuda()
             .ok_or(SynaptixError::Unsupported("cuda kv_append: src non-cuda"))?;
         let dst_buf = dst_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda kv_append: dst non-cuda"))?;
-        crate::elementwise::kv_append::append_u8(
+        crate::ops::kv::append::append_u8(
             &kernels,
             &stream,
             src_buf.slice(),
@@ -134,7 +134,7 @@ impl CudaBackend {
         let ctx = cuda.device().clone();
         let ord = cuda.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::kv_append::KvAppendKernels::for_context(&ctx)?;
+        let kernels = crate::ops::kv::append::KvAppendKernels::for_context(&ctx)?;
         let sp_buf = sp_st.as_cuda().ok_or(SynaptixError::Unsupported(
             "cuda kv_append_dev: seq_pos non-cuda",
         ))?;
@@ -152,7 +152,7 @@ impl CudaBackend {
         let dst_buf = dst_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda kv_append_dev: dst non-cuda",
         ))?;
-        crate::elementwise::kv_append::append_u8_dev(
+        crate::ops::kv::append::append_u8_dev(
             &kernels,
             &stream,
             src_buf.slice(),
@@ -252,8 +252,8 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("flash_window_dev: out non-cuda"))?;
-        let kernels = crate::attention::flash_splitq::FlashSplitQKernels::for_context(&ctx)?;
-        crate::attention::flash_splitq::flash_splitq_window_u8_dev(
+        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::splitq::flash_splitq_window_u8_dev(
             &kernels,
             &stream,
             dtype,
@@ -383,8 +383,8 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda flash_dev: out non-cuda"))?;
-        let kernels = crate::attention::flash_decode::FlashDecodeKernels::for_context(&ctx)?;
-        crate::attention::flash_decode::flash_decode_u8_dev(
+        let kernels = crate::ops::attention::decode::dense::FlashDecodeKernels::for_context(&ctx)?;
+        crate::ops::attention::decode::dense::flash_decode_u8_dev(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -513,9 +513,9 @@ impl CudaBackend {
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda flash_prefill_dev: out non-cuda",
         ))?;
-        let kernels = crate::attention::flash_splitq::FlashSplitQKernels::for_context(&ctx)?;
+        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
         if d == 512 {
-            return crate::attention::flash_splitq::flash_splitq_hd512_u8(
+            return crate::ops::attention::prefill::splitq::flash_splitq_hd512_u8(
                 &kernels,
                 &stream,
                 dtype,
@@ -527,7 +527,7 @@ impl CudaBackend {
                 v_lo.byte_offset(),
                 out_buf.slice_mut(),
                 0,
-                crate::attention::flash_splitq::Hd512Tkv::Device(tc_buf.slice(), tc_lo.byte_offset()),
+                crate::ops::attention::prefill::splitq::Hd512Tkv::Device(tc_buf.slice(), tc_lo.byte_offset()),
                 b as u32,
                 nh as u32,
                 nkv as u32,
@@ -537,7 +537,7 @@ impl CudaBackend {
                 t_stride,
             );
         }
-        crate::attention::flash_splitq::flash_splitq_u8_dev(
+        crate::ops::attention::prefill::splitq::flash_splitq_u8_dev(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -614,7 +614,7 @@ impl CudaBackend {
         let ctx = cuda.device().clone();
         let ord = cuda.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::mxfp8_kv::MxFp8KvKernels::for_context(&ctx)?;
+        let kernels = crate::ops::kv::mxfp8::MxFp8KvKernels::for_context(&ctx)?;
         let sp_buf = sp_st
             .as_cuda()
             .ok_or(SynaptixError::Unsupported("cuda kv_quant mxfp8 dev: seq_pos non-cuda"))?;
@@ -635,7 +635,7 @@ impl CudaBackend {
         let sc_buf = sc_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda kv_quant mxfp8 dev: scale non-cuda"))?;
-        crate::elementwise::mxfp8_kv::quant_append_mxfp8_u8_dev(
+        crate::ops::kv::mxfp8::quant_append_mxfp8_u8_dev(
             &kernels,
             &stream,
             src_buf.slice(),
@@ -771,7 +771,7 @@ impl CudaBackend {
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda flash mxfp8 dev: out non-cuda"))?;
 
-        if crate::attention::flash_decode_mxfp8_v2::v2_shape_ok(
+        if crate::ops::attention::decode::mxfp8_v2::v2_shape_ok(
             d as u32,
             t_q as u32,
             q_dtype,
@@ -779,9 +779,9 @@ impl CudaBackend {
             v_lo.byte_offset(),
         ) {
             if let Some(k2) =
-                crate::attention::flash_decode_mxfp8_v2::FlashDecodeMxfp8V2Kernels::try_for_context(&ctx)
+                crate::ops::attention::decode::mxfp8_v2::FlashDecodeMxfp8V2Kernels::try_for_context(&ctx)
             {
-                return crate::attention::flash_decode_mxfp8_v2::flash_decode_mxfp8_v2_u8_dev(
+                return crate::ops::attention::decode::mxfp8_v2::flash_decode_mxfp8_v2_u8_dev(
                     &k2,
                     &stream,
                     q_buf.slice(),
@@ -809,8 +809,8 @@ impl CudaBackend {
                 );
             }
         }
-        let kernels = crate::attention::flash_decode::FlashDecodeKernels::for_context(&ctx)?;
-        crate::attention::flash_decode::flash_decode_mxfp8_u8_dev(
+        let kernels = crate::ops::attention::decode::dense::FlashDecodeKernels::for_context(&ctx)?;
+        crate::ops::attention::decode::dense::flash_decode_mxfp8_u8_dev(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -898,7 +898,7 @@ impl CudaBackend {
         let ctx = cuda.device().clone();
         let ord = cuda.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::mxfp8_kv::MxFp8KvKernels::for_context(&ctx)?;
+        let kernels = crate::ops::kv::mxfp8::MxFp8KvKernels::for_context(&ctx)?;
         let src_buf = src_st
             .as_cuda()
             .ok_or(SynaptixError::Unsupported("cuda kv_quant mxfp8: src non-cuda"))?;
@@ -908,7 +908,7 @@ impl CudaBackend {
         let sc_buf = sc_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda kv_quant mxfp8: scale non-cuda"))?;
-        crate::elementwise::mxfp8_kv::quant_append_mxfp8_u8(
+        crate::ops::kv::mxfp8::quant_append_mxfp8_u8(
             &kernels,
             &stream,
             src_buf.slice(),

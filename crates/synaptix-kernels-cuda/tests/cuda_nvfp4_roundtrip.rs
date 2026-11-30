@@ -3,7 +3,7 @@ use half::f16;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use synaptix_kernels_cuda::elementwise::quant::{
+use synaptix_kernels_cuda::ops::quant::mxfp8::{
     nvfp4_dequant_f16, nvfp4_scale_buffer_size, quantize_f16_to_nvfp4, Nvfp4QuantKernels,
 };
 

@@ -6,7 +6,7 @@
 use cudarc::driver::CudaSlice;
 use half::f16;
 
-use synaptix_kernels_cuda::gemm::gemv_mxfp8::{gemv_mxfp8, GemvMxfp8Kernels};
+use synaptix_kernels_cuda::ops::gemm::mxfp8::gemv::{gemv_mxfp8, GemvMxfp8Kernels};
 
 fn det_f16(seed: u64, n: usize, scale: f32) -> Vec<f16> {
     let mut x = seed.wrapping_add(0x9E3779B97F4A7C15);

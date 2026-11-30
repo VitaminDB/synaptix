@@ -13,8 +13,8 @@ impl CudaBackend {
         };
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kern = crate::fused::qwen4_decode::Qwen4DecodeKernels::for_context(&ctx)?;
-        crate::fused::qwen4_decode::nvfp4_gemv_a16(&kern, &stream, w, s, x, out, n as u32, k as u32, m as u32)
+        let kern = crate::models::qwen4::Qwen4DecodeKernels::for_context(&ctx)?;
+        crate::models::qwen4::nvfp4_gemv_a16(&kern, &stream, w, s, x, out, n as u32, k as u32, m as u32)
     }
 
     pub(super) fn quant_gemv_batched_impl(
@@ -45,9 +45,9 @@ impl CudaBackend {
         };
         let (ctx, stream) = ctx_stream_of(w_packed[0], "quant_gemv_batched")?;
         let kernels = if bf16 {
-            crate::elementwise::blockq::BlockqGemvKernels::for_context_bf16(&ctx)?
+            crate::ops::quant::blockq::BlockqGemvKernels::for_context_bf16(&ctx)?
         } else {
-            crate::elementwise::blockq::BlockqGemvKernels::for_context(&ctx)?
+            crate::ops::quant::blockq::BlockqGemvKernels::for_context(&ctx)?
         };
         let addr = |st: &Storage, what: &'static str| -> Result<u64> {
             let buf = st.as_cuda().ok_or(SynaptixError::Unsupported(what))?;
@@ -76,7 +76,7 @@ impl CudaBackend {
             stream.clone_htod(v).map_err(|e| SynaptixError::Cuda(format!("quant_gemv_batched: таблица: {e:?}")))
         };
         let (dw, ds, dx, dout) = (tab(&wp)?, tab(&sp)?, tab(&xp)?, tab(&op)?);
-        crate::elementwise::blockq::blockq_gemv_batched(
+        crate::ops::quant::blockq::blockq_gemv_batched(
             &kernels, &stream, dtype, &dw, &ds, &dx, &dout, experts as u32, n as u32, k as u32,
         )
     }
@@ -114,9 +114,9 @@ impl CudaBackend {
         let ord = first.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let kernels = if out_bf16 {
-            crate::gemm::nvfp4::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?
+            crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?
         } else {
-            crate::gemm::nvfp4::Nvfp4MmaGemmShufKernels::for_context(&ctx)?
+            crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context(&ctx)?
         };
         use cudarc::driver::DevicePtr;
         let addr = |st: &Storage, what: &'static str| -> Result<u64> {
@@ -154,7 +154,7 @@ impl CudaBackend {
         let numel = out_lo.numel();
         let mut out_view = unsafe { out_buf.slice_mut().transmute_mut::<half::f16>(numel) }
             .ok_or_else(|| SynaptixError::Cuda("nvfp4_gemm_grouped: transmute out".into()))?;
-        crate::gemm::nvfp4::nvfp4_mma_gemm_shuf_2dr_grouped_view(
+        crate::ops::gemm::nvfp4::gemm::nvfp4_mma_gemm_shuf_2dr_grouped_view(
             &kernels,
             &stream,
             &table_dev,
@@ -194,7 +194,7 @@ impl CudaBackend {
         let ctx = first.device().clone();
         let ord = first.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context(&ctx)?;
+        let kernels = crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context(&ctx)?;
 
         use cudarc::driver::DevicePtr;
         let addr = |st: &Storage, what: &'static str| -> Result<u64> {
@@ -248,7 +248,7 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("nvfp4_gemv_batched: out не на карте"))?;
         let mut out_view = unsafe { out_buf.slice_mut().transmute_mut::<half::f16>(experts * n) }
             .ok_or_else(|| SynaptixError::Cuda("nvfp4_gemv_batched: transmute out→f16".into()))?;
-        crate::gemm::gemv_nvfp4::nvfp4_mma_gemv_shuf_f16_batched(
+        crate::ops::gemm::nvfp4::gemv::nvfp4_mma_gemv_shuf_f16_batched(
             &kernels,
             &stream,
             &dev_ptrs[0],
@@ -295,8 +295,8 @@ impl CudaBackend {
         let ctx = wt.device().clone();
         let stream = synaptix_core::device::cuda::default_stream(wt.ordinal())?;
         let fp8 = prefer_fp8 && crate::runtime::caps::DeviceCaps::for_context(&ctx).fp8_mma();
-        let bm = if fp8 { crate::elementwise::blockq::gg8_bm(segments) } else { crate::elementwise::blockq::GG_BM };
-        let tiles = crate::elementwise::blockq::grouped_tiles(segments, bm);
+        let bm = if fp8 { crate::ops::quant::blockq::gg8_bm(segments) } else { crate::ops::quant::blockq::GG_BM };
+        let tiles = crate::ops::quant::blockq::grouped_tiles(segments, bm);
         if tiles.is_empty() {
             return Ok(());
         }
@@ -322,11 +322,11 @@ impl CudaBackend {
         };
         if fp8 {
 
-            let kernel = crate::elementwise::blockq::GroupedGemmFp8Kernel::for_context(&ctx, dtype, bf16, bm)?;
+            let kernel = crate::ops::quant::blockq::GroupedGemmFp8Kernel::for_context(&ctx, dtype, bf16, bm)?;
             let qk = if bf16 {
-                crate::elementwise::quant::Mxfp8QuantKernels::for_context_bf16(&ctx)?
+                crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context_bf16(&ctx)?
             } else {
-                crate::elementwise::quant::Mxfp8QuantKernels::for_context(&ctx)?
+                crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?
             };
             let n_el = x_len * k;
             let x_view = unsafe { xb.slice().transmute::<half::f16>(n_el) }
@@ -335,8 +335,8 @@ impl CudaBackend {
                 .map_err(|e| SynaptixError::Cuda(format!("quant_gemm_grouped: буфер кванта: {e:?}")))?;
             let mut xs = unsafe { stream.alloc::<u8>((n_el / 32).max(1)) }
                 .map_err(|e| SynaptixError::Cuda(format!("quant_gemm_grouped: буфер масштабов: {e:?}")))?;
-            crate::elementwise::quant::mxfp8_quant_natural(&qk, &stream, &x_view, &mut xq, &mut xs, x_len as u32, k as u32)?;
-            return crate::elementwise::blockq::blockq_gemm_grouped_fp8(
+            crate::ops::quant::mxfp8::mxfp8_quant_natural(&qk, &stream, &x_view, &mut xq, &mut xs, x_len as u32, k as u32)?;
+            return crate::ops::quant::blockq::blockq_gemm_grouped_fp8(
                 &kernel,
                 &stream,
                 dtype,
@@ -352,8 +352,8 @@ impl CudaBackend {
                 k as u32,
             );
         }
-        let kernel = crate::elementwise::blockq::GroupedGemmKernel::for_context(&ctx, dtype, bf16)?;
-        crate::elementwise::blockq::blockq_gemm_grouped(
+        let kernel = crate::ops::quant::blockq::GroupedGemmKernel::for_context(&ctx, dtype, bf16)?;
+        crate::ops::quant::blockq::blockq_gemm_grouped(
             &kernel,
             &stream,
             dtype,
@@ -402,9 +402,9 @@ impl CudaBackend {
         let ctx = wt.device().clone();
         let stream = synaptix_core::device::cuda::default_stream(wt.ordinal())?;
         let kernels = if bf16 {
-            crate::elementwise::blockq::BlockqGemvKernels::for_context_bf16(&ctx)?
+            crate::ops::quant::blockq::BlockqGemvKernels::for_context_bf16(&ctx)?
         } else {
-            crate::elementwise::blockq::BlockqGemvKernels::for_context(&ctx)?
+            crate::ops::quant::blockq::BlockqGemvKernels::for_context(&ctx)?
         };
         let st = s_table.as_cuda().ok_or(err("quant_gemv_indexed: масштабы таблицы не на карте"))?;
         let ib = idx_st.as_cuda().ok_or(err("quant_gemv_indexed: idx не на карте"))?;
@@ -416,7 +416,7 @@ impl CudaBackend {
             .ok_or_else(|| SynaptixError::Cuda("quant_gemv_indexed: transmute масштабов".into()))?;
         let idx_view = unsafe { ib.slice().transmute::<u32>(pairs) }
             .ok_or_else(|| SynaptixError::Cuda("quant_gemv_indexed: transmute idx".into()))?;
-        crate::elementwise::blockq::blockq_gemv_indexed(
+        crate::ops::quant::blockq::blockq_gemv_indexed(
             &kernels,
             &stream,
             dtype,
@@ -466,7 +466,7 @@ impl CudaBackend {
         let ctx = wt.device().clone();
         let ord = wt.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context(&ctx)?;
+        let kernels = crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context(&ctx)?;
 
         let st_buf = s_table
             .as_cuda()
@@ -500,7 +500,7 @@ impl CudaBackend {
             .ok_or_else(|| SynaptixError::Cuda("nvfp4_gemv_indexed: transmute масштабов".into()))?;
         let idx_view = unsafe { idx_buf.slice().transmute::<u32>(pairs) }
             .ok_or_else(|| SynaptixError::Cuda("nvfp4_gemv_indexed: transmute idx".into()))?;
-        crate::gemm::gemv_nvfp4::nvfp4_expert_ptr_gather(
+        crate::ops::gemm::nvfp4::gemv::nvfp4_expert_ptr_gather(
             &kernels,
             &stream,
             &wt_view,
@@ -524,7 +524,7 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("nvfp4_gemv_indexed: out не на карте"))?;
         let mut out_view = unsafe { out_buf.slice_mut().transmute_mut::<half::f16>(pairs * n) }
             .ok_or_else(|| SynaptixError::Cuda("nvfp4_gemv_indexed: transmute out→f16".into()))?;
-        crate::gemm::gemv_nvfp4::nvfp4_mma_gemv_shuf_f16_batched_views(
+        crate::ops::gemm::nvfp4::gemv::nvfp4_mma_gemv_shuf_f16_batched_views(
             &kernels,
             &stream,
             &w_out.slice(..),
@@ -548,7 +548,7 @@ impl CudaBackend {
         out: (&mut Storage, &Layout),
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::elementwise::blockq::{self as bq, GemvGroupPtr};
+        use crate::ops::quant::blockq::{self as bq, GemvGroupPtr};
         let (out_st, out_lo) = out;
         let bf16 = match out_lo.dtype() {
             DType::F16 => false,
@@ -598,7 +598,7 @@ impl CudaBackend {
         rows_per_pair: bool,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::elementwise::blockq as bq;
+        use crate::ops::quant::blockq as bq;
         let bf16 = match x.1 {
             DType::F16 => false,
             DType::BF16 => true,
@@ -643,7 +643,7 @@ impl CudaBackend {
         rows_per_pair: bool,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::elementwise::blockq as bq;
+        use crate::ops::quant::blockq as bq;
         if !matches!(dtype, DType::Ggml(synaptix_core::quant::ggml::GgmlType::Iq3S128)) {
             return Err(SynaptixError::Unsupported("quant_gemv_indexed_swiglu: только IQ3_S-128"));
         }

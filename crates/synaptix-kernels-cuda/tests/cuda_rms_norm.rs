@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr, ValidAsZeroBits};
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::reduction::rmsnorm::{
+use synaptix_kernels_cuda::ops::norm::rms::{
     run_rms_norm, run_rms_norm_gated, RmsNormKernels, RmsVariant,
 };
 

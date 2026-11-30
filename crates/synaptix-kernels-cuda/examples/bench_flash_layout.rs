@@ -4,8 +4,8 @@
 
 use cudarc::driver::CudaSlice;
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::attention::flash_fp8::{flash_fp8_bshd_mode, Fa8Mode, FlashFp8Kernels};
-use synaptix_kernels_cuda::attention::flash_splitq::{flash_splitq_u8, FlashSplitQKernels};
+use synaptix_kernels_cuda::ops::attention::prefill::fp8::{flash_fp8_bshd_mode, Fa8Mode, FlashFp8Kernels};
+use synaptix_kernels_cuda::ops::attention::prefill::splitq::{flash_splitq_u8, FlashSplitQKernels};
 
 fn main() {
     synaptix_kernels_cuda::ensure_registered();

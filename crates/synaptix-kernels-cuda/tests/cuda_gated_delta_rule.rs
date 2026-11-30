@@ -8,7 +8,7 @@ use half::f16;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use synaptix_kernels_cuda::ssm::gated_delta_rule::GatedDeltaRuleKernels;
+use synaptix_kernels_cuda::ops::attention::linear::gated_delta_rule::GatedDeltaRuleKernels;
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

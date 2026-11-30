@@ -171,7 +171,7 @@ fn main() {
     let dev = Device::Cuda(0);
     eprintln!("=== pick_nvfp4 plan по M (N=5120,K=5120) ===");
     for m in [128u32, 256, 338, 512, 600, 850, 1024] {
-        eprintln!("  M={m}: {:?}", synaptix_kernels_cuda::gemm::dispatch::pick_nvfp4(m, 5120, 5120));
+        eprintln!("  M={m}: {:?}", synaptix_kernels_cuda::ops::gemm::dispatch::pick_nvfp4(m, 5120, 5120));
     }
     eprintln!("=== row 59/60 vs F16-эталон по M (кто неверен) ===");
     row_vs_ref(dev, 5120, 5120, 59, &[128, 256, 338, 512, 600, 850, 1024]);

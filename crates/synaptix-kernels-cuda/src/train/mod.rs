@@ -542,7 +542,7 @@ fn moe_row_bytes(dtype: DType, k: usize) -> Result<u32> {
 fn moe_gg_fn(ctx: &Arc<CudaContext>, dtype: DType, shuffled: bool, nn: bool) -> Result<CudaFunction> {
     type Key = (usize, &'static str, bool, bool);
     static GG_CACHE: OnceLock<Mutex<Vec<(Key, Arc<CudaModule>)>>> = OnceLock::new();
-    let suf = crate::elementwise::blockq::entry_suffix(dtype).ok_or(SynaptixError::Unsupported("MoE GEMM: формат не квантованный вес"))?;
+    let suf = crate::ops::quant::blockq::entry_suffix(dtype).ok_or(SynaptixError::Unsupported("MoE GEMM: формат не квантованный вес"))?;
     if shuffled && dtype != DType::NVFP4 {
         return Err(SynaptixError::Unsupported("MoE GEMM: перемешанная раскладка — только NVFP4"));
     }
@@ -556,7 +556,7 @@ fn moe_gg_fn(ctx: &Arc<CudaContext>, dtype: DType, shuffled: bool, nn: bool) -> 
     let inst = if shuffled {
         format!("{syn}{name}, deq_nvfp4_shuf)\n")
     } else {
-        let gemv = include_str!("../elementwise/blockq/blockq_gemv.cu");
+        let gemv = include_str!("../ops/quant/blockq/blockq_gemv.cu");
         let mut inst = None;
         for (from, to) in [("GEMV_BLOB(", blob), ("GEMV_SYN(", syn)] {
             let head = format!("{from}gemv_{suf},");
@@ -566,11 +566,11 @@ fn moe_gg_fn(ctx: &Arc<CudaContext>, dtype: DType, shuffled: bool, nn: bool) -> 
         }
         inst.ok_or(SynaptixError::Unsupported("MoE GEMM: нет ядра для формата"))?
     };
-    let body = if nn { include_str!("moe_gg_nn.cu") } else { include_str!("../elementwise/blockq/blockq_gemm_grouped.cu") };
+    let body = if nn { include_str!("moe_gg_nn.cu") } else { include_str!("../ops/quant/blockq/blockq_gemm_grouped.cu") };
     let src = format!(
         "{}\n{}\n{}\n{}",
-        include_str!("../elementwise/blockq/ggml_tables.cuh"),
-        include_str!("../elementwise/blockq/blockq_decode.cuh"),
+        include_str!("../ops/quant/blockq/ggml_tables.cuh"),
+        include_str!("../ops/quant/blockq/blockq_decode.cuh"),
         body,
         inst
     );

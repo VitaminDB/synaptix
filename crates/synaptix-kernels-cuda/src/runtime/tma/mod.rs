@@ -162,7 +162,7 @@ impl DescArena {
         }
 
         if !synaptix_core::device::cuda::graph_capturing() {
-            crate::gemm::nvfp4::clear_desc_cache();
+            crate::ops::gemm::nvfp4::gemm::clear_desc_cache();
             self.reclaim_pending(ord);
         }
         self.free.lock().pop()

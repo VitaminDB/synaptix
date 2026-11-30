@@ -3,7 +3,7 @@ use half::{bf16, f16};
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use synaptix_kernels_cuda::elementwise::kv_append::{
+use synaptix_kernels_cuda::ops::kv::append::{
     append_bf16, append_bf16_dev, append_f16, append_f16_dev, append_f32, append_f32_dev,
     KvAppendKernels,
 };

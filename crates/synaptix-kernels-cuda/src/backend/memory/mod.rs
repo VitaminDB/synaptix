@@ -190,8 +190,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("cuda copy: src non-cuda"))?
             .device()
             .clone();
-        let kernels = crate::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
-        crate::elementwise::ops::run_unary(&kernels, UnaryOp::Identity, src, dst)
+        let kernels = crate::ops::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
+        crate::ops::elementwise::ops::run_unary(&kernels, UnaryOp::Identity, src, dst)
     }
 
     pub(super) fn cast_impl(
@@ -206,8 +206,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("cuda cast: src non-cuda"))?
             .device()
             .clone();
-        let kernels = crate::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
-        crate::elementwise::ops::run_cast(&kernels, src, dst)
+        let kernels = crate::ops::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
+        crate::ops::elementwise::ops::run_cast(&kernels, src, dst)
     }
 
     pub(super) fn unary_impl(
@@ -223,8 +223,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("cuda unary: src non-cuda"))?
             .device()
             .clone();
-        let kernels = crate::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
-        crate::elementwise::ops::run_unary(&kernels, op, src, dst)
+        let kernels = crate::ops::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
+        crate::ops::elementwise::ops::run_unary(&kernels, op, src, dst)
     }
 
     pub(super) fn binary_impl(
@@ -240,8 +240,8 @@ impl CudaBackend {
                 .ok_or(SynaptixError::Unsupported("cuda binary: a non-cuda"))?
                 .device()
                 .clone();
-        let kernels = crate::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
-        crate::elementwise::ops::run_binary(&kernels, op, a, b, dst)
+        let kernels = crate::ops::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
+        crate::ops::elementwise::ops::run_binary(&kernels, op, a, b, dst)
     }
 
     pub(super) fn ternary_fused_impl(
@@ -253,13 +253,13 @@ impl CudaBackend {
         dst: (&mut Storage, &Layout),
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::elementwise::ops::TernaryFusedKind;
+        use crate::ops::elementwise::ops::TernaryFusedKind;
         let ctx =
             x.0.as_cuda()
                 .ok_or(SynaptixError::Unsupported("ternary fused: x non-cuda"))?
                 .device()
                 .clone();
-        let kernels = crate::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
+        let kernels = crate::ops::elementwise::ops::ElementwiseKernels::for_context(&ctx)?;
         let k = match kind {
             0 => TernaryFusedKind::FmaFlat,
             1 => TernaryFusedKind::FmaRowb,
@@ -267,7 +267,7 @@ impl CudaBackend {
             3 => TernaryFusedKind::ModFlat,
             _ => return Err(SynaptixError::Unsupported("ternary fused: kind")),
         };
-        crate::elementwise::ops::run_ternary_fused(&kernels, k, x, b, c, dst)
+        crate::ops::elementwise::ops::run_ternary_fused(&kernels, k, x, b, c, dst)
     }
 
     pub(super) fn hadamard_block_impl(
@@ -285,8 +285,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("hadamard_block: x non-cuda"))?;
         let ctx = cb.device().clone();
         let cu_stream = synaptix_core::device::cuda::default_stream(cb.ordinal())?;
-        let kernels = crate::elementwise::hadamard::HadamardKernels::for_context(&ctx)?;
-        crate::elementwise::hadamard::run_hadamard_block(
+        let kernels = crate::ops::quant::hadamard::HadamardKernels::for_context(&ctx)?;
+        crate::ops::quant::hadamard::run_hadamard_block(
             &kernels,
             &cu_stream,
             x,
@@ -304,7 +304,7 @@ impl CudaBackend {
         out: (&mut Storage, &Layout),
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::fused::silu_and_mul::{
+        use crate::ops::elementwise::activations::silu_mul::{
             silu_and_mul_bf16, silu_and_mul_f16, silu_and_mul_f32, SiluAndMulKernels,
         };
         let (g_st, g_lo) = gate;
@@ -431,10 +431,10 @@ impl CudaBackend {
         let xb = x.0.as_cuda().ok_or(SynaptixError::Unsupported("scale_act: non-cuda"))?;
         let ctx = xb.device().clone();
         let stream = synaptix_core::device::cuda::default_stream(xb.ordinal())?;
-        let k = crate::fused::qwen4_decode::Qwen4DecodeKernels::for_context(&ctx)?;
+        let k = crate::models::qwen4::Qwen4DecodeKernels::for_context(&ctx)?;
         let (xo, oo) = (x.1.byte_offset(), out.1.byte_offset());
         let ob = out.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("scale_act: out non-cuda"))?;
-        crate::fused::qwen4_decode::scale_act_f16(
+        crate::models::qwen4::scale_act_f16(
             &k,
             &stream,
             (xb.slice(), xo),
@@ -471,13 +471,13 @@ impl CudaBackend {
         let wb = w.0.as_cuda().ok_or(SynaptixError::Unsupported("weighted_rows_sum: w non-cuda"))?;
         let ctx = pb.device().clone();
         let stream = synaptix_core::device::cuda::default_stream(pb.ordinal())?;
-        let k = crate::fused::qwen4_decode::Qwen4DecodeKernels::for_context(&ctx)?;
+        let k = crate::models::qwen4::Qwen4DecodeKernels::for_context(&ctx)?;
         let (po, wo, oo) = (parts.1.byte_offset(), w.1.byte_offset(), out.1.byte_offset());
         let ob = out
             .0
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("weighted_rows_sum: out non-cuda"))?;
-        crate::fused::qwen4_decode::weighted_rows_sum_f16(
+        crate::models::qwen4::weighted_rows_sum_f16(
             &k,
             &stream,
             (pb.slice(), po),
@@ -508,19 +508,19 @@ impl CudaBackend {
             return Err(SynaptixError::Unsupported("topk_rows: ждём contiguous [rows, cols]"));
         }
         let (rows, cols) = (src_lo.dims()[0], src_lo.dims()[1]);
-        if cols > crate::reduction::topk_rows::MAX_COLS {
+        if cols > crate::ops::reduction::topk::rows::MAX_COLS {
             return Err(SynaptixError::Unsupported("topk_rows: строка шире потолка"));
         }
         let src_buf = src_st.as_cuda().ok_or(SynaptixError::Unsupported("topk_rows: non-cuda"))?;
         let ctx = src_buf.device().clone();
         let ord = src_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::reduction::topk_rows::TopkRowsKernels::for_context(&ctx)?;
+        let kernels = crate::ops::reduction::topk::rows::TopkRowsKernels::for_context(&ctx)?;
 
         let idx_buf = idx_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("topk_rows: idx non-cuda"))?;
         let idx_slice = idx_buf.slice_mut();
         let val_buf = val_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("topk_rows: val non-cuda"))?;
-        crate::reduction::topk_rows::topk_rows_f32(
+        crate::ops::reduction::topk::rows::topk_rows_f32(
             &kernels,
             &stream,
             src_buf.slice(),
@@ -555,9 +555,9 @@ impl CudaBackend {
         let ctx = src_buf.device().clone();
         let ord = src_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::reduction::topk_wide::TopkWideKernels::for_context(&ctx)?;
+        let kernels = crate::ops::reduction::topk::wide::TopkWideKernels::for_context(&ctx)?;
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("topk_wide: out non-cuda"))?;
-        crate::reduction::topk_wide::topk_wide_f32(
+        crate::ops::reduction::topk::wide::topk_wide_f32(
             &kernels,
             &stream,
             src_buf.slice(),
@@ -602,7 +602,7 @@ impl CudaBackend {
         let ctx = table_buf.device().clone();
         let ord = table_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::embed::EmbedKernels::for_context(&ctx)?;
+        let kernels = crate::ops::elementwise::embed::EmbedKernels::for_context(&ctx)?;
         let ids_buf = ids_st.as_cuda().ok_or(SynaptixError::Unsupported(
             "cuda embed_gather: ids non-cuda",
         ))?;
@@ -617,7 +617,7 @@ impl CudaBackend {
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda embed_gather: out non-cuda",
         ))?;
-        crate::elementwise::embed::embed_gather_u8(
+        crate::ops::elementwise::embed::embed_gather_u8(
             &kernels,
             &stream,
             table_buf.slice(),
@@ -667,7 +667,7 @@ impl CudaBackend {
         let ctx = table_buf.device().clone();
         let ord = table_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::embed::EmbedKernels::for_context(&ctx)?;
+        let kernels = crate::ops::elementwise::embed::EmbedKernels::for_context(&ctx)?;
         let ids_buf = ids_st.as_cuda().ok_or(SynaptixError::Unsupported(
             "cuda embed_gather_mxfp8: ids non-cuda",
         ))?;
@@ -682,7 +682,7 @@ impl CudaBackend {
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda embed_gather_mxfp8: out non-cuda",
         ))?;
-        crate::elementwise::embed::embed_gather_mxfp8(
+        crate::ops::elementwise::embed::embed_gather_mxfp8(
             &kernels,
             &stream,
             table_buf.slice(),
@@ -728,13 +728,13 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::fused::geglu_split::GegluSplitKernels::for_context(&ctx)?;
+        let kernels = crate::ops::elementwise::activations::geglu_split::GegluSplitKernels::for_context(&ctx)?;
         let in_slice = in_buf.slice();
         let in_off = in_lo.byte_offset();
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda geglu_split: out non-cuda"))?;
-        crate::fused::geglu_split::run_geglu_split_u8(
+        crate::ops::elementwise::activations::geglu_split::run_geglu_split_u8(
             &kernels,
             &stream,
             in_slice,
@@ -784,11 +784,11 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::elementwise::activations::ActivationsKernels::for_context(&ctx)?;
+        let kernels = crate::ops::elementwise::activations::basic::ActivationsKernels::for_context(&ctx)?;
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda snake: out non-cuda"))?;
-        crate::elementwise::activations::run_snake_u8(
+        crate::ops::elementwise::activations::basic::run_snake_u8(
             &kernels,
             &stream,
             x_buf.slice(),
@@ -832,13 +832,13 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::upsample::Upsample2xKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::layout::upsample::Upsample2xKernels::for_context(&ctx)?;
         let in_slice = in_buf.slice();
         let in_off = in_lo.byte_offset();
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda upsample2x: out non-cuda"))?;
-        crate::conv::upsample::run_upsample2x_u8(
+        crate::ops::conv::layout::upsample::run_upsample2x_u8(
             &kernels,
             &stream,
             in_slice,
@@ -867,8 +867,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("cuda reduce: src non-cuda"))?
             .device()
             .clone();
-        let kernels = crate::reduction::reduce::ReduceKernels::for_context(&ctx)?;
-        crate::reduction::reduce::run_reduce(&kernels, op, src, dst, dims)
+        let kernels = crate::ops::reduction::reduce::ReduceKernels::for_context(&ctx)?;
+        crate::ops::reduction::reduce::run_reduce(&kernels, op, src, dst, dims)
     }
 
 }

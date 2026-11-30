@@ -3,7 +3,7 @@ use half::bf16;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use synaptix_kernels_cuda::attention::flash_bf16::FlashAttnBf16Kernels;
+use synaptix_kernels_cuda::ops::attention::prefill::bf16::FlashAttnBf16Kernels;
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

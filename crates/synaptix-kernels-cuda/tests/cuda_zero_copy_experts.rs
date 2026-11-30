@@ -6,7 +6,7 @@ use std::sync::Arc;
 use half::f16;
 use synaptix_core::dtype::DType;
 use synaptix_core::quant::ggml::{quantize_iq3_s128, GgmlType};
-use synaptix_kernels_cuda::elementwise::blockq::{blockq_gemv_indexed, BlockqGemvKernels};
+use synaptix_kernels_cuda::ops::quant::blockq::{blockq_gemv_indexed, BlockqGemvKernels};
 
 fn noise(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -132,7 +132,7 @@ extern "C" __global__ void copy16(const uint4* __restrict__ s, uint4* __restrict
 #[test]
 fn indexed_swiglu_matches_unfused() {
     use cudarc::driver::DevicePtr;
-    use synaptix_kernels_cuda::elementwise::blockq::blockq_gemv_indexed_swiglu;
+    use synaptix_kernels_cuda::ops::quant::blockq::blockq_gemv_indexed_swiglu;
 
     let Ok(ctx) = synaptix_core::device::cuda::get(0) else { return };
     let stream = synaptix_core::device::cuda::default_stream(0).unwrap();

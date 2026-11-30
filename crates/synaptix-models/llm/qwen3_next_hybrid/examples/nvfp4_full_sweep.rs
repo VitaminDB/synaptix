@@ -9,7 +9,7 @@
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
-use synaptix_kernels_cuda::gemm::dispatch::pick_nvfp4;
+use synaptix_kernels_cuda::ops::gemm::dispatch::pick_nvfp4;
 
 fn det(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut x = seed.wrapping_add(0x9E3779B97F4A7C15);

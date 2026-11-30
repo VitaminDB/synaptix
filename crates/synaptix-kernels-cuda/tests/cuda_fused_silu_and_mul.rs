@@ -4,7 +4,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 
-use synaptix_kernels_cuda::fused::silu_and_mul::{
+use synaptix_kernels_cuda::ops::elementwise::activations::silu_mul::{
     silu_and_mul_bf16, silu_and_mul_f16, silu_and_mul_f32, SiluAndMulKernels,
 };
 

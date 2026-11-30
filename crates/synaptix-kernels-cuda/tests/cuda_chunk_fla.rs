@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use synaptix_kernels_cuda::attention::chunk_fla::ChunkFlaKernels;
+use synaptix_kernels_cuda::ops::attention::linear::chunk_fla::ChunkFlaKernels;
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

@@ -1,6 +1,6 @@
 use half::bf16;
 use cudarc::driver::CudaSlice;
-use synaptix_kernels_cuda::gemm::bf16::{best_gemm_bf16_cfg, Bf16Config, BestGemmBf16Kernels};
+use synaptix_kernels_cuda::ops::gemm::dense::bf16::{best_gemm_bf16_cfg, Bf16Config, BestGemmBf16Kernels};
 const SHAPES: &[(usize,usize,usize)] = &[
     (2048,1280,10240),(2048,5120,1280),(2048,1280,1280),(8192,640,5120),(8192,640,640),
 ];

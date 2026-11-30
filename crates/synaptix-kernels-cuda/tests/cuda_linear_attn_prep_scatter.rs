@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
 use half::{bf16, f16};
-use synaptix_kernels_cuda::attention::linear_attn_raw::LinearAttnRawKernels;
+use synaptix_kernels_cuda::ops::attention::linear::raw::LinearAttnRawKernels;
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

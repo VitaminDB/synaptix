@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
-use synaptix_kernels_cuda::conv::conv1d::l_out;
-use synaptix_kernels_cuda::conv::depthwise::{
+use synaptix_kernels_cuda::ops::conv::d1::conv1d::l_out;
+use synaptix_kernels_cuda::ops::conv::d2::depthwise::{
     depthwise_conv1d_bf16, depthwise_conv1d_f16, depthwise_conv1d_f32, DepthwiseConv1dKernels,
 };
 

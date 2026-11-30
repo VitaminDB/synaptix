@@ -5,7 +5,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::reduction::layernorm::{
+use synaptix_kernels_cuda::ops::norm::layer::{
     run_bf16 as ln_bf16, run_f16 as ln_f16, run_f32 as ln_f32, run_u8 as ln_u8, LayerNormKernels,
 };
 

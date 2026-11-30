@@ -110,8 +110,8 @@ pub(super) fn act_mul_quant_nvfp4_cuda(
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let quant_k = match x_lo.dtype() {
-            DType::F16 => crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?,
-            DType::BF16 => crate::elementwise::quant::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
+            DType::BF16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
             _ => return Err(SynaptixError::Unsupported("silu_mul_quant_nvfp4: dtype")),
         };
         let p_buf = packed_out
@@ -123,7 +123,7 @@ pub(super) fn act_mul_quant_nvfp4_cuda(
             .0
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("silu_mul_quant_nvfp4: scales non-cuda"))?;
-        crate::elementwise::quant::silu_mul_quantize_nvfp4_u8(
+        crate::ops::quant::mxfp8::silu_mul_quantize_nvfp4_u8(
             &quant_k,
             &stream,
             x_buf.slice(),

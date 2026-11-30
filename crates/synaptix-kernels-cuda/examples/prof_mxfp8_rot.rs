@@ -7,10 +7,10 @@ use cudarc::driver::CudaSlice;
 use half::f16;
 use std::time::Instant;
 
-use synaptix_kernels_cuda::gemm::mxfp8::{
+use synaptix_kernels_cuda::ops::gemm::mxfp8::gemm::{
     gemm_mxfp8, gemm_mxfp8_rot, GemmMxFp8Kernels,
 };
-use synaptix_kernels_cuda::elementwise::quant::{mxfp8_quant_natural, Mxfp8QuantKernels};
+use synaptix_kernels_cuda::ops::quant::mxfp8::{mxfp8_quant_natural, Mxfp8QuantKernels};
 
 fn det_f16(seed: u64, n: usize, scale: f32) -> Vec<f16> {
     let mut x = seed.wrapping_add(0x9E3779B97F4A7C15);

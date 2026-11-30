@@ -22,7 +22,7 @@ impl CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         use synaptix_core::backend::DecNormOut;
-        use crate::fused::llm_decode::{self as ld, Nvfp4Out};
+        use crate::models::decoder::{self as ld, Nvfp4Out};
         let (ctx, stream) = ctx_stream_of(attn_out, "dec_attn_tail")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -107,7 +107,7 @@ impl CudaBackend {
         eps: f32,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::fused::llm_decode as ld;
+        use crate::models::decoder as ld;
         let (ctx, stream) = ctx_stream_of(dense_out, "dec_ffn_tail")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -164,7 +164,7 @@ impl CudaBackend {
         topk: Option<synaptix_core::backend::DecTopk<'_>>,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::fused::llm_decode::{self as ld, TopkArgs};
+        use crate::models::decoder::{self as ld, TopkArgs};
         require_quant_native(gate.0, DType::NVFP4, "dec_geglu_quant_nvfp4: карта без FP4 MMA")?;
         let (ctx, stream) = ctx_stream_of(gate.0, "dec_geglu_quant_nvfp4")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
@@ -215,7 +215,7 @@ impl CudaBackend {
         topk: Option<synaptix_core::backend::DecTopk<'_>>,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::fused::llm_decode::{self as ld, TopkArgs};
+        use crate::models::decoder::{self as ld, TopkArgs};
         let (ctx, stream) = ctx_stream_of(gate.0, "dec_geglu")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -261,7 +261,7 @@ impl CudaBackend {
         h: usize,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::fused::llm_decode as ld;
+        use crate::models::decoder as ld;
         let (ctx, stream) = ctx_stream_of(w, "dec_router_logits")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -308,7 +308,7 @@ impl CudaBackend {
         eps: f32,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::fused::llm_decode as ld;
+        use crate::models::decoder as ld;
         let f16 = match dtype {
             DType::F16 => true,
             DType::BF16 => false,
@@ -367,13 +367,13 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("dec_gemv_grouped: пустая группа"))?
             .0;
         let router_rows = match router {
-            Some((w, x, logits, e)) => crate::gemm::gemv_nvfp4::RouterRows {
+            Some((w, x, logits, e)) => crate::ops::gemm::nvfp4::gemv::RouterRows {
                 w: dptr(w, 0, "dec_gemv_grouped: роутер w")?,
                 x: dptr(x, 0, "dec_gemv_grouped: роутер x")?,
                 logits: dptr(logits, 0, "dec_gemv_grouped: логиты")?,
                 rows: e as u32,
             },
-            None => crate::gemm::gemv_nvfp4::RouterRows::default(),
+            None => crate::ops::gemm::nvfp4::gemv::RouterRows::default(),
         };
         let (ctx, stream) = ctx_stream_of(x_packed, "dec_gemv_grouped")?;
         let bf16 = match out_dtype {
@@ -396,7 +396,7 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("dec_gemv_grouped: scales non-cuda"))?;
         match first.dtype() {
             DType::NVFP4 => {
-                use crate::gemm::gemv_nvfp4::{self as gv, GemvGroup};
+                use crate::ops::gemm::nvfp4::gemv::{self as gv, GemvGroup};
                 let kernels = if bf16 {
                     gv::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?
                 } else {
@@ -416,7 +416,7 @@ impl CudaBackend {
                 Err(SynaptixError::Unsupported("dec_gemv_grouped: роутер только в NVFP4-запуске"))
             }
             DType::MXFP8 => {
-                use crate::gemm::gemv_mxfp8::{self as gm, MxGemvGroup};
+                use crate::ops::gemm::mxfp8::gemv::{self as gm, MxGemvGroup};
                 let kernels = if bf16 {
                     gm::GemvMxfp8Kernels::for_context_bf16(&ctx)?
                 } else {
@@ -459,7 +459,7 @@ impl CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         use synaptix_core::backend::DecIndexedOut;
-        use crate::gemm::gemv_nvfp4::{self as gv, IndexedEpilogue};
+        use crate::ops::gemm::nvfp4::gemv::{self as gv, IndexedEpilogue};
         let (ctx, stream) = ctx_stream_of(w_table, "dec_gemv_indexed")?;
         let (epilogue, bf16) = match out {
             DecIndexedOut::Rows { out, dtype } => (
@@ -536,7 +536,7 @@ impl CudaBackend {
         out_mx: Option<(&mut Storage, &mut Storage)>,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::attention::flash_decode_gqa as fg;
+        use crate::ops::attention::decode::gqa as fg;
         let f16 = match dtype {
             DType::F16 => true,
             DType::BF16 => false,
@@ -593,7 +593,7 @@ impl CudaBackend {
 
     pub(super) fn dec_flash_gqa_supported_impl(&self, hd: usize, nrep: usize, kv_mx: bool) -> bool {
         let Ok(ctx) = synaptix_core::device::cuda::get(0) else { return false };
-        crate::attention::flash_decode_gqa::FlashDecodeGqaKernels::for_context(&ctx)
+        crate::ops::attention::decode::gqa::FlashDecodeGqaKernels::for_context(&ctx)
             .map(|k| k.supports(hd as u32, nrep as u32, kv_mx))
             .unwrap_or(false)
     }

@@ -5,7 +5,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
-use synaptix_kernels_cuda::gemm::mma_gemv::{gemv_bf16, gemv_f16, gemv_f32, MmaGemvKernels};
+use synaptix_kernels_cuda::ops::gemm::mma_gemv::{gemv_bf16, gemv_f16, gemv_f32, MmaGemvKernels};
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

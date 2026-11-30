@@ -11,7 +11,7 @@ use synaptix_core::tensor::quant::QuantWeight;
 use synaptix_core::tensor::storage::{CudaBuf, Storage};
 use synaptix_core::tensor::Tensor;
 
-use synaptix_kernels_cuda::elementwise::quant::{mxfp8_quant_natural, Mxfp8QuantKernels};
+use synaptix_kernels_cuda::ops::quant::mxfp8::{mxfp8_quant_natural, Mxfp8QuantKernels};
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     synaptix_kernels_cuda::ensure_registered();

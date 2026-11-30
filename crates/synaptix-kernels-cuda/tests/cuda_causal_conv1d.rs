@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
-use synaptix_kernels_cuda::conv::causal_conv1d::{
+use synaptix_kernels_cuda::ops::conv::d1::causal::{
     causal_conv1d_bf16, causal_conv1d_f16, causal_conv1d_f32, out_len, CausalConv1dKernels,
 };
 

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr, ValidAsZeroBits};
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::fused::rmsnorm_residual::{run, RmsNormResidualKernels};
-use synaptix_kernels_cuda::reduction::rmsnorm::RmsVariant;
+use synaptix_kernels_cuda::ops::norm::rms_residual::{run, RmsNormResidualKernels};
+use synaptix_kernels_cuda::ops::norm::rms::RmsVariant;
 
 fn setup() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     let ctx = synaptix_core::device::cuda::get(0).ok()?;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
-use synaptix_kernels_cuda::attention::flash_decode::{
+use synaptix_kernels_cuda::ops::attention::decode::dense::{
     flash_decode_bf16, flash_decode_f16, flash_decode_f32, FlashDecodeKernels,
 };
 
@@ -277,7 +277,7 @@ fn flash_decode_bf16_decode() {
 #[test]
 fn flash_decode_f16_dev_length() {
     use synaptix_core::dtype::DType;
-    use synaptix_kernels_cuda::attention::flash_decode::flash_decode_u8_dev;
+    use synaptix_kernels_cuda::ops::attention::decode::dense::flash_decode_u8_dev;
     let Some((ctx, stream)) = setup() else { return };
     let kernels = FlashDecodeKernels::for_context(&ctx).expect("compile flash_decode");
     let (b, nh, nkv, tq, tkv, d) = (1usize, 8usize, 2usize, 1usize, 300usize, 128usize);
@@ -375,7 +375,7 @@ fn flash_decode_f16_dev_length() {
 #[test]
 fn flash_decode_f32_strided_buffer() {
     use synaptix_core::dtype::DType;
-    use synaptix_kernels_cuda::attention::flash_decode::flash_decode;
+    use synaptix_kernels_cuda::ops::attention::decode::dense::flash_decode;
     let Some((ctx, stream)) = setup() else { return };
     let kernels = FlashDecodeKernels::for_context(&ctx).expect("compile flash_decode");
     let (b, nh, nkv, tq, tkv, d) = (2usize, 8usize, 2usize, 1usize, 300usize, 128usize);

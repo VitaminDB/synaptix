@@ -59,7 +59,7 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::conv2d::Conv2dKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::d2::conv2d::Conv2dKernels::for_context(&ctx)?;
         let bias_arg = match bias {
             Some((b_st, b_lo)) => {
                 let b_buf = b_st
@@ -76,7 +76,7 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda conv2d: out non-cuda"))?;
-        crate::conv::conv2d::run_conv2d_u8(
+        crate::ops::conv::d2::conv2d::run_conv2d_u8(
             &kernels,
             &stream,
             in_slice,
@@ -151,7 +151,7 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::conv3d::Conv3dKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::d3::conv3d::Conv3dKernels::for_context(&ctx)?;
         let bias_arg = match bias {
             Some((b_st, b_lo)) => {
                 let b_buf = b_st
@@ -168,7 +168,7 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda conv3d: out non-cuda"))?;
-        crate::conv::conv3d::run_conv3d_u8(
+        crate::ops::conv::d3::conv3d::run_conv3d_u8(
             &kernels,
             &stream,
             in_slice,
@@ -231,13 +231,13 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::im2col::Im2colKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::d2::im2col::Im2colKernels::for_context(&ctx)?;
         let in_slice = in_buf.slice();
         let in_off = in_lo.byte_offset();
         let col_buf = col_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda im2col: col non-cuda"))?;
-        crate::conv::im2col::run_im2col_u8(
+        crate::ops::conv::d2::im2col::run_im2col_u8(
             &kernels,
             &stream,
             in_slice,
@@ -285,13 +285,13 @@ impl CudaBackend {
         let ctx = s_buf.device().clone();
         let ord = s_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::nchw_nhwc::NchwNhwcKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::layout::nchw_nhwc::NchwNhwcKernels::for_context(&ctx)?;
         let s_slice = s_buf.slice();
         let s_off = s_lo.byte_offset();
         let d_buf = d_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda nchw_to_nhwc: dst non-cuda",
         ))?;
-        crate::conv::nchw_nhwc::run_nchw_to_nhwc_u8(
+        crate::ops::conv::layout::nchw_nhwc::run_nchw_to_nhwc_u8(
             &kernels,
             &stream,
             s_slice,
@@ -330,13 +330,13 @@ impl CudaBackend {
         let ctx = s_buf.device().clone();
         let ord = s_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::nchw_nhwc::NchwNhwcKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::layout::nchw_nhwc::NchwNhwcKernels::for_context(&ctx)?;
         let s_slice = s_buf.slice();
         let s_off = s_lo.byte_offset();
         let d_buf = d_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda nhwc_to_nchw: dst non-cuda",
         ))?;
-        crate::conv::nchw_nhwc::run_nhwc_to_nchw_u8(
+        crate::ops::conv::layout::nchw_nhwc::run_nhwc_to_nchw_u8(
             &kernels,
             &stream,
             s_slice,
@@ -436,7 +436,7 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::implicit_conv::ImplicitConvKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::d2::implicit::ImplicitConvKernels::for_context(&ctx)?;
         let in_slice = in_buf.slice();
         let in_off = in_lo.byte_offset();
         let f_slice = f_buf.slice();
@@ -447,7 +447,7 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("conv2d_implicit: out non-cuda"))?;
-        crate::conv::implicit_conv::run_conv2d_implicit_nhwc_u8(
+        crate::ops::conv::d2::implicit::run_conv2d_implicit_nhwc_u8(
             &kernels,
             &stream,
             in_slice,
@@ -535,7 +535,7 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::conv::epilogue::ConvEpilogueKernels::for_context(&ctx)?;
+        let kernels = crate::ops::conv::d2::epilogue::ConvEpilogueKernels::for_context(&ctx)?;
         let bias_arg = match bias {
             Some((b_st, b_lo)) => {
                 let b_buf = b_st.as_cuda().ok_or(SynaptixError::Unsupported(
@@ -568,7 +568,7 @@ impl CudaBackend {
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda conv_epilogue: out non-cuda",
         ))?;
-        crate::conv::epilogue::run_conv_epilogue_u8(
+        crate::ops::conv::d2::epilogue::run_conv_epilogue_u8(
             &kernels,
             &stream,
             in_slice,

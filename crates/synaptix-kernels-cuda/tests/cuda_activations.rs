@@ -5,7 +5,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::elementwise::activations::{
+use synaptix_kernels_cuda::ops::elementwise::activations::basic::{
     run_bf16 as act_bf16, run_bias_act, run_f16 as act_f16, run_f32 as act_f32, run_swish_beta,
     Activation, ActivationsKernels, BiasActivation,
 };

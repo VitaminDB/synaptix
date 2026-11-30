@@ -4,7 +4,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 
-use synaptix_kernels_cuda::reduction::topk::{
+use synaptix_kernels_cuda::ops::reduction::topk::basic::{
     run_bf16 as topk_bf16, run_f16 as topk_f16, run_f32 as topk_f32, TopkKernels,
 };
 

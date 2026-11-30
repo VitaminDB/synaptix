@@ -94,9 +94,9 @@ fn check_cell(
     // A: эквивалентность путей (дефолт vs CFG-форсы)
     let tol = path_tol(m, n, k, scale);
     for cfg in cfgs_for(m) {
-        synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(Some(*cfg));
+        synaptix_kernels_cuda::ops::gemm::dense::bf16::set_bf16_cfg_override(Some(*cfg));
         let y_cfg = x.linear(&w).unwrap();
-        synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(None);
+        synaptix_kernels_cuda::ops::gemm::dense::bf16::set_bf16_cfg_override(None);
         let d = per_row_max(&y_def, &y_cfg);
         st.checks += 1;
         if d > tol {

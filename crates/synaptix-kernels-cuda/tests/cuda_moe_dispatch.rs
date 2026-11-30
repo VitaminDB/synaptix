@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
-use synaptix_kernels_cuda::fused::moe_dispatch::{
+use synaptix_kernels_cuda::ops::moe::dispatch::{
     moe_gather_bf16, moe_gather_f32, moe_scatter_f16, moe_scatter_f32, MoeDispatchKernels,
 };
 

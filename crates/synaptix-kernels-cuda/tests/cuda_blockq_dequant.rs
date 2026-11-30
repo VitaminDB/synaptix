@@ -7,7 +7,7 @@ use cudarc::driver::CudaSlice;
 use half::{bf16, f16};
 use synaptix_core::dtype::DType;
 use synaptix_core::quant::{block_row_bytes, dequant_row_f32, sq, GgmlType};
-use synaptix_kernels_cuda::elementwise::blockq::{blockq_dequant, BlockqDequantKernels};
+use synaptix_kernels_cuda::ops::quant::blockq::{blockq_dequant, BlockqDequantKernels};
 
 struct Lcg(u64);
 impl Lcg {

@@ -25,8 +25,8 @@ impl CudaBackend {
             .ok_or(SynaptixError::Unsupported("dwconv1d: input non-cuda"))?
             .device()
             .clone();
-        let kernels = crate::conv::dwconv1d::Dwconv1dKernels::for_context(&ctx)?;
-        crate::conv::dwconv1d::run_dwconv1d(&kernels, input, weight, bias, out, stride, padding, transpose)
+        let kernels = crate::ops::conv::d1::dw::Dwconv1dKernels::for_context(&ctx)?;
+        crate::ops::conv::d1::dw::run_dwconv1d(&kernels, input, weight, bias, out, stride, padding, transpose)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -110,10 +110,10 @@ impl CudaBackend {
         let ctx = qkv_buf.device().clone();
         let ord = qkv_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let conv_kernels = crate::conv::causal_conv1d::CausalConv1dKernels::for_context(&ctx)?;
+        let conv_kernels = crate::ops::conv::d1::causal::CausalConv1dKernels::for_context(&ctx)?;
         let prep_kernels =
-            crate::attention::linear_attn_raw::LinearAttnRawKernels::for_context(&ctx)?;
-        let gdr_kernels = crate::ssm::gated_delta_rule::GatedDeltaRuleKernels::for_context(&ctx)?;
+            crate::ops::attention::linear::raw::LinearAttnRawKernels::for_context(&ctx)?;
+        let gdr_kernels = crate::ops::attention::linear::gated_delta_rule::GatedDeltaRuleKernels::for_context(&ctx)?;
         let (qkv_off, cw_off, a_off, b_off, dt_off, al_off, z_off, nw_off) = (
             qkv.1.byte_offset(),
             conv_w.1.byte_offset(),
@@ -142,7 +142,7 @@ impl CudaBackend {
             .0
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("linear_decode: out non-cuda"))?;
-        crate::attention::linear_decode::linear_attn_decode_step_u8_dev(
+        crate::ops::attention::linear::decode::linear_attn_decode_step_u8_dev(
             &conv_kernels,
             &prep_kernels,
             &gdr_kernels,
@@ -244,11 +244,11 @@ impl CudaBackend {
         let ctx = qkv_buf.device().clone();
         let ord = qkv_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let conv_kernels = crate::conv::causal_conv1d::CausalConv1dKernels::for_context(&ctx)?;
+        let conv_kernels = crate::ops::conv::d1::causal::CausalConv1dKernels::for_context(&ctx)?;
         let prep_kernels =
-            crate::attention::linear_attn_raw::LinearAttnRawKernels::for_context(&ctx)?;
-        let cfk = crate::attention::chunk_fla::ChunkFlaKernels::for_context(&ctx)?;
-        let csk = crate::ssm::chunk_scan::ChunkScanKernels::for_context(&ctx)?;
+            crate::ops::attention::linear::raw::LinearAttnRawKernels::for_context(&ctx)?;
+        let cfk = crate::ops::attention::linear::chunk_fla::ChunkFlaKernels::for_context(&ctx)?;
+        let csk = crate::ops::attention::linear::chunk_scan::ChunkScanKernels::for_context(&ctx)?;
         let (qkv_off, cw_off, a_off, b_off, dt_off, al_off) = (
             qkv.1.byte_offset(),
             conv_w.1.byte_offset(),
@@ -275,7 +275,7 @@ impl CudaBackend {
             .0
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("linear_prefill: out non-cuda"))?;
-        crate::attention::linear_prefill::linear_attn_chunk_prefill_u8_dev(
+        crate::ops::attention::linear::prefill::linear_attn_chunk_prefill_u8_dev(
             &conv_kernels,
             &prep_kernels,
             &cfk,
@@ -353,8 +353,8 @@ impl CudaBackend {
         let ctx = q_buf.device().clone();
         let ord = q_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let cfk = crate::attention::chunk_fla::ChunkFlaKernels::for_context(&ctx)?;
-        let csk = crate::ssm::chunk_scan::ChunkScanKernels::for_context(&ctx)?;
+        let cfk = crate::ops::attention::linear::chunk_fla::ChunkFlaKernels::for_context(&ctx)?;
+        let csk = crate::ops::attention::linear::chunk_scan::ChunkScanKernels::for_context(&ctx)?;
 
         let (n_qk, n_v, n_g, n_state) = (bh * t * hk, bh * t * hv, bh * t, bh * hk * hv);
 
@@ -384,7 +384,7 @@ impl CudaBackend {
             .alloc_zeros::<f32>(n_v)
             .map_err(|e| SynaptixError::Cuda(format!("gdr_prefill alloc out: {e:?}")))?;
 
-        crate::ssm::chunk_scan::chunk_gated_delta_rule(
+        crate::ops::attention::linear::chunk_scan::chunk_gated_delta_rule(
             &cfk,
             &csk,
             &stream,

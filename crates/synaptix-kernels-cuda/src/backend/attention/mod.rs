@@ -95,8 +95,8 @@ impl CudaBackend {
             && v_lo.offset() == 0
             && fp8_attention_applies(dtype, d, causal, nh, nkv, t_q, t_kv)
         {
-            let k8 = crate::attention::flash_fp8::FlashFp8Kernels::for_dtype(&ctx, dtype)?;
-            return crate::attention::flash_fp8::flash_fp8_bshd(
+            let k8 = crate::ops::attention::prefill::fp8::FlashFp8Kernels::for_dtype(&ctx, dtype)?;
+            return crate::ops::attention::prefill::fp8::flash_fp8_bshd(
                 &k8, &stream, (q_buf.slice(), 0), (k_buf.slice(), 0), (v_buf.slice(), 0), out_buf.slice_mut(), b * nh, 1, t_q, t_kv, scale, true,
             );
         }
@@ -136,8 +136,8 @@ impl CudaBackend {
         };
         if let Choice::Fa4 = choice {
 
-            let kernels = crate::attention::flash_splitq::FlashSplitQKernels::for_context(&ctx)?;
-            return crate::attention::flash_splitq::flash_splitq_u8(
+            let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
+            return crate::ops::attention::prefill::splitq::flash_splitq_u8(
                 &kernels,
                 &stream,
                 q_buf.slice(),
@@ -161,7 +161,7 @@ impl CudaBackend {
                 false,
             );
         } else if let Choice::Fa2 = choice {
-            let kernels = crate::attention::flash_bf16::FlashAttnBf16Kernels::for_context(&ctx)?;
+            let kernels = crate::ops::attention::prefill::bf16::FlashAttnBf16Kernels::for_context(&ctx)?;
             let n_rep = (nh / nkv) as u32;
             let q_pos_base = (t_kv - t_q) as u32;
 
@@ -197,8 +197,8 @@ impl CudaBackend {
             } else {
                 1
             };
-            let kernels = crate::attention::flash_decode::FlashDecodeKernels::for_context(&ctx)?;
-            crate::attention::flash_decode::flash_decode_u8(
+            let kernels = crate::ops::attention::decode::dense::FlashDecodeKernels::for_context(&ctx)?;
+            crate::ops::attention::decode::dense::flash_decode_u8(
                 &kernels,
                 &stream,
                 q_buf.slice(),
@@ -277,8 +277,8 @@ impl CudaBackend {
         let ord = q_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("flash_blocks: out non-cuda"))?;
-        let kernels = crate::attention::flash_blocks::FlashBlocksKernels::for_context(&ctx)?;
-        crate::attention::flash_blocks::flash_blocks_u8(
+        let kernels = crate::ops::attention::sparse::blocks::FlashBlocksKernels::for_context(&ctx)?;
+        crate::ops::attention::sparse::blocks::flash_blocks_u8(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -391,8 +391,8 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("flash_blocks mxfp8: out non-cuda"))?;
-        let kernels = crate::attention::flash_blocks::FlashBlocksKernels::for_context(&ctx)?;
-        crate::attention::flash_blocks::flash_blocks_mxfp8_u8(
+        let kernels = crate::ops::attention::sparse::blocks::FlashBlocksKernels::for_context(&ctx)?;
+        crate::ops::attention::sparse::blocks::flash_blocks_mxfp8_u8(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -493,8 +493,8 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("flash_window: out non-cuda"))?;
-        let kernels = crate::attention::flash_splitq::FlashSplitQKernels::for_context(&ctx)?;
-        crate::attention::flash_splitq::flash_splitq_window_u8(
+        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::splitq::flash_splitq_window_u8(
             &kernels,
             &stream,
             dtype,
@@ -562,13 +562,13 @@ impl CudaBackend {
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("flash_bshd: out non-cuda"))?;
         if fp8_attention_applies(dtype, d, causal, h, hkv, s_q, s_kv) {
-            let k8 = crate::attention::flash_fp8::FlashFp8Kernels::for_dtype(&ctx, dtype)?;
-            return crate::attention::flash_fp8::flash_fp8_bshd(
+            let k8 = crate::ops::attention::prefill::fp8::FlashFp8Kernels::for_dtype(&ctx, dtype)?;
+            return crate::ops::attention::prefill::fp8::flash_fp8_bshd(
                 &k8, &stream, (q_buf.slice(), 0), (k_buf.slice(), 0), (v_buf.slice(), 0), out_buf.slice_mut(), b, h, s_q, s_kv, scale, true,
             );
         }
-        let kernels = crate::attention::flash_splitq::FlashSplitQKernels::for_context(&ctx)?;
-        crate::attention::flash_splitq::flash_splitq_u8(
+        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::splitq::flash_splitq_u8(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -701,7 +701,7 @@ impl CudaBackend {
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda flash mxfp8: out non-cuda"))?;
 
-        if crate::attention::flash_decode_mxfp8_v2::v2_shape_ok(
+        if crate::ops::attention::decode::mxfp8_v2::v2_shape_ok(
             d as u32,
             t_q as u32,
             q_dtype,
@@ -709,9 +709,9 @@ impl CudaBackend {
             v_lo.byte_offset(),
         ) {
             if let Some(k2) =
-                crate::attention::flash_decode_mxfp8_v2::FlashDecodeMxfp8V2Kernels::try_for_context(&ctx)
+                crate::ops::attention::decode::mxfp8_v2::FlashDecodeMxfp8V2Kernels::try_for_context(&ctx)
             {
-                return crate::attention::flash_decode_mxfp8_v2::flash_decode_mxfp8_v2_u8(
+                return crate::ops::attention::decode::mxfp8_v2::flash_decode_mxfp8_v2_u8(
                     &k2,
                     &stream,
                     q_buf.slice(),
@@ -741,7 +741,7 @@ impl CudaBackend {
         }
 
         if t_q > 1
-            && crate::attention::flash_mxfp8_splitq::splitq_shape_ok(
+            && crate::ops::attention::prefill::mxfp8_splitq::splitq_shape_ok(
                 d as u32,
                 q_dtype,
                 k_lo.byte_offset(),
@@ -751,9 +751,9 @@ impl CudaBackend {
             )
         {
             if let Some(k2) =
-                crate::attention::flash_mxfp8_splitq::FlashMxfp8SplitqKernels::try_for_context(&ctx)
+                crate::ops::attention::prefill::mxfp8_splitq::FlashMxfp8SplitqKernels::try_for_context(&ctx)
             {
-                return crate::attention::flash_mxfp8_splitq::flash_mxfp8_splitq_u8(
+                return crate::ops::attention::prefill::mxfp8_splitq::flash_mxfp8_splitq_u8(
                     &k2,
                     &stream,
                     q_buf.slice(),
@@ -784,8 +784,8 @@ impl CudaBackend {
 
         if t_q > 1 && (d == 128 || d == 256) {
             let kernels =
-                crate::attention::flash_mxfp8_prefill::FlashMxfp8PrefillKernels::for_context(&ctx)?;
-            return crate::attention::flash_mxfp8_prefill::flash_mxfp8_prefill_u8(
+                crate::ops::attention::prefill::mxfp8::FlashMxfp8PrefillKernels::for_context(&ctx)?;
+            return crate::ops::attention::prefill::mxfp8::flash_mxfp8_prefill_u8(
                 &kernels,
                 &stream,
                 q_buf.slice(),
@@ -820,8 +820,8 @@ impl CudaBackend {
         } else {
             1
         };
-        let kernels = crate::attention::flash_decode::FlashDecodeKernels::for_context(&ctx)?;
-        crate::attention::flash_decode::flash_decode_mxfp8_u8(
+        let kernels = crate::ops::attention::decode::dense::FlashDecodeKernels::for_context(&ctx)?;
+        crate::ops::attention::decode::dense::flash_decode_mxfp8_u8(
             &kernels,
             &stream,
             q_buf.slice(),

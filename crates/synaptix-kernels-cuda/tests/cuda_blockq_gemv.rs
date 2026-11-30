@@ -9,7 +9,7 @@ use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::quant::{block_row_bytes, dequant_row_f32, sq, GgmlType};
 use synaptix_core::tensor::Tensor;
-use synaptix_kernels_cuda::elementwise::blockq::{blockq_gemv, blockq_gemv_batched, BlockqGemvKernels};
+use synaptix_kernels_cuda::ops::quant::blockq::{blockq_gemv, blockq_gemv_batched, BlockqGemvKernels};
 
 struct Lcg(u64);
 impl Lcg {

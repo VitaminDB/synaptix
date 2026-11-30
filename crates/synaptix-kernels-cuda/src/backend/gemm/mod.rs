@@ -46,8 +46,8 @@ impl CudaBackend {
             let ord = a_buf.ordinal();
             let ctx = a_buf.device().clone();
             let stream = synaptix_core::device::cuda::default_stream(ord)?;
-            let kernels = crate::gemm::f16::GemmF16Kernels::for_context(&ctx)?;
-            return crate::gemm::f16::gemm_nn_u8(
+            let kernels = crate::ops::gemm::dense::f16::GemmF16Kernels::for_context(&ctx)?;
+            return crate::ops::gemm::dense::f16::gemm_nn_u8(
                 &kernels,
                 dtype,
                 &stream,
@@ -66,8 +66,8 @@ impl CudaBackend {
             let ord = a_buf.ordinal();
             let ctx = a_buf.device().clone();
             let stream = synaptix_core::device::cuda::default_stream(ord)?;
-            let kernels = crate::gemm::f32::GemmF32Kernels::for_context(&ctx)?;
-            return crate::gemm::f32::gemm_f32_nn_u8(
+            let kernels = crate::ops::gemm::dense::f32::GemmF32Kernels::for_context(&ctx)?;
+            return crate::ops::gemm::dense::f32::gemm_f32_nn_u8(
                 &kernels,
                 &stream,
                 a_buf.slice(),
@@ -116,7 +116,7 @@ impl CudaBackend {
         let caps = crate::runtime::caps::DeviceCaps::for_context(&ctx);
 
         if !caps.quant_native(w.dtype()) || w.dtype().is_block_quant() {
-            return crate::gemm::dispatch::quant_linear_generic(
+            return crate::ops::gemm::dispatch::quant_linear_generic(
                 &ctx,
                 &stream,
                 x_buf.slice(),
@@ -136,9 +136,9 @@ impl CudaBackend {
                             "linear_quant NVFP4 WO: K={k} должно быть кратно 16"
                         )));
                     }
-                    let qk = crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?;
+                    let qk = crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?;
                     let bk =
-                        crate::gemm::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
+                        crate::ops::gemm::dense::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
                     let w_packed_arc = w.packed_arc().ok_or_else(|| {
                         SynaptixError::Cuda("linear_quant NVFP4 WO: packed W освобождён".into())
                     })?;
@@ -166,7 +166,7 @@ impl CudaBackend {
                                     "linear_quant NVFP4 WO: transmute W→f16".into(),
                                 )
                             })?;
-                        crate::elementwise::quant::nvfp4_dequant_f16(
+                        crate::ops::quant::mxfp8::nvfp4_dequant_f16(
                             &qk,
                             &stream,
                             w_packed,
@@ -176,7 +176,7 @@ impl CudaBackend {
                             k as u32,
                         )?;
                     }
-                    crate::gemm::bf16::best_gemm_f16tn_linear_u8(
+                    crate::ops::gemm::dense::bf16::best_gemm_f16tn_linear_u8(
                         &bk,
                         &stream,
                         &w_f16_u8,
@@ -192,18 +192,18 @@ impl CudaBackend {
                 }
                 let (gemm_k, gemv_k, quant_k) = if bf16 {
                     (
-                        crate::gemm::nvfp4::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?,
-                        crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?,
-                        crate::elementwise::quant::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?,
+                        crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
                     )
                 } else {
                     (
-                        crate::gemm::nvfp4::Nvfp4MmaGemmShufKernels::for_context(&ctx)?,
-                        crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context(&ctx)?,
-                        crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context(&ctx)?,
+                        crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
                     )
                 };
-                crate::gemm::dispatch::nvfp4_linear_f16(
+                crate::ops::gemm::dispatch::nvfp4_linear_f16(
                     &gemm_k,
                     &gemv_k,
                     &quant_k,
@@ -230,9 +230,9 @@ impl CudaBackend {
                     )));
                 }
                 let qk = if bf16 {
-                    crate::elementwise::quant::Mxfp8QuantKernels::for_context_bf16(&ctx)?
+                    crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context_bf16(&ctx)?
                 } else {
-                    crate::elementwise::quant::Mxfp8QuantKernels::for_context(&ctx)?
+                    crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?
                 };
                 let w_packed_arc = w.packed_arc().ok_or_else(|| {
                     SynaptixError::Cuda("linear_quant MXFP8: packed W освобождён".into())
@@ -255,7 +255,7 @@ impl CudaBackend {
                 let mn = (m as usize) * nn;
 
                 if m as usize <= 4 && !bf16 && mxfp8_gemv_a16_on() {
-                    let gv = crate::gemm::gemv_mxfp8::GemvMxfp8Kernels::for_context(&ctx)?;
+                    let gv = crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?;
                     let x_view = unsafe { x_buf.slice().transmute::<f16>(mk) }.ok_or_else(|| {
                         SynaptixError::Cuda("linear_quant MXFP8: transmute x→f16".into())
                     })?;
@@ -263,16 +263,16 @@ impl CudaBackend {
                         unsafe { out_buf.slice_mut().transmute_mut::<f16>(mn) }.ok_or_else(|| {
                             SynaptixError::Cuda("linear_quant MXFP8: transmute out→f16".into())
                         })?;
-                    crate::gemm::gemv_mxfp8::gemv_mxfp8_a16(
+                    crate::ops::gemm::mxfp8::gemv::gemv_mxfp8_a16(
                         &gv, &stream, w_packed, w_scales, &x_view, &mut out_view, nn as u32, k as u32, m as u32,
                     )?;
                     return Ok(());
                 }
                 if m == 1 {
                     let gv = if bf16 {
-                        crate::gemm::gemv_mxfp8::GemvMxfp8Kernels::for_context_bf16(&ctx)?
+                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context_bf16(&ctx)?
                     } else {
-                        crate::gemm::gemv_mxfp8::GemvMxfp8Kernels::for_context(&ctx)?
+                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?
                     };
                     let x_view = unsafe { x_buf.slice().transmute::<f16>(mk) }.ok_or_else(|| {
                         SynaptixError::Cuda("linear_quant MXFP8: transmute x→f16".into())
@@ -283,14 +283,14 @@ impl CudaBackend {
                     let mut x_sc = unsafe { stream.alloc::<u8>(mk / 32) }.map_err(|e| {
                         SynaptixError::Cuda(format!("linear_quant MXFP8: alloc x_sc: {e:?}"))
                     })?;
-                    crate::elementwise::quant::mxfp8_quant_natural(
+                    crate::ops::quant::mxfp8::mxfp8_quant_natural(
                         &qk, &stream, &x_view, &mut x_fp8, &mut x_sc, 1, k as u32,
                     )?;
                     let mut out_view =
                         unsafe { out_buf.slice_mut().transmute_mut::<f16>(mn) }.ok_or_else(|| {
                             SynaptixError::Cuda("linear_quant MXFP8: transmute out→f16".into())
                         })?;
-                    crate::gemm::gemv_mxfp8::gemv_mxfp8(
+                    crate::ops::gemm::mxfp8::gemv::gemv_mxfp8(
                         &gv,
                         &stream,
                         w_packed,
@@ -303,7 +303,7 @@ impl CudaBackend {
                     )?;
                 } else {
 
-                    let handled = crate::gemm::dispatch::mxfp8_linear_tiled(
+                    let handled = crate::ops::gemm::dispatch::mxfp8_linear_tiled(
                         &qk,
                         &ctx,
                         &stream,
@@ -320,7 +320,7 @@ impl CudaBackend {
                     }
                     if !handled {
 
-                        crate::gemm::dispatch::mxfp8_linear_dequant_fallback(
+                        crate::ops::gemm::dispatch::mxfp8_linear_dequant_fallback(
                             &qk,
                             &ctx,
                             &stream,
@@ -381,10 +381,10 @@ impl CudaBackend {
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
 
         if m == 1 || m <= small_m_gemv_rows() {
-            let kernels = crate::gemm::mma_gemv::MmaGemvKernels::for_context(&ctx)?;
+            let kernels = crate::ops::gemm::mma_gemv::MmaGemvKernels::for_context(&ctx)?;
             let es = dtype.bytes_for_numel(1);
             for r in 0..m {
-                crate::gemm::mma_gemv::gemv_linear_u8(
+                crate::ops::gemm::mma_gemv::gemv_linear_u8(
                     &kernels,
                     &stream,
                     w_buf.slice(),
@@ -408,14 +408,14 @@ impl CudaBackend {
         }
 
         if dtype == DType::BF16 || dtype == DType::F16 {
-            let bk = crate::gemm::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
+            let bk = crate::ops::gemm::dense::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
             let (w_s, x_s, out_s) = (w_buf.slice(), x_buf.slice(), out_buf.slice_mut());
             return if dtype == DType::BF16 {
-                crate::gemm::bf16::best_gemm_bf16_linear_u8(
+                crate::ops::gemm::dense::bf16::best_gemm_bf16_linear_u8(
                     &bk, &stream, w_s, x_s, out_s, n as u32, k as u32, m as u32, None, None,
                 )
             } else {
-                crate::gemm::bf16::best_gemm_f16tn_linear_u8(
+                crate::ops::gemm::dense::bf16::best_gemm_f16tn_linear_u8(
                     &bk, &stream, w_s, x_s, out_s, n as u32, k as u32, m as u32, None, None,
                 )
             };
@@ -497,16 +497,16 @@ impl CudaBackend {
         let ctx = x_buf.device().clone();
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let bk = crate::gemm::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
+        let bk = crate::ops::gemm::dense::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
         let (w_s, x_s, out_s) = (w_buf.slice(), x_buf.slice(), out_buf.slice_mut());
         let b_s = bias_v.map(|b| b.slice());
         let r_s = res_v.map(|r| r.slice());
         if dtype == DType::BF16 {
-            crate::gemm::bf16::best_gemm_bf16_linear_u8(
+            crate::ops::gemm::dense::bf16::best_gemm_bf16_linear_u8(
                 &bk, &stream, w_s, x_s, out_s, n as u32, k as u32, m as u32, b_s, r_s,
             )
         } else {
-            crate::gemm::bf16::best_gemm_f16tn_linear_u8(
+            crate::ops::gemm::dense::bf16::best_gemm_f16tn_linear_u8(
                 &bk, &stream, w_s, x_s, out_s, n as u32, k as u32, m as u32, b_s, r_s,
             )
         }
@@ -539,18 +539,18 @@ impl CudaBackend {
             DType::NVFP4 => {
                 let (gemm_k, gemv_k, quant_k) = if out_bf16 {
                     (
-                        crate::gemm::nvfp4::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?,
-                        crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?,
-                        crate::elementwise::quant::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?,
+                        crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
                     )
                 } else {
                     (
-                        crate::gemm::nvfp4::Nvfp4MmaGemmShufKernels::for_context(&ctx)?,
-                        crate::gemm::gemv_nvfp4::Nvfp4MmaGemvShufKernels::for_context(&ctx)?,
-                        crate::elementwise::quant::Nvfp4QuantKernels::for_context(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context(&ctx)?,
+                        crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context(&ctx)?,
+                        crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
                     )
                 };
-                crate::gemm::dispatch::nvfp4_linear_f16(
+                crate::ops::gemm::dispatch::nvfp4_linear_f16(
                     &gemm_k,
                     &gemv_k,
                     &quant_k,
@@ -571,9 +571,9 @@ impl CudaBackend {
                 let k = w.k();
                 let nn = w.n();
                 let gv = if out_bf16 {
-                    crate::gemm::gemv_mxfp8::GemvMxfp8Kernels::for_context_bf16(&ctx)?
+                    crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context_bf16(&ctx)?
                 } else {
-                    crate::gemm::gemv_mxfp8::GemvMxfp8Kernels::for_context(&ctx)?
+                    crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?
                 };
                 let w_packed_arc = w.packed_arc().ok_or_else(|| {
                     SynaptixError::Cuda("linear_quant_prequant MXFP8: packed W освобождён".into())
@@ -596,7 +596,7 @@ impl CudaBackend {
                     unsafe { out_buf.slice_mut().transmute_mut::<half::f16>(nn) }.ok_or_else(|| {
                         SynaptixError::Cuda("linear_quant_prequant MXFP8: transmute out".into())
                     })?;
-                crate::gemm::gemv_mxfp8::gemv_mxfp8(
+                crate::ops::gemm::mxfp8::gemv::gemv_mxfp8(
                     &gv,
                     &stream,
                     w_packed,
@@ -608,7 +608,7 @@ impl CudaBackend {
                     k as u32,
                 )
             }
-            DType::MXFP8 => crate::gemm::dispatch::mxfp8_linear_prequant(
+            DType::MXFP8 => crate::ops::gemm::dispatch::mxfp8_linear_prequant(
                 &ctx,
                 &stream,
                 p_buf.slice(),

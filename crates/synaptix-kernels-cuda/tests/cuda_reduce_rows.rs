@@ -54,9 +54,9 @@ fn apply(t: &Tensor, op: Op, dims: &[usize], keepdim: bool) -> Tensor {
 }
 
 fn without_rows_path<R>(f: impl FnOnce() -> R) -> R {
-    synaptix_kernels_cuda::reduction::reduce::set_reduce_rows_enabled(false);
+    synaptix_kernels_cuda::ops::reduction::reduce::set_reduce_rows_enabled(false);
     let r = f();
-    synaptix_kernels_cuda::reduction::reduce::set_reduce_rows_enabled(true);
+    synaptix_kernels_cuda::ops::reduction::reduce::set_reduce_rows_enabled(true);
     r
 }
 

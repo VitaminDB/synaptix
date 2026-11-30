@@ -3,7 +3,7 @@ use half::{bf16, f16};
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use synaptix_kernels_cuda::elementwise::rope::{
+use synaptix_kernels_cuda::ops::rope::{
     apply_partial_bf16, apply_partial_f16, apply_partial_f32, RopeKernels,
 };
 
