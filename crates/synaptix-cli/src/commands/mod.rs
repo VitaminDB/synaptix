@@ -12,6 +12,7 @@ pub mod imagine;
 pub mod inspect;
 pub mod llm_facade;
 pub mod music;
+pub mod package_model;
 pub mod podcast;
 pub mod calibrate;
 pub mod quantize;

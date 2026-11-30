@@ -172,8 +172,8 @@ wav2vec2 на `Device::Npu` с q8row-бандлом идёт этим путём
 одной сборки.
 
 ### OmniVoice (синтез речи) на NPU, int8 (готово)
-Бэкбон (двунаправленный Qwen3, 28 слоёв) — q8row: `synaptix calibrate omnivoice.syn packaging/models/calib/tts.txt`
-(синтез 24 фраз ru/en/kk, статистика входов слоёв) и `synaptix quantize … --format q8row --calib … --include
+Бэкбон (двунаправленный Qwen3, 28 слоёв) — q8row: калибровка встроенным 24-фразным корпусом ru/en/kk (`calib = "builtin:tts"`
+в `synaptix package-model`, см. `docs/model_packaging.md`) и `synaptix quantize … --format q8row --calib … --include
 llm.layers.` (кодек и эмбеддинги — как были). Качество (9 фраз, Whisper turbo по синтезу): F32 — WER 5,4 % / CER 1,3 %,
 q8row со счётом F16 — 7,5 % / 1,7 %; 16 шагов маскированного декода вместо 32 — без потери разборчивости.
 

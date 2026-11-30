@@ -513,6 +513,35 @@ enum Commands {
         #[arg(long, default_value = "npu")]
         device: String,
     },
+    /// Упаковать `.syn`/`.mfa` модели в пакеты `pacman` (`.pkg.tar.zst`) для `synaptixd` (x86_64/aarch64/NPU).
+    PackageModel {
+        /// Рецепты моделей (`.toml` или `.conf`).
+        recipes: Vec<PathBuf>,
+        /// Каталог готовых пакетов и `synaptix.db.tar.zst`.
+        #[arg(long, default_value = "target/modelpkg-out")]
+        out: PathBuf,
+        /// Рабочий кэш калибровки, квантизации и NPU-графов.
+        #[arg(long, default_value = "target/modelpkg")]
+        work: PathBuf,
+        /// Целевые архитектуры через запятую (например `x86_64,aarch64`).
+        #[arg(long, value_delimiter = ',', default_values_t = vec!["x86_64".to_string(), "aarch64".to_string()])]
+        targets: Vec<String>,
+        /// Архитектура Hexagon NPU (для пакета `-npu-<arch>`).
+        #[arg(long, default_value = "v69")]
+        npu_arch: String,
+        /// Профиль устройства для `npu-cache-build.sh`.
+        #[arg(long, default_value = "xiaomi-diting")]
+        npu_device: String,
+        /// Путь к скрипту `npu-cache-build.sh` (по умолчанию автопоиск в `../synmobile/hw/npu/`).
+        #[arg(long)]
+        npu_cache_script: Option<PathBuf>,
+        /// Строка PACKAGER для `makepkg`.
+        #[arg(long, default_value = "Alexeyev Vitaly <vitamindbnfkz@gmail.com>")]
+        packager: String,
+        /// Не запускать `repo-add` для формирования `synaptix.db.tar.zst`.
+        #[arg(long, default_value_t = false)]
+        no_repo_add: bool,
+    },
     /// Транскрибация аудио (Whisper ASR): WAV → текст.
     Transcribe {
         model: PathBuf,
@@ -1518,6 +1547,29 @@ fn main() -> ExitCode {
         Commands::Calibrate { model, audio, output, device, limit } => {
             synaptix_cli::commands::calibrate::run(synaptix_cli::commands::calibrate::CalibrateArgs { model, audio, output, device, limit })
         }
+        Commands::PackageModel {
+            recipes,
+            out,
+            work,
+            targets,
+            npu_arch,
+            npu_device,
+            npu_cache_script,
+            packager,
+            no_repo_add,
+        } => synaptix_cli::commands::package_model::run(
+            synaptix_cli::commands::package_model::PackageModelArgs {
+                recipes,
+                out_dir: out,
+                work_dir: work,
+                targets,
+                npu_arch,
+                npu_device,
+                npu_cache_script,
+                packager,
+                no_repo_add,
+            },
+        ),
         Commands::Abliterate { model, prompts, device } => (|| -> Result<(), Box<dyn std::error::Error>> {
             let dev = if device.eq_ignore_ascii_case("cpu") {
                 synaptix_core::device::Device::Cpu
