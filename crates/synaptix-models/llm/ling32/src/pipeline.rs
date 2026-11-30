@@ -315,6 +315,9 @@ impl Ling32Pipeline {
         if session.parked {
             session.unpark_to(self.model.device)?;
         }
+        if let Some(g) = self.model.host_mirror() {
+            em::host_mirror_top_up(g, "ling32");
+        }
         let need = prompt_ids.len() + cfg.max_new_tokens + 1;
         if need > session.cache.max_seq {
             self.grow_session(session, need)?;
@@ -437,6 +440,9 @@ impl Ling32Pipeline {
         }
         if session.parked {
             session.unpark_to(self.model.device)?;
+        }
+        if let Some(g) = self.model.host_mirror() {
+            em::host_mirror_top_up(g, "ling32");
         }
         let need = prompt_ids.len() + cfg.max_new_tokens + 1;
         if need > session.cache.max_seq {

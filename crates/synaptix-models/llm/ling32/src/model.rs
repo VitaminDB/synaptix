@@ -494,6 +494,10 @@ fn load_kv_b_absorbed(w: &Ling32Weights, layer: usize, nh: usize, nope: usize, v
 }
 
 pub struct Ling32Model {
+    /// Первое поле: гард останавливает и джойнит фоновых копировщиков и
+    /// синхронизирует DMA раньше, чем освобождаются `layers` (`ZcLayer`) и
+    /// `expert_source` (`mmap`), на которые они ссылаются.
+    _host_mirror: Option<OffloadPinCacheGuard>,
     pub config: Ling32Config,
     pub device: Device,
     embed: Tensor,     // [V, H] BF16
@@ -505,7 +509,6 @@ pub struct Ling32Model {
     expert_source: Arc<dyn ExpertSource>,
     zc_pool: Option<Arc<ZcPool>>,
     zc_slots: usize,
-    _host_mirror: Option<OffloadPinCacheGuard>,
 }
 
 impl Ling32Model {
