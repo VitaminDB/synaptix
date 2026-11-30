@@ -43,16 +43,18 @@ __device__ __forceinline__ void mma_mxfp6(
           "r"(SFB), "h"(bidB), "h"(tidB));
 }
 
-__device__ __forceinline__ unsigned int unpack4_e3m2(unsigned int lo16, unsigned int hi8) {
-    unsigned int lo_w = (lo16 & 0x000Fu)
-                      | ((lo16 & 0x00F0u) << 4)
-                      | ((lo16 & 0x0F00u) << 8)
-                      | ((lo16 & 0xF000u) << 12);
-    unsigned int hi_w = ((hi8 & 0x03u) << 4)
-                      | ((hi8 & 0x0Cu) << 10)
-                      | ((hi8 & 0x30u) << 16)
-                      | ((hi8 & 0xC0u) << 22);
+__device__ __forceinline__ unsigned int unpack4_e3m2_perm(unsigned int lo32, unsigned int sel, unsigned int hi8) {
+    unsigned int t0 = __byte_perm(lo32, 0u, sel);
+    unsigned int lo_w = (t0 & 0x000F000Fu) | ((t0 >> 4) & 0x0F000F00u);
+    unsigned int he = hi8 & 0x33u;
+    unsigned int ho = hi8 & 0xCCu;
+    unsigned int hi_w = ((he * 0x00010010u) & 0x00300030u)
+                      | ((ho * 0x00400400u) & 0x30003000u);
     return lo_w | hi_w;
+}
+
+__device__ __forceinline__ unsigned int unpack4_e3m2(unsigned int lo16, unsigned int hi8) {
+    return unpack4_e3m2_perm(lo16, 0x1100u, hi8);
 }
 
 template <int BM, int BK, int TB_SIZE>
@@ -343,30 +345,33 @@ __device__ __forceinline__ void mxfp6_ws_128x128_device(
         unsigned int pt = tid - CONS_THREADS;
         unsigned int kq = K >> 5;
         size_t b_row_stride = (size_t)kq * 24ull;
+        size_t b_j_stride = 16ull * b_row_stride;
+        unsigned int row0 = pt >> 3;
+        unsigned int col16 = pt & 7u;
+        unsigned int blk_k = col16 >> 1;
+        unsigned int sub = col16 & 1u;
+        const unsigned char *bp_base = B_ptr + (size_t)(block_n0 + row0) * b_row_stride + (size_t)blk_k * 24ull;
+        const unsigned int da_base = swz128(row0 * BK + col16 * 16u);
+        const bool m_in = (block_m0 + pt) < M;
+        const unsigned char *sfa_row = SFA_ptr + (size_t)(block_m0 + pt) * kq;
+        const unsigned char *sfb_row = SFB_ptr + (size_t)(block_n0 + pt) * kq;
 
         for (unsigned int g = 0; g < num_kt; g++) {
-            unsigned int buf = g % STAGES;
-            unsigned int pass = g / STAGES;
+            unsigned int buf = g & 1u;
+            unsigned int pass = g >> 1;
             unsigned int col_sf = g * 4u;
 
-            unsigned int sfa_v = 0u;
-            if (block_m0 + pt < M) {
-                sfa_v = __ldg(reinterpret_cast<const unsigned int *>(SFA_ptr + (size_t)(block_m0 + pt) * kq + col_sf));
-            }
-            unsigned int sfb_v = __ldg(reinterpret_cast<const unsigned int *>(SFB_ptr + (size_t)(block_n0 + pt) * kq + col_sf));
+            unsigned int sfa_v = m_in ? __ldg(reinterpret_cast<const unsigned int *>(sfa_row + col_sf)) : 0u;
+            unsigned int sfb_v = __ldg(reinterpret_cast<const unsigned int *>(sfb_row + col_sf));
 
             uint2 lo8[8];
             unsigned int hi4[8];
+            const unsigned char *bp = bp_base + (size_t)g * 96ull;
             #pragma unroll
             for (unsigned int j = 0; j < 8u; j++) {
-                unsigned int chunk = j * PROD_THREADS + pt;
-                unsigned int row = chunk >> 3;
-                unsigned int col16 = chunk & 7u;
-                unsigned int blk_k = col16 >> 1;
-                unsigned int sub = col16 & 1u;
-                const unsigned char *bp = B_ptr + (size_t)(block_n0 + row) * b_row_stride + (size_t)(col_sf + blk_k) * 24ull;
                 lo8[j] = __ldg(reinterpret_cast<const uint2 *>(bp + sub * 8u));
                 hi4[j] = __ldg(reinterpret_cast<const unsigned int *>(bp + 16u + sub * 4u));
+                bp += b_j_stride;
             }
 
             if (pass > 0) {
@@ -393,19 +398,15 @@ __device__ __forceinline__ void mxfp6_ws_128x128_device(
             asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(st_base + SFA_OFF + pt * 4u), "r"(sfa_v) : "memory");
             asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(st_base + SFB_OFF + pt * 4u), "r"(sfb_v) : "memory");
 
-            unsigned int b_dst = st_base + B_OFF;
+            unsigned int b_dst = st_base + B_OFF + da_base;
             #pragma unroll
             for (unsigned int j = 0; j < 8u; j++) {
-                unsigned int chunk = j * PROD_THREADS + pt;
-                unsigned int row = chunk >> 3;
-                unsigned int col16 = chunk & 7u;
-                unsigned int w0 = unpack4_e3m2(lo8[j].x & 0xFFFFu, hi4[j] & 0xFFu);
-                unsigned int w1 = unpack4_e3m2(lo8[j].x >> 16, (hi4[j] >> 8) & 0xFFu);
-                unsigned int w2 = unpack4_e3m2(lo8[j].y & 0xFFFFu, (hi4[j] >> 16) & 0xFFu);
-                unsigned int w3 = unpack4_e3m2(lo8[j].y >> 16, hi4[j] >> 24);
-                unsigned int da = b_dst + swz128(row * BK + col16 * 16u);
+                unsigned int w0 = unpack4_e3m2_perm(lo8[j].x, 0x1100u, hi4[j]);
+                unsigned int w1 = unpack4_e3m2_perm(lo8[j].x, 0x3322u, hi4[j] >> 8);
+                unsigned int w2 = unpack4_e3m2_perm(lo8[j].y, 0x1100u, hi4[j] >> 16);
+                unsigned int w3 = unpack4_e3m2_perm(lo8[j].y, 0x3322u, hi4[j] >> 24);
                 asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n"
-                             :: "r"(da), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+                             :: "r"(b_dst + j * (16u * BK)), "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
             }
 
             unsigned long long stl;
