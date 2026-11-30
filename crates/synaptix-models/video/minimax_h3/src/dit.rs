@@ -721,9 +721,10 @@ impl DiTBlock {
             eprintln!("[h3-mod] {} · {}", st("gate_msa", &mods.gate_msa), st("gate_mlp", &mods.gate_mlp));
             eprintln!("[h3-mod] {} · {}", st("shift_mlp", &mods.shift_mlp), st("scale_mlp", &mods.scale_mlp));
         }
-        let fmt = fused_format(&self.attn.q_proj, &self.mlp.fc1);
-        if let (false, DType::BF16, Some(fmt)) = (prof, x.dtype(), fmt) {
-            if let Some(y) = self.forward_fused(x, mods, segments, rope, fmt)? {
+        let fmt_a = quant_fused_fmt(&self.attn.q_proj);
+        let fmt_m = quant_fused_fmt(&self.mlp.fc1);
+        if !prof && x.dtype() == DType::BF16 && (fmt_a.is_some() || fmt_m.is_some()) {
+            if let Some(y) = self.forward_fused(x, mods, segments, rope, fmt_a, fmt_m)? {
                 return Ok(y);
             }
         }
@@ -764,40 +765,55 @@ impl DiTBlock {
         mods: &BlockMods,
         segments: &[ModSegment],
         rope: &RopeTables,
-        fmt: DType,
+        fmt_a: Option<DType>,
+        fmt_m: Option<DType>,
     ) -> R<Option<Tensor>> {
         let s = x.dims()[0];
-        let Some(chunks) = self.quant_chunks(x, &mods.scale_msa, &mods.shift_msa, &self.norm1, segments, fmt)? else {
-            return Ok(None);
-        };
-        // LoRA при счёте: BF16-вход проекций (норма + модуляция) только если
-        // соответствующий подблок реально имеет LoRA.
-        let attn_lora = self.attn.q_proj.has_lora() || self.attn.k_proj.has_lora() || self.attn.v_proj.has_lora();
-        let h1 = if attn_lora {
-            Some(mod_scale_shift(&rms_norm(x, &self.norm1, self.eps)?, &mods.shift_msa, &mods.scale_msa, segments)?)
+        let a = if let Some(fa) = fmt_a {
+            let Some(chunks) = self.quant_chunks(x, &mods.scale_msa, &mods.shift_msa, &self.norm1, segments, fa)? else {
+                return Ok(None);
+            };
+            let attn_lora = self.attn.q_proj.has_lora() || self.attn.k_proj.has_lora() || self.attn.v_proj.has_lora();
+            let h1 = if attn_lora {
+                Some(mod_scale_shift(&rms_norm(x, &self.norm1, self.eps)?, &mods.shift_msa, &mods.scale_msa, segments)?)
+            } else {
+                None
+            };
+            let out = self.attn.forward_bshd_prequant(&chunks, s, rope, x.dtype(), h1.as_ref())?;
+            drop(h1);
+            drop(chunks);
+            out
         } else {
-            None
+            let hn = rms_norm(x, &self.norm1, self.eps)?;
+            let h = mod_scale_shift(&hn, &mods.shift_msa, &mods.scale_msa, segments)?;
+            drop(hn);
+            self.attn.forward(&h, Some(rope))?
         };
-        let a = self.attn.forward_bshd_prequant(&chunks, s, rope, x.dtype(), h1.as_ref())?;
-        drop(h1);
-        drop(chunks);
         let x = mod_gate(x, &a, &mods.gate_msa, segments)?;
         drop(a);
 
-        let Some(chunks) = self.quant_chunks(&x, &mods.scale_mlp, &mods.shift_mlp, &self.norm2, segments, fmt)? else {
+        let m = if let Some(fm) = fmt_m {
+            let Some(chunks) = self.quant_chunks(&x, &mods.scale_mlp, &mods.shift_mlp, &self.norm2, segments, fm)? else {
+                let hn = rms_norm(&x, &self.norm2, self.eps)?;
+                let h = mod_scale_shift(&hn, &mods.shift_mlp, &mods.scale_mlp, segments)?;
+                let m = self.mlp.forward(&h)?;
+                return Ok(Some(mod_gate(&x, &m, &mods.gate_mlp, segments)?));
+            };
+            let h2 = if self.mlp.fc1.has_lora() {
+                Some(mod_scale_shift(&rms_norm(&x, &self.norm2, self.eps)?, &mods.shift_mlp, &mods.scale_mlp, segments)?)
+            } else {
+                None
+            };
+            let out = self.mlp.forward_prequant(&chunks, s, x.dtype(), h2.as_ref())?;
+            drop(h2);
+            drop(chunks);
+            out
+        } else {
             let hn = rms_norm(&x, &self.norm2, self.eps)?;
             let h = mod_scale_shift(&hn, &mods.shift_mlp, &mods.scale_mlp, segments)?;
-            let m = self.mlp.forward(&h)?;
-            return Ok(Some(mod_gate(&x, &m, &mods.gate_mlp, segments)?));
+            drop(hn);
+            self.mlp.forward(&h)?
         };
-        let h2 = if self.mlp.fc1.has_lora() {
-            Some(mod_scale_shift(&rms_norm(&x, &self.norm2, self.eps)?, &mods.shift_mlp, &mods.scale_mlp, segments)?)
-        } else {
-            None
-        };
-        let m = self.mlp.forward_prequant(&chunks, s, x.dtype(), h2.as_ref())?;
-        drop(h2);
-        drop(chunks);
         Ok(Some(mod_gate(&x, &m, &mods.gate_mlp, segments)?))
     }
 
@@ -940,11 +956,8 @@ fn seg_index(segments: &[ModSegment], s: usize, device: Device) -> R<Tensor> {
 
 /// Формат слитого квант-пути блока: q-проекция и fc1 в одном block-scale
 /// кванте (NVFP4 или MXFP8).
-fn fused_format(a: &Lin, b: &Lin) -> Option<DType> {
-    match (a.0.quant_dtype(), b.0.quant_dtype()) {
-        (Some(x), Some(y)) if x == y && matches!(x, DType::NVFP4 | DType::MXFP6 | DType::MXFP8) => Some(x),
-        _ => None,
-    }
+fn quant_fused_fmt(l: &Lin) -> Option<DType> {
+    l.0.quant_dtype().filter(|x| matches!(x, DType::NVFP4 | DType::MXFP6 | DType::MXFP8))
 }
 
 fn check_coverage(rows: usize, segments: &[ModSegment]) -> R<()> {
