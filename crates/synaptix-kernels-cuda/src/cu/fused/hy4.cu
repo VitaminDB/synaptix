@@ -1347,13 +1347,50 @@ extern "C" __global__ void ling32_mla_rope_interleave(Hy4Args args) {
     const unsigned H = args.u[1], stride = args.u[2], col_off = args.u[3];
     if (h >= H) return;
     const int p = ((const int*)args.a[3])[t];
-    const float c = ((const float*)args.a[1])[(size_t)p * 32ull + i];
-    const float s = ((const float*)args.a[2])[(size_t)p * 32ull + i];
+    const int ap = p < 0 ? -p : p;
+    const float c = ((const float*)args.a[1])[(size_t)ap * 32ull + i];
+    float s = ((const float*)args.a[2])[(size_t)ap * 32ull + i];
+    if (p < 0) s = -s;
     __nv_bfloat16* row = (__nv_bfloat16*)args.a[0] + ((size_t)t * H + h) * stride + col_off;
     const float x0 = __bfloat162float(row[2u * i]);
     const float x1 = __bfloat162float(row[2u * i + 1u]);
     row[2u * i]      = __float2bfloat16(x0 * c - x1 * s);
     row[2u * i + 1u] = __float2bfloat16(x1 * c + x0 * s);
+}
+
+// ---- Ling32: 3D M-RoPE (video_rope layout: [H, W interleaved для 0..hw_dim, T для hw_dim..32]) ----
+// a0 x [T, H, stride] bf16; a1 cos_table [max_seq, 32] f32; a2 sin_table [max_seq, 32] f32;
+// a3 pos3 [3, T] i32 (строка 0 = T, строка 1 = H, строка 2 = W).
+// u0 T, u1 H, u2 stride, u3 col_off, u4 hw_dim (= mrope_section[1] + mrope_section[2] = 24).
+extern "C" __global__ void ling32_mla_mrope_interleave(Hy4Args args) {
+    const unsigned t = blockIdx.x;
+    const unsigned h = blockIdx.y * 8u + (threadIdx.x >> 5);
+    const unsigned i = threadIdx.x & 31u;
+    const unsigned T = args.u[0], H = args.u[1], stride = args.u[2], col_off = args.u[3], hw_dim = args.u[4];
+    if (h >= H) return;
+    const unsigned row_idx = (i < hw_dim) ? ((i & 1u) == 0u ? 1u : 2u) : 0u;
+    const int p = ((const int*)args.a[3])[(size_t)row_idx * T + t];
+    const int ap = p < 0 ? -p : p;
+    const float c = ((const float*)args.a[1])[(size_t)ap * 32ull + i];
+    float s = ((const float*)args.a[2])[(size_t)ap * 32ull + i];
+    if (p < 0) s = -s;
+    __nv_bfloat16* row = (__nv_bfloat16*)args.a[0] + ((size_t)t * H + h) * stride + col_off;
+    const float x0 = __bfloat162float(row[2u * i]);
+    const float x1 = __bfloat162float(row[2u * i + 1u]);
+    row[2u * i]      = __float2bfloat16(x0 * c - x1 * s);
+    row[2u * i + 1u] = __float2bfloat16(x1 * c + x0 * s);
+}
+
+// ---- Ling32: вставка строк эмбеддингов медиа `dst[dst_idx[n], :] = src[n, :]` (BF16) ----
+// a0 dst [T, H] bf16; a1 src [N, H] bf16; a2 dst_idx [N] u32. u0 N, u1 H.
+// Grid: (N, ceil(H/256), 1), Block: 256.
+extern "C" __global__ void ling32_splice_rows_bf16(Hy4Args args) {
+    const unsigned n = blockIdx.x;
+    const unsigned d = blockIdx.y * 256u + threadIdx.x;
+    const unsigned H = args.u[1];
+    if (d >= H) return;
+    const unsigned row = ((const unsigned*)args.a[2])[n];
+    ((__nv_bfloat16*)args.a[0])[(size_t)row * H + d] = ((const __nv_bfloat16*)args.a[1])[(size_t)n * H + d];
 }
 
 // ---- Ling32: запись [c_kv_norm (512) || k_rot (64)] в сжатый KV-кэш [CAP, 576] bf16 ----

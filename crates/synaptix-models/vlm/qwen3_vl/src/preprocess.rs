@@ -151,8 +151,13 @@ pub fn prepare_tensor(
         .and_then(|t| t.flatten_all())
         .and_then(|t| t.to_vec1::<f32>())
         .map_err(|e| PreprocessError::Shape(e.to_string()))?;
-    for v in flat.iter_mut() {
-        *v = (*v - 0.5) / 0.5;
+    let plane = nh * nw;
+    for ci in 0..3 {
+        let mean = cfg.image_mean[ci];
+        let std = cfg.image_std[ci];
+        for v in &mut flat[ci * plane..(ci + 1) * plane] {
+            *v = (*v - mean) / std;
+        }
     }
     let (patches, grid) = patchify(&flat, 3, nh, nw, cfg);
     let n = grid.patches();
@@ -477,7 +482,8 @@ pub fn prepare_video(
             for x in 0..nw {
                 let src = (y * nw + x) * 3;
                 for ci in 0..3 {
-                    chw[ci * nh * nw + y * nw + x] = (rgb[src + ci] as f32 / 255.0 - 0.5) / 0.5;
+                    chw[ci * nh * nw + y * nw + x] =
+                        (rgb[src + ci] as f32 / 255.0 - cfg.image_mean[ci]) / cfg.image_std[ci];
                 }
             }
         }
@@ -586,8 +592,13 @@ pub fn prepare_frame_groups(
             .and_then(|t| t.flatten_all())
             .and_then(|t| t.to_vec1::<f32>())
             .map_err(|e| PreprocessError::Shape(e.to_string()))?;
-        for v in flat.iter_mut() {
-            *v = (*v - 0.5) / 0.5;
+        let plane = nh * nw;
+        for ci in 0..3 {
+            let mean = cfg.image_mean[ci];
+            let std = cfg.image_std[ci];
+            for v in &mut flat[ci * plane..(ci + 1) * plane] {
+                *v = (*v - mean) / std;
+            }
         }
         chw.push(flat);
     }

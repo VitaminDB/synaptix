@@ -96,8 +96,8 @@ pub struct VisionTower {
     pos_embed: Vec<f32>,
     blocks: Vec<Block>,
     merger_norm: Norm,
-    merger_fc1: Lin,
-    merger_fc2: Lin,
+    merger_fc1: Option<Lin>,
+    merger_fc2: Option<Lin>,
     deepstack: Vec<Merger>,
     use_rope: bool,
 }
@@ -189,10 +189,19 @@ impl VisionTower {
             )?);
         }
 
+        let (merger_fc1, merger_fc2) = if config.disable_merger_proj {
+            (None, None)
+        } else {
+            (
+                Some(Lin::load(weights, &format!("{VIS}.merger.linear_fc1"), device, dtype, true)?),
+                Some(Lin::load(weights, &format!("{VIS}.merger.linear_fc2"), device, dtype, true)?),
+            )
+        };
+
         Ok(Self {
             merger_norm: Norm::load(weights, &format!("{VIS}.merger.norm"), device, dtype)?,
-            merger_fc1: Lin::load(weights, &format!("{VIS}.merger.linear_fc1"), device, dtype, true)?,
-            merger_fc2: Lin::load(weights, &format!("{VIS}.merger.linear_fc2"), device, dtype, true)?,
+            merger_fc1,
+            merger_fc2,
             config,
             device,
             dtype,
@@ -435,9 +444,14 @@ impl VisionTower {
         let x = self.merger_norm.forward(&x, eps)?;
         let x = e(x.contiguous())?;
         let merged = e(x.reshape(vec![n / cfg.merge_unit(), cfg.merged_dim()]))?;
-        let h = self.merger_fc1.forward(&merged)?;
-        let h = e(h.gelu_exact())?;
-        Ok((self.merger_fc2.forward(&h)?, taps))
+        match (&self.merger_fc1, &self.merger_fc2) {
+            (Some(fc1), Some(fc2)) => {
+                let h = fc1.forward(&merged)?;
+                let h = e(h.gelu_exact())?;
+                Ok((fc2.forward(&h)?, taps))
+            }
+            _ => Ok((merged, taps)),
+        }
     }
 }
 
@@ -631,8 +645,8 @@ mod tests {
                 weight: Tensor::zeros(vec![1], DType::F32, Device::Cpu).unwrap(),
                 bias: Tensor::zeros(vec![1], DType::F32, Device::Cpu).unwrap(),
             },
-            merger_fc1: Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None },
-            merger_fc2: Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None },
+            merger_fc1: Some(Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None }),
+            merger_fc2: Some(Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None }),
             deepstack: Vec::new(),
             use_rope: false,
         };
@@ -661,8 +675,8 @@ mod tests {
                 weight: Tensor::zeros(vec![1], DType::F32, Device::Cpu).unwrap(),
                 bias: Tensor::zeros(vec![1], DType::F32, Device::Cpu).unwrap(),
             },
-            merger_fc1: Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None },
-            merger_fc2: Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None },
+            merger_fc1: Some(Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None }),
+            merger_fc2: Some(Lin { wt: Tensor::zeros(vec![1, 1], DType::F32, Device::Cpu).unwrap(), bias: None }),
             deepstack: Vec::new(),
             use_rope: true,
         };

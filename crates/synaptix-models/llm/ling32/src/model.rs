@@ -33,9 +33,10 @@ unsafe impl Sync for GraphHandle {}
 
 struct DecodeGraph {
     graph: GraphHandle,
-    tok_buf: Tensor,    // [1] U32
-    pos_buf: Tensor,    // [1] I32
-    logits_buf: Tensor, // [1, V] F32
+    tok_buf: Tensor,      // [1] U32
+    pos_buf: Tensor,      // [1] I32 (KV-слот)
+    rope_pos_buf: Tensor, // [1] I32 (RoPE-позиция = pos + mrope_delta)
+    logits_buf: Tensor,   // [1, V] F32
     stamp: u64,
 }
 
@@ -63,6 +64,8 @@ pub struct ModelCache {
     pub layers: Vec<LayerState>,
     pub max_seq: usize,
     pub ids: Vec<u32>,
+    /// Сдвиг 1D RoPE при декоде после мультимодального префилла (`max_t + 1 - prompt_len`).
+    pub mrope_delta: i32,
     split_m: Tensor, // [NH, MLA_SPLIT_K] F32
     split_l: Tensor, // [NH, MLA_SPLIT_K] F32
     split_o: Tensor, // [NH, MLA_SPLIT_K, 512] F32
@@ -100,6 +103,7 @@ impl ModelCache {
             layers,
             max_seq,
             ids: Vec::new(),
+            mrope_delta: 0,
             split_m,
             split_l,
             split_o,
@@ -134,6 +138,7 @@ impl ModelCache {
     pub fn reset(&mut self) -> R<()> {
         let dev = self.split_m.device();
         self.ids.clear();
+        self.mrope_delta = 0;
         self.decode_graph = None;
         self.warm_steps = 0;
         self.graph_failed = false;
@@ -685,25 +690,68 @@ impl Ling32Model {
                 cache.max_seq
             )));
         }
+        let delta = cache.mrope_delta;
         let logits = if t == 1 && self.device.is_cuda() && !cache.graph_failed {
-            if let Some(lg) = self.forward_decode_graphed(ids[0], pos0 as i32, cache)? {
+            if let Some(lg) = self.forward_decode_graphed(ids[0], pos0 as i32, pos0 as i32 + delta, cache)? {
                 lg
             } else {
                 let ids_t = Tensor::from_slice(ids, &[1], self.device).map_err(fe)?;
                 let pos_t = Tensor::from_slice(&[pos0 as i32], &[1], self.device).map_err(fe)?;
-                self.forward_core(&ids_t, &pos_t, 1, cache)?
+                let rope_t = Tensor::from_slice(&[pos0 as i32 + delta], &[1], self.device).map_err(fe)?;
+                self.forward_core(&ids_t, &pos_t, &rope_t, false, None, 1, cache)?
             }
         } else {
             let ids_t = Tensor::from_slice(ids, &[t], self.device).map_err(fe)?;
             let pos_v: Vec<i32> = (pos0..pos0 + t).map(|p| p as i32).collect();
+            let rope_v: Vec<i32> = (pos0..pos0 + t).map(|p| p as i32 + delta).collect();
             let pos_t = Tensor::from_slice(&pos_v, &[t], self.device).map_err(fe)?;
-            self.forward_core(&ids_t, &pos_t, t, cache)?
+            let rope_t = Tensor::from_slice(&rope_v, &[t], self.device).map_err(fe)?;
+            self.forward_core(&ids_t, &pos_t, &rope_t, false, None, t, cache)?
         };
         cache.ids.extend_from_slice(ids);
         Ok(logits)
     }
 
-    fn forward_decode_graphed(&self, tok: u32, pos: i32, cache: &mut ModelCache) -> R<Option<Tensor>> {
+    /// Мультимодальный префилл чанка `ids` с 3D M-RoPE (`pos3: [3 * T]` i32) и вставкой
+    /// визуальных эмбеддингов `vis_splice = Some((vis [N, H] BF16, dst_idx [N] U32))`.
+    pub fn forward_media(
+        &self,
+        ids: &[u32],
+        pos3: &[i32],
+        vis_splice: Option<(&Tensor, &Tensor)>,
+        cache: &mut ModelCache,
+    ) -> R<Tensor> {
+        let t = ids.len();
+        let pos0 = cache.seq_len();
+        if pos0 + t > cache.max_seq {
+            return Err(ModelError::Forward(format!(
+                "контекст переполнен: pos={pos0} + {t} > max_seq={}",
+                cache.max_seq
+            )));
+        }
+        if pos3.len() != 3 * t {
+            return Err(ModelError::Forward(format!(
+                "forward_media: ожидалось pos3 длиной {}, получено {}",
+                3 * t,
+                pos3.len()
+            )));
+        }
+        let ids_t = Tensor::from_slice(ids, &[t], self.device).map_err(fe)?;
+        let pos_v: Vec<i32> = (pos0..pos0 + t).map(|p| p as i32).collect();
+        let pos_t = Tensor::from_slice(&pos_v, &[t], self.device).map_err(fe)?;
+        let pos3_t = Tensor::from_slice(pos3, &[3, t], self.device).map_err(fe)?;
+        let logits = self.forward_core(&ids_t, &pos_t, &pos3_t, true, vis_splice, t, cache)?;
+        cache.ids.extend_from_slice(ids);
+        Ok(logits)
+    }
+
+    fn forward_decode_graphed(
+        &self,
+        tok: u32,
+        pos: i32,
+        rope_pos: i32,
+        cache: &mut ModelCache,
+    ) -> R<Option<Tensor>> {
         let Device::Cuda(ord) = self.device else { return Ok(None) };
         let stamp = self.graph_stamp();
 
@@ -711,6 +759,7 @@ impl Ling32Model {
             if dg.stamp == stamp {
                 upload_u32_fixed(&dg.tok_buf, tok)?;
                 upload_i32_fixed(&dg.pos_buf, pos)?;
+                upload_i32_fixed(&dg.rope_pos_buf, rope_pos)?;
                 dg.graph.0.launch().map_err(|e| ModelError::Forward(format!("ling32 graph launch: {e:?}")))?;
                 cache.graph_launches += 1;
                 return Ok(Some(dg.logits_buf.clone()));
@@ -729,6 +778,7 @@ impl Ling32Model {
 
         let tok_buf = Tensor::from_slice(&[tok], &[1], self.device).map_err(fe)?;
         let pos_buf = Tensor::from_slice(&[pos], &[1], self.device).map_err(fe)?;
+        let rope_pos_buf = Tensor::from_slice(&[rope_pos], &[1], self.device).map_err(fe)?;
         let logits_buf = kern::empty(vec![1, self.config.text.vocab_size], DType::F32, self.device)?;
         let stream = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
         stream.synchronize().map_err(|e| ModelError::Forward(format!("ling32 pre-capture sync: {e:?}")))?;
@@ -736,7 +786,9 @@ impl Ling32Model {
         let mut capture_err: Option<ModelError> = None;
         let mut cap = synaptix_infer::graph_capture::GraphCapturer::new(0);
         let cap_res = cap.capture_with(&stream, |_| {
-            let out = self.forward_core(&tok_buf, &pos_buf, 1, cache).and_then(|lg| copy_d2d(&logits_buf, &lg));
+            let out = self
+                .forward_core(&tok_buf, &pos_buf, &rope_pos_buf, false, None, 1, cache)
+                .and_then(|lg| copy_d2d(&logits_buf, &lg));
             if let Err(e) = out {
                 let msg = e.to_string();
                 capture_err = Some(e);
@@ -752,6 +804,7 @@ impl Ling32Model {
                     graph: GraphHandle(g),
                     tok_buf,
                     pos_buf,
+                    rope_pos_buf,
                     logits_buf: logits_buf.clone(),
                     stamp,
                 });
@@ -770,8 +823,21 @@ impl Ling32Model {
         }
     }
 
-    fn forward_core(&self, ids_t: &Tensor, pos_t: &Tensor, t: usize, cache: &ModelCache) -> R<Tensor> {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_core(
+        &self,
+        ids_t: &Tensor,
+        pos_t: &Tensor,
+        rope_pos_t: &Tensor,
+        mrope: bool,
+        vis_splice: Option<(&Tensor, &Tensor)>,
+        t: usize,
+        cache: &ModelCache,
+    ) -> R<Tensor> {
         let mut x = kern::gather_u16(&self.embed, ids_t)?; // [T, H] BF16
+        if let Some((vis, dst_idx)) = vis_splice {
+            kern::splice_rows_bf16(&x, vis, dst_idx)?;
+        }
         let cfg = &self.config.text;
         let nh = cfg.num_attention_heads;
         let hd = cfg.head_dim;
@@ -809,12 +875,22 @@ impl Ling32Model {
                 (AttnBlock::Mla(mla), LayerState::Mla { kv }) => {
                     let q_raw = mla.q_proj.forward(&hn).map_err(fe)?
                         .reshape(vec![t, nh, qk_hd]).map_err(fe)?;
-                    // In-place pair-interleaved RoPE на q_rot ([.., 128..192])
-                    kern::mla_rope_interleave(&q_raw, &self.cos_table, &self.sin_table, pos_t, t, nh, qk_hd, nope)?;
+                    // In-place pair-interleaved RoPE / 3D M-RoPE на q_rot ([.., 128..192])
+                    if mrope {
+                        let hw = self.config.mrope_hw_dim();
+                        kern::mla_mrope_interleave(&q_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, nh, qk_hd, nope, hw)?;
+                    } else {
+                        kern::mla_rope_interleave(&q_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, nh, qk_hd, nope)?;
+                    }
 
                     let ckv_raw = mla.kv_a_proj.forward(&hn).map_err(fe)?; // [T, 576]
-                    // In-place pair-interleaved RoPE на k_rot ([.., 512..576])
-                    kern::mla_rope_interleave(&ckv_raw, &self.cos_table, &self.sin_table, pos_t, t, 1, lora + cfg.qk_rope_head_dim, lora)?;
+                    // In-place pair-interleaved RoPE / 3D M-RoPE на k_rot ([.., 512..576])
+                    if mrope {
+                        let hw = self.config.mrope_hw_dim();
+                        kern::mla_mrope_interleave(&ckv_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, 1, lora + cfg.qk_rope_head_dim, lora, hw)?;
+                    } else {
+                        kern::mla_rope_interleave(&ckv_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, 1, lora + cfg.qk_rope_head_dim, lora)?;
+                    }
                     let c_kv = ckv_raw.narrow(1, 0, lora).map_err(fe)?.contiguous().map_err(fe)?;
                     let c_kv_norm = rms_norm(&c_kv, &mla.kv_a_norm, eps).map_err(fe)?;
                     kern::mla_kv_put(&c_kv_norm, &ckv_raw, kv, pos_t)?;

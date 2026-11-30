@@ -235,8 +235,18 @@ pub fn config_supports_media(path: &Path) -> bool {
         Ok(LlmArch::Hy4Flash) => image_token && vision_config,
         Ok(LlmArch::Hybrid) => image_token && bundle_has_vision_hybrid(path),
         Ok(LlmArch::Qwen4Exp) => image_token && bundle_has_vision_qwen4(path),
+        Ok(LlmArch::Ling32) => image_token && bundle_has_vision_ling32(path),
         _ => false,
     }
+}
+
+#[cfg(feature = "engine")]
+fn bundle_has_vision_ling32(path: &Path) -> bool {
+    synaptix_llm_ling32::Ling32Pipeline::bundle_has_vision(path)
+}
+#[cfg(not(feature = "engine"))]
+fn bundle_has_vision_ling32(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(feature = "engine")]

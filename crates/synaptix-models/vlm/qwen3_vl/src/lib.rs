@@ -6,7 +6,7 @@ pub mod pipeline;
 pub mod presentation;
 pub mod text_model;
 
-pub use config::{ConfigError, VisionConfig};
+pub use config::{ConfigError, VisionConfig, CLIP_IMAGE_MEAN, CLIP_IMAGE_STD};
 pub use loader::{bundle_has_vision, load_from_bundle, BundleVisionWeights};
 pub use model::{VisionError, VisionTower, VisionWeights};
 pub use preprocess::{

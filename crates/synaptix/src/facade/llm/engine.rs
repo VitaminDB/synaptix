@@ -21,7 +21,7 @@ use synaptix_llm_llama::pipeline::LlamaPipeline;
 use synaptix_llm_lfm3::pipeline::Lfm3Pipeline;
 use synaptix_llm_inkling2::{Inkling2Pipeline, Inkling2Session};
 use synaptix_llm_gpt_oss::{GptOssPipeline, GptOssSession};
-use synaptix_llm_ling32::{Ling32Pipeline, Ling32Session};
+use synaptix_llm_ling32::{Ling32MediaInput, Ling32Pipeline, Ling32Session};
 use synaptix_llm_hy_v4_flash::{Hy4Pipeline, Hy4Session};
 use synaptix_llm_muse_glimmer::pipeline::MusePipeline;
 use synaptix_llm_muse_glimmer::DFlashCache;
@@ -775,16 +775,22 @@ impl LlmPipeline {
                     .map(|_| ())
                     .map_err(|e| LlmError(e.to_string()))
             }
+            LlmPipeline::Ling32(p) => {
+                let inputs = ling32_media_inputs(p, media)?;
+                p.generate_media_streaming(prompt_ids, &inputs, &cfg, sink)
+                    .map(|_| ())
+                    .map_err(|e| LlmError(e.to_string()))
+            }
             _ => Err(LlmError("архитектура не принимает медиа-вход".into())),
         }
     }
 
     /// Блок-заполнитель картинки в тексте промпта. Спецтокены у архитектур
     /// свои: Muse Glimmer — `<|image_start|><|patch|>…<|image_end|>`,
-    /// Qwen-гибрид и Qwen4Exp — `<|vision_start|><|image_pad|>…<|vision_end|>`.
+    /// Qwen-гибрид, Qwen4Exp и Ling32 — `<|vision_start|><|image_pad|>…<|vision_end|>`.
     fn image_block(&self, tokens: usize) -> String {
         match self {
-            LlmPipeline::Hybrid(_) | LlmPipeline::Qwen4Exp(_) => format!(
+            LlmPipeline::Hybrid(_) | LlmPipeline::Qwen4Exp(_) | LlmPipeline::Ling32(_) => format!(
                 "{QWEN_VISION_START_TOKEN}{}{QWEN_VISION_END_TOKEN}",
                 QWEN_IMAGE_PAD_TOKEN.repeat(tokens)
             ),
@@ -2452,6 +2458,10 @@ impl Llm {
                 }
                 LlmPipeline::Inkling2(p) => p.config.vision.is_some(),
                 LlmPipeline::Hy4(p) => p.has_vision_weights(),
+                LlmPipeline::Ling32(p) => {
+                    p.config().image_token_id.is_some()
+                        && Ling32Pipeline::bundle_has_vision(&self.model_path)
+                }
                 _ => false,
             },
             Err(_) => false,
@@ -2468,6 +2478,7 @@ impl Llm {
                 LlmPipeline::Gemma4(g) => g.has_vision(),
                 LlmPipeline::Inkling2(p) => p.has_vision(),
                 LlmPipeline::Hy4(p) => p.has_vision(),
+                LlmPipeline::Ling32(p) => p.has_vision(),
                 _ => false,
             },
             Err(_) => false,
@@ -2511,6 +2522,13 @@ impl Llm {
                 .map_err(|e| LlmError(format!("vision load: {e}"))),
             LlmPipeline::Inkling2(p) => p.load_vision().map_err(|e| LlmError(format!("vision load: {e}"))),
             LlmPipeline::Hy4(p) => p.load_vision().map_err(|e| LlmError(format!("vision load: {e}"))),
+            LlmPipeline::Ling32(p) => {
+                if p.has_vision() {
+                    return Ok(true);
+                }
+                p.load_vision(&self.model_path, self.compute_dtype)
+                    .map_err(|e| LlmError(format!("vision load: {e}")))
+            }
             _ => Ok(false),
         }
     }
@@ -2538,6 +2556,7 @@ impl Llm {
                 LlmPipeline::Gemma4(g) => g.release_vision(),
                 LlmPipeline::Inkling2(p) => p.release_vision(),
                 LlmPipeline::Hy4(p) => p.release_vision(),
+                LlmPipeline::Ling32(p) => p.release_vision(),
                 _ => {}
             }
         }
@@ -2631,6 +2650,13 @@ impl Llm {
             LlmPipeline::Hy4(p) => p
                 .encode_image(path, max_tokens)
                 .map_err(|e| LlmError(format!("image encode: {e}")))?,
+            LlmPipeline::Ling32(p) => {
+                let limits = p
+                    .image_limits(max_tokens)
+                    .map_err(|e| LlmError(format!("image encode: {e}")))?;
+                p.encode_image(path, limits)
+                    .map_err(|e| LlmError(format!("image encode: {e}")))?
+            }
             _ => return Err(LlmError("архитектура не принимает картинки".into())),
         };
         let tokens = embeds.dims()[0];
@@ -2695,6 +2721,12 @@ impl Llm {
             }
             LlmPipeline::Qwen4Exp(q) => {
                 let (embeds, info) = q
+                    .encode_video_with_info(path)
+                    .map_err(|e| LlmError(format!("video encode: {e}")))?;
+                (embeds, info.prompt_block(), info.grid_hw, info.groups)
+            }
+            LlmPipeline::Ling32(p) => {
+                let (embeds, info) = p
                     .encode_video_with_info(path)
                     .map_err(|e| LlmError(format!("video encode: {e}")))?;
                 (embeds, info.prompt_block(), info.grid_hw, info.groups)
@@ -3778,6 +3810,16 @@ impl<'a> LlmGeneration<'a> {
                     .map_err(|e| LlmError(e.to_string()))?;
                 Ok(reuse)
             }
+            LlmPipeline::Ling32(p) => {
+                let SessionKind::Ling32(s) = &mut session.kind else {
+                    return Err(LlmError("префикс-KV: сессия от другой модели".into()));
+                };
+                let inputs = ling32_media_inputs(p, media)?;
+                let (_, _, reuse) = p
+                    .generate_cached_media_streaming(s, prompt_ids, &inputs, &cfg, &mut sink)
+                    .map_err(|e| LlmError(e.to_string()))?;
+                Ok(reuse)
+            }
             LlmPipeline::Hybrid(p) => {
                 if !matches!(session.kind, SessionKind::Hybrid { .. }) {
                     return Err(LlmError("префикс-KV: сессия от другой модели".into()));
@@ -4148,6 +4190,31 @@ fn qwen4_media_inputs(
             })
             .collect();
         inputs.push(Qwen4MediaInput { pad, embeds, grids });
+    }
+    Ok(inputs)
+}
+
+/// Медиа-входы Ling-3.2-Air: склеенные эмбеддинги по модальности и сетка `(h, w)`
+/// каждого блока (картинки или группы кадров видео) для 3D M-RoPE.
+fn ling32_media_inputs(
+    p: &Ling32Pipeline,
+    media: &[&MediaEmbedding],
+) -> Result<Vec<Ling32MediaInput>, LlmError> {
+    let mut inputs: Vec<Ling32MediaInput> = Vec::new();
+    for (kind, pad) in [
+        (MediaKind::Image, p.config().image_token_id),
+        (MediaKind::Video, p.config().video_token_id),
+    ] {
+        let Some(embeds) = concat_media(media, kind)? else { continue };
+        let pad = pad.ok_or_else(|| {
+            LlmError(format!("config.json без id заполнителя для {kind:?}"))
+        })?;
+        let grids: Vec<(usize, usize)> = media
+            .iter()
+            .filter(|m| m.kind == kind)
+            .flat_map(|m| std::iter::repeat_n(m.grid_hw, m.blocks))
+            .collect();
+        inputs.push(Ling32MediaInput { pad, embeds, grids });
     }
     Ok(inputs)
 }

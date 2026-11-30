@@ -1,5 +1,17 @@
 use serde::Deserialize;
 
+pub const DEFAULT_IMAGE_MEAN: [f32; 3] = [0.5, 0.5, 0.5];
+pub const DEFAULT_IMAGE_STD: [f32; 3] = [0.5, 0.5, 0.5];
+pub const CLIP_IMAGE_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+pub const CLIP_IMAGE_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+
+fn default_image_mean() -> [f32; 3] {
+    DEFAULT_IMAGE_MEAN
+}
+fn default_image_std() -> [f32; 3] {
+    DEFAULT_IMAGE_STD
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct VisionConfig {
@@ -15,6 +27,14 @@ pub struct VisionConfig {
     pub num_position_embeddings: usize,
     pub layer_norm_eps: f32,
     pub deepstack_visual_indexes: Vec<usize>,
+    /// Если `true` (Ling-3.2-Air), `merger` содержит только `norm` без `linear_fc1`/`linear_fc2`,
+    /// а башня отдаёт `[N_merged, hidden_size * merge_unit]` напрямую внешнему проектору.
+    pub disable_merger_proj: bool,
+    /// Поканальная нормализация RGB `(x - mean[c]) / std[c]`. По умолчанию `[0.5; 3]`.
+    #[serde(default = "default_image_mean")]
+    pub image_mean: [f32; 3],
+    #[serde(default = "default_image_std")]
+    pub image_std: [f32; 3],
 }
 
 impl Default for VisionConfig {
@@ -32,6 +52,9 @@ impl Default for VisionConfig {
             num_position_embeddings: 2304,
             layer_norm_eps: 1e-6,
             deepstack_visual_indexes: Vec::new(),
+            disable_merger_proj: false,
+            image_mean: DEFAULT_IMAGE_MEAN,
+            image_std: DEFAULT_IMAGE_STD,
         }
     }
 }

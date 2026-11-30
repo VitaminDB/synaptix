@@ -200,6 +200,50 @@ pub fn mla_rope_interleave(
     launch(dev, "ling32_mla_rope_interleave", &a, (t as u32, (h as u32).div_ceil(8), 1), 256)
 }
 
+/// In-place pair-interleaved 3D M-RoPE (video_rope layout) по `pos3 [3, T]` i32.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_mrope_interleave(
+    x: &Tensor,
+    cos_table: &Tensor,
+    sin_table: &Tensor,
+    pos3: &Tensor,
+    t: usize,
+    h: usize,
+    stride: usize,
+    col_off: usize,
+    hw_dim: usize,
+) -> R<()> {
+    let dev = x.device();
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(x)?;
+    a.a[1] = addr(cos_table)?;
+    a.a[2] = addr(sin_table)?;
+    a.a[3] = addr(pos3)?;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = stride as u32;
+    a.u[3] = col_off as u32;
+    a.u[4] = hw_dim as u32;
+    launch(dev, "ling32_mla_mrope_interleave", &a, (t as u32, (h as u32).div_ceil(8), 1), 256)
+}
+
+/// Вставка строк эмбеддингов медиа: `dst[dst_idx[n], :] = src[n, :]` (BF16).
+pub fn splice_rows_bf16(dst: &Tensor, src: &Tensor, dst_idx: &Tensor) -> R<()> {
+    let n = src.dims()[0];
+    if n == 0 {
+        return Ok(());
+    }
+    let h = dst.dims()[1];
+    let dev = dst.device();
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(dst)?;
+    a.a[1] = addr(src)?;
+    a.a[2] = addr(dst_idx)?;
+    a.u[0] = n as u32;
+    a.u[1] = h as u32;
+    launch(dev, "ling32_splice_rows_bf16", &a, (n as u32, (h as u32).div_ceil(256), 1), 256)
+}
+
 /// Запись `[c_kv_norm (512) || k_rot (64)]` в сжатый KV-кэш `[CAP, 576]` BF16.
 pub fn mla_kv_put(c_kv_norm: &Tensor, compressed_kv: &Tensor, kv_cache: &Tensor, pos: &Tensor) -> R<()> {
     let t = c_kv_norm.dims()[0];

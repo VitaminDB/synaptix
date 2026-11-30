@@ -34,6 +34,8 @@ pub struct Ling32TextConfig {
     pub rope_theta: f64,
     #[serde(default = "default_true")]
     pub rope_interleave: bool,
+    #[serde(default = "default_mrope_section")]
+    pub mrope_section: Vec<usize>,
     #[serde(default)]
     pub gated_attention_proj_granularity_type: Option<String>,
 
@@ -98,18 +100,37 @@ fn default_topk_group() -> usize { 4 }
 fn default_moe_inter() -> usize { 768 }
 fn default_shared_n() -> usize { 1 }
 fn default_routed_scale() -> f32 { 2.5 }
+fn default_mrope_section() -> Vec<usize> { vec![8, 12, 12] }
 
 #[derive(Debug, Clone, Deserialize)]
 struct RootConfig {
     text_config: Ling32TextConfig,
     #[serde(default)]
     eos_token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    image_token_id: Option<u32>,
+    #[serde(default)]
+    video_token_id: Option<u32>,
+    #[serde(default)]
+    vision_start_token_id: Option<u32>,
+    #[serde(default)]
+    vision_end_token_id: Option<u32>,
+    #[serde(default)]
+    video_start_token_id: Option<u32>,
+    #[serde(default)]
+    video_end_token_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Ling32Config {
     pub text: Ling32TextConfig,
     pub eos_ids: Vec<u32>,
+    pub image_token_id: Option<u32>,
+    pub video_token_id: Option<u32>,
+    pub vision_start_token_id: Option<u32>,
+    pub vision_end_token_id: Option<u32>,
+    pub video_start_token_id: Option<u32>,
+    pub video_end_token_id: Option<u32>,
 }
 
 impl Ling32Config {
@@ -142,7 +163,25 @@ impl Ling32Config {
                 eos.push(id);
             }
         }
-        Ok(Self { text: root.text_config, eos_ids: eos })
+        Ok(Self {
+            text: root.text_config,
+            eos_ids: eos,
+            image_token_id: root.image_token_id,
+            video_token_id: root.video_token_id,
+            vision_start_token_id: root.vision_start_token_id,
+            vision_end_token_id: root.vision_end_token_id,
+            video_start_token_id: root.video_start_token_id,
+            video_end_token_id: root.video_end_token_id,
+        })
+    }
+
+    /// Число H+W пар в 3D M-RoPE (`mrope_section[1] + mrope_section[2]`, по умолчанию 24).
+    pub fn mrope_hw_dim(&self) -> usize {
+        if self.text.mrope_section.len() >= 3 {
+            self.text.mrope_section[1] + self.text.mrope_section[2]
+        } else {
+            24
+        }
     }
 
     /// Является ли слой `l` полным MLA-вниманием (иначе — линейный KDA).

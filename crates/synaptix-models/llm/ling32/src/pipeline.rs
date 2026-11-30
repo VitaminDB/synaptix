@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use synaptix_core::device::Device;
+use synaptix_core::dtype::DType;
 use synaptix_core::grad::no_grad;
+use synaptix_core::tensor::Tensor;
 use synaptix_llm_common::expert_mirror as em;
 use synaptix_llm_common::generate::{
     eos_set, GenerationConfig, GenerationStats, StreamSink, TokenSampler, INTERRUPTED,
@@ -22,6 +24,10 @@ use synaptix_tokenizer::Tokenizer;
 use crate::config::Ling32Config;
 use crate::loader::{Ling32Weights, LoadError};
 use crate::model::{KdaSnapshot, Ling32Model, ModelCache};
+use crate::vision::{
+    collect_chunk_splice, compute_mrope_positions, slice_pos3, Ling32MediaInput, Ling32VideoInfo,
+    Ling32Vision,
+};
 
 const PREFILL_CHUNK: usize = 8192;
 const VRAM_RESERVE_BYTES: usize = 3200 << 20;
@@ -117,6 +123,7 @@ pub struct Ling32Pipeline {
     pub chat_template: Option<String>,
     pub max_seq: usize,
     placement: Option<PlacementProbe>,
+    vision: Option<Ling32Vision>,
 }
 
 impl Ling32Pipeline {
@@ -194,7 +201,71 @@ impl Ling32Pipeline {
         if let Some(m) = model.host_mirror() {
             m.resume();
         }
-        Ok(Self { model, tokenizer, chat_template, max_seq, placement })
+        Ok(Self { model, tokenizer, chat_template, max_seq, placement, vision: None })
+    }
+
+    /// Есть ли в `.syn`-бандле веса vision-башни (`model.visual.*`).
+    pub fn bundle_has_vision(path: impl AsRef<Path>) -> bool {
+        synaptix_vlm_qwen3::bundle_has_vision(path)
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn load_vision(&mut self, path: impl AsRef<Path>, dtype: DType) -> Result<bool, PipelineError> {
+        if self.vision.is_some() {
+            return Ok(true);
+        }
+        if !Self::bundle_has_vision(path.as_ref()) {
+            return Ok(false);
+        }
+        let v = Ling32Vision::load_from_bundle(path, self.model.device, dtype)?;
+        self.vision = Some(v);
+        Ok(true)
+    }
+
+    pub fn release_vision(&mut self) {
+        self.vision = None;
+    }
+
+    pub fn image_limits(&self, max_tokens: Option<usize>) -> Result<synaptix_vlm_qwen3::PreprocessLimits, PipelineError> {
+        let v = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| PipelineError::Load("vision-башня Ling-3.2-Air не загружена".into()))?;
+        Ok(v.image_limits(max_tokens))
+    }
+
+    pub fn encode_image(
+        &self,
+        path: impl AsRef<Path>,
+        limits: synaptix_vlm_qwen3::PreprocessLimits,
+    ) -> Result<(Tensor, (usize, usize)), PipelineError> {
+        let v = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| PipelineError::Load("vision-башня Ling-3.2-Air не загружена".into()))?;
+        Ok(v.encode_image(path, limits)?)
+    }
+
+    pub fn encode_video_with_info(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<(Tensor, Ling32VideoInfo), PipelineError> {
+        self.encode_video_limited(path, synaptix_vlm_qwen3::VideoLimits::default())
+    }
+
+    pub fn encode_video_limited(
+        &self,
+        path: impl AsRef<Path>,
+        limits: synaptix_vlm_qwen3::VideoLimits,
+    ) -> Result<(Tensor, Ling32VideoInfo), PipelineError> {
+        let v = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| PipelineError::Load("vision-башня Ling-3.2-Air не загружена".into()))?;
+        Ok(v.encode_video_limited(path, limits)?)
     }
 
     pub fn placement_probe(&self) -> Option<PlacementProbe> {
@@ -347,6 +418,135 @@ impl Ling32Pipeline {
         let need = (prompt_ids.len() + cfg.max_new_tokens + 1).min(self.max_seq);
         let mut session = self.new_session(need)?;
         let (toks, stats, _) = self.generate_cached_streaming(&mut session, prompt_ids, cfg, sink)?;
+        Ok((toks, stats))
+    }
+
+    /// Мультимодальная генерация с префикс-кэшем сессии (картинки и/или видео).
+    /// Префилл идёт с 3D M-RoPE (`get_rope_index`) и вставкой визуальных эмбеддингов,
+    /// декод — тем же быстрым графовым путём со сдвигом `mrope_delta`.
+    pub fn generate_cached_media_streaming(
+        &self,
+        session: &mut Ling32Session,
+        prompt_ids: &[u32],
+        media: &[Ling32MediaInput],
+        cfg: &GenerationConfig,
+        sink: &mut dyn StreamSink,
+    ) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
+        if media.is_empty() {
+            return self.generate_cached_streaming(session, prompt_ids, cfg, sink);
+        }
+        if session.parked {
+            session.unpark_to(self.model.device)?;
+        }
+        let need = prompt_ids.len() + cfg.max_new_tokens + 1;
+        if need > session.cache.max_seq {
+            self.grow_session(session, need)?;
+        }
+        // На мультимодальном ходе начинаем с чистого состояния кэша, чтобы
+        // гарантировать точное совпадение 3D M-RoPE и визуальных вставок.
+        session.cache.reset()?;
+        session.snap = None;
+
+        let (pos3_full, mrope_delta) =
+            compute_mrope_positions(prompt_ids, media, &self.model.config)?;
+        session.cache.mrope_delta = mrope_delta;
+
+        let snap_at = session
+            .resume_at
+            .filter(|&a| a > 0 && a <= prompt_ids.len())
+            .unwrap_or_else(|| prompt_ids.len().saturating_sub(16));
+
+        let t_start = Instant::now();
+        let mut last_logits = None;
+        let mut cursors = vec![0usize; media.len()];
+        let mut off = 0usize;
+        while off < prompt_ids.len() {
+            if sink.interrupted() {
+                return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
+            }
+            let mut end = (off + PREFILL_CHUNK).min(prompt_ids.len());
+            if snap_at > off && end > snap_at {
+                end = snap_at;
+            }
+            let chunk_ids = &prompt_ids[off..end];
+            let chunk_pos3 = slice_pos3(&pos3_full, prompt_ids.len(), off, end);
+            let splice = collect_chunk_splice(chunk_ids, media, &mut cursors, self.model.device)?;
+            let splice_ref = splice.as_ref().map(|(v, i)| (v, i));
+            let lg = no_grad(|| {
+                self.model
+                    .forward_media(chunk_ids, &chunk_pos3, splice_ref, &mut session.cache)
+            })?;
+            last_logits = Some(lg);
+            off = end;
+            if off == snap_at && snap_at > 0 {
+                session.snap = Some(session.cache.save_kda_snapshot()?);
+            }
+        }
+        let t_prefill = t_start.elapsed();
+
+        let Some(mut logits) = last_logits else {
+            return Ok((
+                Vec::new(),
+                GenerationStats {
+                    prompt_tokens: prompt_ids.len(),
+                    new_tokens: 0,
+                    prefill_ms: t_prefill.as_millis(),
+                    decode_ms: 0,
+                },
+                0,
+            ));
+        };
+
+        let mut eos = eos_set(cfg);
+        for &id in &self.model.config.eos_ids {
+            eos.insert(id);
+        }
+        let mut sampler = TokenSampler::new(cfg, prompt_ids);
+        let mut generated = Vec::new();
+        let v = self.model.config.text.vocab_size;
+        let t_dec = Instant::now();
+
+        for step in 0..cfg.max_new_tokens {
+            if sink.interrupted() {
+                break;
+            }
+            let l1d = logits.reshape(vec![v]).map_err(|e| ModelError::Forward(e.to_string()))?;
+            let tok = sampler.sample(&l1d)?;
+            generated.push(tok);
+            if !sink.on_token(tok) {
+                break;
+            }
+            if eos.contains(&tok) {
+                break;
+            }
+            if step + 1 < cfg.max_new_tokens && session.cache.seq_len() < session.cache.max_seq {
+                logits = no_grad(|| self.model.forward(&[tok], &mut session.cache))?;
+            }
+        }
+        let t_decode = t_dec.elapsed();
+        Ok((
+            generated.clone(),
+            GenerationStats {
+                prompt_tokens: prompt_ids.len(),
+                new_tokens: generated.len(),
+                prefill_ms: t_prefill.as_millis(),
+                decode_ms: t_decode.as_millis(),
+            },
+            0,
+        ))
+    }
+
+    pub fn generate_media_streaming(
+        &self,
+        prompt_ids: &[u32],
+        media: &[Ling32MediaInput],
+        cfg: &GenerationConfig,
+        sink: &mut dyn StreamSink,
+    ) -> Result<(Vec<u32>, GenerationStats), PipelineError> {
+        let need = (prompt_ids.len() + cfg.max_new_tokens + 1).min(self.max_seq);
+        let mut session = self.new_session(need)?;
+        let (toks, stats, _) =
+            self.generate_cached_media_streaming(&mut session, prompt_ids, media, cfg, sink)?;
         Ok((toks, stats))
     }
 
