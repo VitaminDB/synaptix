@@ -23,7 +23,7 @@ use crate::loader::{Ling32Weights, LoadError};
 use crate::model::{Ling32Model, ModelCache};
 
 const PREFILL_CHUNK: usize = 8192;
-const VRAM_RESERVE_BYTES: usize = 4 << 30;
+const VRAM_RESERVE_BYTES: usize = 2200 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
@@ -125,28 +125,12 @@ impl Ling32Pipeline {
         };
         let expert_source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(stacks.clone()));
 
-        // Автоподбор VRAM-слотов на MoE-слой (~3.32 МБ на NVFP4-эксперта × 40 слоёв)
         let n_moe = w.config.text.num_hidden_layers.saturating_sub(w.config.text.first_k_dense_replace);
-        let (zc_slots, zc_pool) = if host_mirror.is_some() {
-            let free = match device {
-                Device::Cuda(ord) => synaptix_core::device::cuda::mem_info(ord)
-                    .map(|(f, _)| f)
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            let dense_est: usize = 7 << 30;
-            let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
-            let avail = free.saturating_sub(dense_est + kv_est + VRAM_RESERVE_BYTES);
-            let expert_bytes: usize = 3_400_000;
-            let per_layer = (avail / (n_moe.max(1) * expert_bytes)).clamp(16, w.config.text.num_experts);
-            eprintln!("[ling32] VRAM-слотов на MoE-слой: {per_layer}/{} (свободно {:.1} ГБ)", w.config.text.num_experts, free as f64 / 1e9);
+        let zc_pool = host_mirror.is_some().then(|| {
             let pool = ZcPool::new(device);
             pool.set_min_slots(8);
-            pool.set_slots_per_layer(per_layer);
-            (per_layer, Some(pool))
-        } else {
-            (0, None)
-        };
+            pool
+        });
 
         let placement = (n_moe > 0 && w.config.text.num_experts > 0).then(|| {
             PlacementProbe::for_zc(
@@ -158,7 +142,30 @@ impl Ling32Pipeline {
             )
         });
 
-        let model = Ling32Model::load(&w, device, max_seq, zc_slots, expert_source, zc_pool, host_mirror)?;
+        // Сначала загружаем плотные веса, чтобы измерить точную свободную VRAM без гаданий
+        let model = Ling32Model::load(&w, device, max_seq, 0, expert_source, zc_pool.clone(), host_mirror)?;
+
+        if let Some(pool) = &zc_pool {
+            let free = match device {
+                Device::Cuda(ord) => synaptix_core::device::cuda::mem_info(ord)
+                    .map(|(f, _)| f)
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
+            let avail = free.saturating_sub(kv_est + VRAM_RESERVE_BYTES);
+            let total_experts = (n_moe * w.config.text.num_experts).max(1);
+            let expert_bytes = (experts_bytes as usize / total_experts).max(1);
+            let per_layer = (avail / (n_moe.max(1) * expert_bytes)).clamp(16, w.config.text.num_experts);
+            eprintln!(
+                "[ling32] VRAM-слотов на MoE-слой: {per_layer}/{} (свободно после плотных весов {:.1} ГБ, эксперт {:.2} МБ)",
+                w.config.text.num_experts,
+                free as f64 / 1e9,
+                expert_bytes as f64 / (1024.0 * 1024.0),
+            );
+            pool.set_slots_per_layer(per_layer);
+        }
+
         if let Some(m) = model.host_mirror() {
             m.resume();
         }

@@ -494,7 +494,8 @@ impl Ling32Model {
     }
 
     fn graph_stamp(&self) -> u64 {
-        (self.zc_active_layers() as u64) << 16 | (self.zc_slots as u64)
+        let slots = self.zc_pool.as_ref().map(|p| p.slots_per_layer()).unwrap_or(self.zc_slots);
+        (self.zc_active_layers() as u64) << 16 | (slots as u64)
     }
 
     /// Прогон `ids` (префилл `T > 1` или декод `T = 1` через CUDA-граф). Возвращает логиты `[1, V]` F32.
