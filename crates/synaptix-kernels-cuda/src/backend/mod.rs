@@ -33,10 +33,6 @@ pub fn ensure_registered() {
     synaptix_core::backend::registry::register_backend(DeviceKind::Cuda, cuda_backend());
 }
 
-pub(super) fn nvfp4_weight_only() -> bool {
-    false
-}
-
 pub(super) fn require_quant_native(st: &Storage, dtype: DType, what: &'static str) -> Result<()> {
     let buf = st.as_cuda().ok_or(SynaptixError::Unsupported(what))?;
     if crate::runtime::caps::DeviceCaps::for_context(buf.device()).quant_native(dtype) {

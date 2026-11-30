@@ -128,68 +128,6 @@ impl CudaBackend {
         }
         match w.dtype() {
             DType::NVFP4 => {
-                if !bf16 && nvfp4_weight_only() {
-                    use half::f16;
-                    let nn = w.n();
-                    if k % 16 != 0 {
-                        return Err(SynaptixError::Cuda(format!(
-                            "linear_quant NVFP4 WO: K={k} должно быть кратно 16"
-                        )));
-                    }
-                    let qk = crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?;
-                    let bk =
-                        crate::ops::gemm::dense::bf16::BestGemmBf16Kernels::for_context(&ctx)?;
-                    let w_packed_arc = w.packed_arc().ok_or_else(|| {
-                        SynaptixError::Cuda("linear_quant NVFP4 WO: packed W освобождён".into())
-                    })?;
-                    let w_packed = w_packed_arc
-                        .as_cuda()
-                        .ok_or(SynaptixError::Unsupported(
-                            "linear_quant NVFP4 WO: packed W non-cuda",
-                        ))?
-                        .slice();
-                    let w_scales = w
-                        .scales()
-                        .as_cuda()
-                        .ok_or(SynaptixError::Unsupported(
-                            "linear_quant NVFP4 WO: scales W non-cuda",
-                        ))?
-                        .slice();
-                    let nk = nn * k;
-                    let mut w_f16_u8 = stream.alloc_zeros::<u8>(nk * 2).map_err(|e| {
-                        SynaptixError::Cuda(format!("linear_quant NVFP4 WO: alloc W f16: {e:?}"))
-                    })?;
-                    {
-                        let mut w_view = unsafe { w_f16_u8.transmute_mut::<f16>(nk) }
-                            .ok_or_else(|| {
-                                SynaptixError::Cuda(
-                                    "linear_quant NVFP4 WO: transmute W→f16".into(),
-                                )
-                            })?;
-                        crate::ops::quant::mxfp8::nvfp4_dequant_f16(
-                            &qk,
-                            &stream,
-                            w_packed,
-                            w_scales,
-                            &mut w_view,
-                            nn as u32,
-                            k as u32,
-                        )?;
-                    }
-                    crate::ops::gemm::dense::bf16::best_gemm_f16tn_linear_u8(
-                        &bk,
-                        &stream,
-                        &w_f16_u8,
-                        x_buf.slice(),
-                        out_buf.slice_mut(),
-                        nn as u32,
-                        k as u32,
-                        m,
-                        None,
-                        None,
-                    )?;
-                    return Ok(());
-                }
                 let (gemm_k, gemv_k, quant_k) = if bf16 {
                     (
                         crate::ops::gemm::nvfp4::gemm::Nvfp4MmaGemmShufKernels::for_context_bf16(&ctx)?,

@@ -57,10 +57,6 @@ pub struct GemmMxFp8Kernels {
     _module: Arc<CudaModule>,
     f: CudaFunction,
     f_rot: CudaFunction,
-    f_drot: CudaFunction,
-    f_drot_cfgs: [CudaFunction; 4],
-    f_drot_ldg: [CudaFunction; 4],
-    f_drot_sk: CudaFunction,
     f_sk_reduce: CudaFunction,
 }
 
@@ -106,14 +102,11 @@ impl GemmMxFp8Kernels {
                 mxfp8_rot_smem() as i32,
             )
             .map_err(|e| SynaptixError::Cuda(format!("set_attr mxfp8_rot: {e:?}")))?;
-        let f_drot = load_fn(&module, "gn_mxfp8_drot_128x128_s2")?;
-        f_drot
             .set_attribute(
                 CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 mxfp8_rot_smem() as i32,
             )
             .map_err(|e| SynaptixError::Cuda(format!("set_attr mxfp8_drot: {e:?}")))?;
-        let mut f_drot_cfgs: Vec<CudaFunction> = Vec::with_capacity(4);
         for cfg in RotCfg::ALL {
             let fc = load_fn(&module, cfg.fname)?;
             fc.set_attribute(
@@ -121,12 +114,9 @@ impl GemmMxFp8Kernels {
                 cfg.smem() as i32,
             )
             .map_err(|e| SynaptixError::Cuda(format!("set_attr {}: {e:?}", cfg.fname)))?;
-            f_drot_cfgs.push(fc);
         }
-        let f_drot_cfgs: [CudaFunction; 4] = f_drot_cfgs
             .try_into()
             .map_err(|_| SynaptixError::Cuda("mxfp8: drot cfgs".into()))?;
-        let mut f_drot_ldg: Vec<CudaFunction> = Vec::with_capacity(4);
         for cfg in RotCfg::ALL {
             let fc = load_fn(&module, cfg.fname_ldg)?;
             fc.set_attribute(
@@ -134,13 +124,9 @@ impl GemmMxFp8Kernels {
                 cfg.smem() as i32,
             )
             .map_err(|e| SynaptixError::Cuda(format!("set_attr {}: {e:?}", cfg.fname_ldg)))?;
-            f_drot_ldg.push(fc);
         }
-        let f_drot_ldg: [CudaFunction; 4] = f_drot_ldg
             .try_into()
             .map_err(|_| SynaptixError::Cuda("mxfp8: drot ldg".into()))?;
-        let f_drot_sk = load_fn(&module, "gn_mxfp8_drot_128x128_s2_sk")?;
-        f_drot_sk
             .set_attribute(
                 CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 RotCfg::D128.smem() as i32,
@@ -150,10 +136,6 @@ impl GemmMxFp8Kernels {
         let new = Arc::new(Self {
             f,
             f_rot,
-            f_drot,
-            f_drot_cfgs,
-            f_drot_ldg,
-            f_drot_sk,
             f_sk_reduce,
             _module: module,
         });
@@ -212,9 +194,7 @@ pub fn gemm_mxfp8_rot<T: cudarc::driver::DeviceRepr>(
     let (kfn, threads) = if drot {
         let idx = RotCfg::ALL.iter().position(|c| *c == cfg).unwrap_or(0);
         if ldg {
-            (&kernels.f_drot_ldg[idx], 384)
         } else {
-            (&kernels.f_drot_cfgs[idx], 384)
         }
     } else {
         (&kernels.f_rot, 256)
@@ -349,7 +329,6 @@ pub fn gemm_mxfp8_rot_splitk<T: cudarc::driver::DeviceRepr>(
         raster_gr /= 2;
     }
     let raster_gr = raster_gr.max(1);
-    let mut bld = stream.launch_builder(&kernels.f_drot_sk);
     bld.arg(&*a_desc)
         .arg(&*b_desc)
         .arg(&*sfa_desc)
