@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod conv;
+pub mod decode;
 pub mod elementwise;
 pub mod gemm;
 pub mod kv;

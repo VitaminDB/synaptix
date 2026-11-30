@@ -22,7 +22,7 @@ impl CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         use synaptix_core::backend::DecNormOut;
-        use crate::models::decoder::{self as ld, Nvfp4Out};
+        use crate::ops::decode::{self as ld, Nvfp4Out};
         let (ctx, stream) = ctx_stream_of(attn_out, "dec_attn_tail")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -107,7 +107,7 @@ impl CudaBackend {
         eps: f32,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::models::decoder as ld;
+        use crate::ops::decode as ld;
         let (ctx, stream) = ctx_stream_of(dense_out, "dec_ffn_tail")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -164,7 +164,7 @@ impl CudaBackend {
         topk: Option<synaptix_core::backend::DecTopk<'_>>,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::models::decoder::{self as ld, TopkArgs};
+        use crate::ops::decode::{self as ld, TopkArgs};
         require_quant_native(gate.0, DType::NVFP4, "dec_geglu_quant_nvfp4: карта без FP4 MMA")?;
         let (ctx, stream) = ctx_stream_of(gate.0, "dec_geglu_quant_nvfp4")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
@@ -215,7 +215,7 @@ impl CudaBackend {
         topk: Option<synaptix_core::backend::DecTopk<'_>>,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::models::decoder::{self as ld, TopkArgs};
+        use crate::ops::decode::{self as ld, TopkArgs};
         let (ctx, stream) = ctx_stream_of(gate.0, "dec_geglu")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -261,7 +261,7 @@ impl CudaBackend {
         h: usize,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::models::decoder as ld;
+        use crate::ops::decode as ld;
         let (ctx, stream) = ctx_stream_of(w, "dec_router_logits")?;
         let k = ld::LlmDecodeKernels::for_context(&ctx)?;
         let bf16 = match dtype {
@@ -308,7 +308,7 @@ impl CudaBackend {
         eps: f32,
         _stream: &Stream,
     ) -> Result<()> {
-        use crate::models::decoder as ld;
+        use crate::ops::decode as ld;
         let f16 = match dtype {
             DType::F16 => true,
             DType::BF16 => false,
