@@ -176,6 +176,7 @@ fn expert_placement_probe(cfg: &DecoderConfig, weights: &dyn WeightSource, devic
         experts_per_layer: per as u32,
         total_bytes: stacks.total_bytes(device),
         cache: None,
+        zc_pool: None,
         mirror_budget: None,
         live: Some(std::sync::Arc::default()),
     })

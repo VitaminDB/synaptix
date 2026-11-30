@@ -1533,10 +1533,12 @@ impl RuntimeProbe {
                 ..Default::default()
             },
             LlmPipeline::GptOss(p) => Self {
+                placement: p.placement_probe(),
                 layers: Some(synaptix_llm_common::placement::LayerProbe::all_resident(p.config.num_hidden_layers)),
                 ..Default::default()
             },
             LlmPipeline::Ling32(p) => Self {
+                placement: p.placement_probe(),
                 layers: Some(synaptix_llm_common::placement::LayerProbe::all_resident(p.config().text.num_hidden_layers)),
                 ..Default::default()
             },

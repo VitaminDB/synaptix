@@ -13,6 +13,7 @@ use synaptix_llm_common::generate::{
 };
 use synaptix_llm_common::moe::ExpertSource;
 use synaptix_llm_common::moe_zc::ZcPool;
+use synaptix_llm_common::placement::PlacementProbe;
 use synaptix_llm_common::ModelError;
 use synaptix_tokenizer::hf::HfTokenizer;
 use synaptix_tokenizer::Tokenizer;
@@ -96,6 +97,7 @@ pub struct Ling32Pipeline {
     pub tokenizer: HfTokenizer,
     pub chat_template: Option<String>,
     pub max_seq: usize,
+    placement: Option<PlacementProbe>,
 }
 
 impl Ling32Pipeline {
@@ -111,11 +113,15 @@ impl Ling32Pipeline {
 
         // Закреплённое зеркало NVFP4-экспертов в RAM (~63.3 ГБ) для zero-copy декода
         let stacks = Arc::new(w.stacks());
-        let host_mirror = if device.is_cuda() {
-            let ranges = em::mirror_ranges_natural(&*stacks, device);
-            em::host_mirror(&ranges, "ling32").map(|(g, _)| g)
+        let ranges = em::mirror_ranges_natural(&*stacks, device);
+        let experts_bytes: u64 = ranges.iter().map(|r| r.bytes.len() as u64).sum();
+        let (host_mirror, mirror_budget) = if device.is_cuda() {
+            match em::host_mirror(&ranges, "ling32") {
+                Some((g, b)) => (Some(g), Some(b as u64)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let expert_source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(stacks.clone()));
 
@@ -142,11 +148,25 @@ impl Ling32Pipeline {
             (0, None)
         };
 
+        let placement = (n_moe > 0 && w.config.text.num_experts > 0).then(|| {
+            PlacementProbe::for_zc(
+                n_moe,
+                w.config.text.num_experts,
+                experts_bytes,
+                zc_pool.clone(),
+                mirror_budget,
+            )
+        });
+
         let model = Ling32Model::load(&w, device, max_seq, zc_slots, expert_source, zc_pool, host_mirror)?;
         if let Some(m) = model.host_mirror() {
             m.resume();
         }
-        Ok(Self { model, tokenizer, chat_template, max_seq })
+        Ok(Self { model, tokenizer, chat_template, max_seq, placement })
+    }
+
+    pub fn placement_probe(&self) -> Option<PlacementProbe> {
+        self.placement.clone()
     }
 
     pub fn config(&self) -> &Ling32Config {

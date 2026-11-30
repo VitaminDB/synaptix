@@ -485,6 +485,7 @@ impl Qwen4ExpPipeline {
             experts_per_layer: config.moe.num_experts as u32,
             total_bytes: experts_bytes,
             cache: Some(cache.clone()),
+            zc_pool: None,
             mirror_budget,
             live: None,
         });

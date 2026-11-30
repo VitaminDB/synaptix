@@ -42,6 +42,7 @@ pub struct GptOssPipeline {
     pub path: PathBuf,
     zc_pool: Option<Arc<ZcPool>>,
     max_seq: usize,
+    placement: Option<synaptix_llm_common::placement::PlacementProbe>,
 }
 
 pub struct GptOssSession {
@@ -108,11 +109,15 @@ impl GptOssPipeline {
         let max_seq = max_seq.unwrap_or(32768).min(cfg.max_position_embeddings);
 
         let stacks = w.stacks();
-        let mirror = if matches!(device, Device::Cuda(_)) {
-            let ranges = em::mirror_ranges_natural(&stacks, device);
-            em::host_mirror(&ranges, "gpt_oss").map(|(g, _)| g)
+        let ranges = em::mirror_ranges_natural(&stacks, device);
+        let experts_bytes: u64 = ranges.iter().map(|r| r.bytes.len() as u64).sum();
+        let (mirror, mirror_budget) = if matches!(device, Device::Cuda(_)) {
+            match em::host_mirror(&ranges, "gpt_oss") {
+                Some((g, b)) => (Some(g), Some(b as u64)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(Arc::new(stacks)));
 
@@ -123,6 +128,16 @@ impl GptOssPipeline {
         } else {
             None
         };
+
+        let placement = (cfg.num_hidden_layers > 0 && cfg.num_local_experts > 0).then(|| {
+            synaptix_llm_common::placement::PlacementProbe::for_zc(
+                cfg.num_hidden_layers,
+                cfg.num_local_experts,
+                experts_bytes,
+                zc_pool.clone(),
+                mirror_budget,
+            )
+        });
 
         let model = GptOssModel::load(&w, device, max_seq, source, zc_pool.clone())?;
         if let Some(m) = &mirror {
@@ -137,9 +152,14 @@ impl GptOssPipeline {
             path,
             zc_pool,
             max_seq,
+            placement,
         };
         pipe.fit_zc_slots();
         Ok(pipe)
+    }
+
+    pub fn placement_probe(&self) -> Option<synaptix_llm_common::placement::PlacementProbe> {
+        self.placement.clone()
     }
 
     /// Автоподбор числа VRAM-слотов zero-copy на слой по свободной памяти GPU.

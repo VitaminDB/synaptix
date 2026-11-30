@@ -58,6 +58,8 @@ pub struct PlacementProbe {
     pub experts_per_layer: u32,
     pub total_bytes: u64,
     pub cache: Option<Arc<ExpertCache>>,
+    /// Zero-copy пул слотов экспертов в VRAM (когда модель использует `ZcPool` вместо `ExpertCache`).
+    pub zc_pool: Option<Arc<crate::moe_zc::ZcPool>>,
     /// Зеркало этой модели: бюджет, байт. `None` — зеркала нет.
     pub mirror_budget: Option<u64>,
     /// Раскладка, меняющаяся на ходу (эксперты уезжают с карты в RAM при
@@ -83,6 +85,25 @@ impl LivePlacement {
 }
 
 impl PlacementProbe {
+    /// Зонд для zero-copy MoE-модели (`ZcPool` + закреплённое зеркало в RAM).
+    pub fn for_zc(
+        layers: usize,
+        experts_per_layer: usize,
+        total_bytes: u64,
+        zc_pool: Option<Arc<crate::moe_zc::ZcPool>>,
+        mirror_budget: Option<u64>,
+    ) -> Self {
+        Self {
+            layers: layers as u32,
+            experts_per_layer: experts_per_layer as u32,
+            total_bytes,
+            cache: None,
+            zc_pool,
+            mirror_budget,
+            live: None,
+        }
+    }
+
     pub fn snapshot(&self) -> ExpertPlacement {
         if let Some(live) = &self.live {
             let cache = live.cache.lock().unwrap().clone();
@@ -108,12 +129,18 @@ impl PlacementProbe {
         let total = self.layers * self.experts_per_layer;
         let per = self.total_bytes / total.max(1) as u64;
         let count = |bytes: u64| if per == 0 { 0 } else { (bytes / per).min(total as u64) as u32 };
-        let (vram, vram_bytes, vram_capacity, hits, misses) = match &self.cache {
-            Some(c) => {
+        let (vram, vram_bytes, vram_capacity, hits, misses) = match (&self.cache, &self.zc_pool) {
+            (Some(c), _) => {
                 let st = c.stats();
                 (st.resident as u32, st.bytes as u64, c.capacity_bytes() as u64, st.hits, st.misses)
             }
-            None => (0, 0, 0, 0, 0),
+            (None, Some(pool)) => {
+                let slots_per_layer = (pool.slots_per_layer() as u32).min(self.experts_per_layer);
+                let v = self.layers.saturating_mul(slots_per_layer).min(total);
+                let vb = (v as u64).saturating_mul(per).min(self.total_bytes);
+                (v, vb, vb, 0, 0)
+            }
+            (None, None) => (0, 0, 0, 0, 0),
         };
         let (ram_bytes, ram_target_bytes) = match self.mirror_budget {
             Some(budget) => {
