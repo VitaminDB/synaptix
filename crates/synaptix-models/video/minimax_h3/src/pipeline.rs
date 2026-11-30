@@ -535,7 +535,7 @@ fn sparse_cfg_for_step(
         return None;
     }
     let veda = crate::veda::is_active();
-    let dense_steps = if veda { 2 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) };
+    let dense_steps = if veda { 1 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) };
     if step < dense_steps {
         return None;
     }
