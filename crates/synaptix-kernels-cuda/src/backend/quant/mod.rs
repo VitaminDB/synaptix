@@ -60,6 +60,102 @@ impl CudaBackend {
         Ok((packed_st, scales_st))
     }
 
+    pub(super) fn quantize_mxfp6_impl(
+        &self,
+        w: (&Storage, &Layout),
+        n: usize,
+        k: usize,
+        _stream: &Stream,
+    ) -> Result<(Storage, Storage)> {
+        let (w_st, w_lo) = w;
+        if !w_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        if k % 32 != 0 {
+            return Err(SynaptixError::Unsupported(
+                "quantize_mxfp6: требуется K%32==0",
+            ));
+        }
+        let dt = w_lo.dtype();
+        if !matches!(dt, DType::F16 | DType::BF16) {
+            return Err(SynaptixError::Unsupported("quantize_mxfp6: вход только F16/BF16"));
+        }
+        let w_buf = w_st
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("quantize_mxfp6: w non-cuda"))?;
+        let ord = w_buf.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let quant_k = crate::ops::quant::mxfp6::Mxfp6QuantKernels::for_context(&ctx)?;
+
+        let nk = n * k;
+        let n_blocks = (nk / 32) as u32;
+        let off = w_lo.byte_offset();
+        let src_v = w_buf.slice().slice(off..off + nk * 2);
+
+        let mut packed = stream
+            .alloc_zeros::<u8>(nk * 3 / 4)
+            .map_err(|e| SynaptixError::Cuda(format!("quantize_mxfp6: alloc packed: {e:?}")))?;
+        let mut scales = stream
+            .alloc_zeros::<u8>(nk / 32)
+            .map_err(|e| SynaptixError::Cuda(format!("quantize_mxfp6: alloc scales: {e:?}")))?;
+        quant_k.quantize(&stream, &src_v, &mut packed, &mut scales, n_blocks, dt)?;
+
+        let packed_st = Storage::Cuda(CudaBuf::new(ctx.clone(), stream.clone(), packed, ord));
+        let scales_st = Storage::Cuda(CudaBuf::new(ctx, stream, scales, ord));
+        Ok((packed_st, scales_st))
+    }
+
+    pub(super) fn mxfp6_dequant_impl(
+        &self,
+        packed: (&Storage, &Layout),
+        scales: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (p_st, p_lo) = packed;
+        let (s_st, s_lo) = scales;
+        let (o_st, o_lo) = out;
+        if !matches!(p_lo.dtype(), DType::MXFP6 | DType::U8) {
+            return Err(SynaptixError::Unsupported("mxfp6_dequant: packed не MXFP6"));
+        }
+        let out_dt = o_lo.dtype();
+        if !matches!(out_dt, DType::F16 | DType::BF16) {
+            return Err(SynaptixError::Unsupported("mxfp6_dequant: выход только F16/BF16"));
+        }
+        if !p_lo.is_contiguous() || !s_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        let dims = o_lo.dims();
+        let k = *dims.last().ok_or(SynaptixError::Unsupported("mxfp6_dequant: пустая форма"))?;
+        if k % 32 != 0 {
+            return Err(SynaptixError::Unsupported("mxfp6_dequant: требуется K%32==0"));
+        }
+        let numel = o_lo.numel();
+        let rows = numel / k;
+        if s_lo.numel() != rows * (k / 32) {
+            return Err(SynaptixError::Unsupported("mxfp6_dequant: форма масштабов/выхода"));
+        }
+        let p_buf = p_st
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("mxfp6_dequant: packed non-cuda"))?;
+        let s_buf = s_st
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("mxfp6_dequant: scales non-cuda"))?;
+        let ctx = p_buf.device().clone();
+        let ord = p_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let kernels = crate::ops::quant::mxfp6::Mxfp6QuantKernels::for_context(&ctx)?;
+        let p_off = p_lo.byte_offset();
+        let s_off = s_lo.byte_offset();
+        let p_view = p_buf.slice().slice(p_off..p_off + numel * 3 / 4);
+        let s_view = s_buf.slice().slice(s_off..s_off + rows * (k / 32));
+        let o_buf = o_st
+            .as_cuda_mut()
+            .ok_or(SynaptixError::Unsupported("mxfp6_dequant: out non-cuda"))?;
+        kernels.dequantize(&stream, &p_view, &s_view, o_buf.slice_mut(), (numel / 32) as u32, out_dt)
+    }
+
     pub(super) fn quantize_mxfp8_impl(
         &self,
         w: (&Storage, &Layout),

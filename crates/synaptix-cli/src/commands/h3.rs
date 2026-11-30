@@ -71,8 +71,9 @@ fn parse_dtype(s: Option<&str>, default: DType, dense: DType) -> Result<DType, S
             "f16" => Ok(DType::F16),
             "f32" => Ok(DType::F32),
             "nvfp4" => Ok(DType::NVFP4),
+            "mxfp6" | "fp6" => Ok(DType::MXFP6),
             "mxfp8" | "fp8" => Ok(DType::MXFP8),
-            other => Err(format!("неизвестный dtype: {other} (bf16|f16|mxfp8|nvfp4)")),
+            other => Err(format!("неизвестный dtype: {other} (bf16|f16|mxfp8|mxfp6|nvfp4)")),
         },
     }
 }

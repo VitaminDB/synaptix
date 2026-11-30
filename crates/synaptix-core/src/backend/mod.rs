@@ -408,6 +408,18 @@ pub trait Backend: Send + Sync + 'static {
         ))
     }
 
+    fn quantize_mxfp6(
+        &self,
+        _w: (&Storage, &Layout),
+        _n: usize,
+        _k: usize,
+        _stream: &Stream,
+    ) -> Result<(Storage, Storage)> {
+        Err(SynaptixError::Unsupported(
+            "quantize_mxfp6 не поддержан этим backend",
+        ))
+    }
+
     /// SQ (`DType::Sq { bits }`): вес `[n,k]` F16 или BF16 → один блоб
     /// супер-блоков (`synaptix_core::quant::sq`), бит в бит с CPU-эталоном
     /// `quantize_matrix`. Default — `Unsupported`.
@@ -1081,6 +1093,16 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("mxfp8_dequant не поддержан этим backend"))
+    }
+
+    fn mxfp6_dequant(
+        &self,
+        _packed: (&Storage, &Layout),
+        _scales: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("mxfp6_dequant не поддержан этим backend"))
     }
 
     /// Деквант одноблобного веса (`DType::Sq`/`DType::Ggml`) `[n, k]` в

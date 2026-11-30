@@ -377,7 +377,7 @@ fn is_dense(dt: DType) -> bool {
 fn target_ok(target: DType, n: usize, k: usize) -> bool {
     match target {
         DType::NVFP4 => n % 64 == 0 && k % 64 == 0,
-        DType::MXFP8 | DType::Sq { .. } => k % 32 == 0,
+        DType::MXFP6 | DType::MXFP8 | DType::Sq { .. } => k % 32 == 0,
         DType::Q8Row => n > 0 && k > 0,
         DType::Ggml(synaptix_core::quant::ggml::GgmlType::Q4_0) => k % 32 == 0,
         DType::Ggml(synaptix_core::quant::ggml::GgmlType::Q4K | synaptix_core::quant::ggml::GgmlType::Q5K) => k % 256 == 0,
@@ -1026,6 +1026,7 @@ fn packed_shape(kind: QuantKind, dims: (usize, usize, usize)) -> Vec<usize> {
     let (slices, n, k) = dims;
     let last = match kind {
         QuantKind::Nvfp4 => k / 2,
+        QuantKind::Mxfp6 => k * 3 / 4,
         QuantKind::Mxfp8 => k,
         other => synaptix_core::quant::block_row_bytes(other.dtype(), k).unwrap_or(k),
     };

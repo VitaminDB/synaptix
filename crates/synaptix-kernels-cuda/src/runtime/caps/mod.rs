@@ -118,6 +118,7 @@ impl DeviceCaps {
         use synaptix_core::dtype::DType;
         match dtype {
             DType::NVFP4 => self.fp4_mma(),
+            DType::MXFP6 => self.mxfp8_mma(),
             DType::MXFP8 => self.mxfp8_mma(),
             _ => false,
         }

@@ -542,6 +542,30 @@ pub(crate) fn run_quantize_mxfp8(w: &Tensor) -> Result<QuantWeight> {
     QuantWeight::new(Arc::new(packed), Arc::new(scales), DType::MXFP8, n, k)
 }
 
+pub(crate) fn run_quantize_mxfp6(w: &Tensor) -> Result<QuantWeight> {
+    if !matches!(w.dtype(), DType::F16 | DType::BF16) {
+        return Err(SynaptixError::Unsupported(
+            "quantize_to_mxfp6: вес должен быть F16 или BF16",
+        ));
+    }
+    if w.rank() != 2 {
+        return Err(SynaptixError::RankMismatch { expected: 2, got: w.rank() });
+    }
+    let n = w.dims()[0];
+    let k = w.dims()[1];
+    if k % 32 != 0 {
+        return Err(SynaptixError::Unsupported(
+            "quantize_to_mxfp6: K должно быть кратно 32",
+        ));
+    }
+    let w_contig = w.contiguous_view()?;
+    let backend = registry::backend_for(w.device())?;
+    let stream = Stream::default_for(w.device())?;
+    let (packed, scales) =
+        backend.quantize_mxfp6((&w_contig.storage, &w_contig.layout), n, k, &stream)?;
+    QuantWeight::new(Arc::new(packed), Arc::new(scales), DType::MXFP6, n, k)
+}
+
 /// SQ`bits`: вес `[n, k]` F16/BF16 (`k % 32 == 0`) → одноблобный
 /// [`QuantWeight`] (`DType::Sq`). Считается на устройстве веса.
 pub(crate) fn run_quantize_sq(w: &Tensor, bits: u8) -> Result<QuantWeight> {
@@ -1158,7 +1182,7 @@ impl Tensor {
         }
         let mxfp8 = match fmt {
             DType::NVFP4 => false,
-            DType::MXFP8 => true,
+            DType::MXFP6 | DType::MXFP8 => true,
             _ => return Err(SynaptixError::Unsupported("rms_segmod_quant: формат")),
         };
         let (packed_bytes, scales_bytes) = if mxfp8 { (m * k, m * k / 32) } else { (m * k / 2, (k.div_ceil(64) * 4) * (m.div_ceil(128) * 128)) };

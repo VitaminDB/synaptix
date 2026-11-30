@@ -45,7 +45,7 @@ fn quant_matmul_target(x: &Tensor, w: &QuantWeight, target: f32) -> Result<Tenso
     // MXFP8 с BF16-активацией: квант и GEMM нативные, выход BF16. Пред-
     // масштаб не нужен — E8M0-шкалы блоков (2^±127) не насыщаются, в отличие
     // от e4m3-шкал NVFP4, а BF16-выход не переполняется.
-    if in_dt == DType::BF16 && w.dtype() == DType::MXFP8 {
+    if in_dt == DType::BF16 && matches!(w.dtype(), DType::MXFP8 | DType::MXFP6) {
         if let Ok(y) = x.linear_quant(w) {
             return Ok(y);
         }
@@ -110,7 +110,7 @@ impl QuantLinear {
                 DType::NVFP4 if prescale_enabled() && !nvfp4_weight_only() => {
                     x.nvfp4_prescale_quant(F16_TARGET).ok().map(|(p, s, sc)| (p, s, Some(sc)))
                 }
-                DType::MXFP8 => x.mxfp8_quantize_act().ok().map(|(p, s)| (p, s, None)),
+                DType::MXFP8 | DType::MXFP6 => x.mxfp8_quantize_act().ok().map(|(p, s)| (p, s, None)),
                 _ => None,
             };
             if let Some((p, s, scale)) = shared {
@@ -224,6 +224,9 @@ impl QuantLinear {
     }
     pub fn is_mxfp8(&self) -> bool {
         matches!(self, QuantLinear::Quant { w, .. } if w.dtype() == DType::MXFP8)
+    }
+    pub fn takes_mxfp8_act(&self) -> bool {
+        matches!(self, QuantLinear::Quant { w, .. } if matches!(w.dtype(), DType::MXFP8 | DType::MXFP6))
     }
     pub fn quant_dtype(&self) -> Option<DType> {
         match self {

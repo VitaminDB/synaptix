@@ -26,6 +26,7 @@ use crate::dtype::DType;
 pub fn format_key(dtype: DType) -> Option<String> {
     match dtype {
         DType::NVFP4 => Some("nvfp4".into()),
+        DType::MXFP6 => Some("mxfp6".into()),
         DType::MXFP8 => Some("mxfp8".into()),
         DType::Sq { bits } => Some(format!("sq{bits}")),
         DType::Ggml(t) => Some(format!("ggml:{}", t.key())),
@@ -39,6 +40,7 @@ pub fn format_from_key(s: &str) -> Option<DType> {
     let s = s.trim();
     match s {
         "nvfp4" => return Some(DType::NVFP4),
+        "mxfp6" | "fp6" => return Some(DType::MXFP6),
         "mxfp8" | "fp8" => return Some(DType::MXFP8),
         "q8row" | "i8row" => return Some(DType::Q8Row),
         _ => {}
@@ -71,6 +73,7 @@ pub fn block_row_bytes(dtype: DType, k: usize) -> Option<usize> {
 pub fn matrix_blob_bytes(dtype: DType, n: usize, k: usize) -> Option<(usize, usize)> {
     match dtype {
         DType::NVFP4 if k % 16 == 0 => Some((n * k / 2, k.div_ceil(64) * 4 * n.div_ceil(128) * 128)),
+        DType::MXFP6 if k % 32 == 0 => Some((n * k * 3 / 4, n * k / 32)),
         DType::MXFP8 if k % 32 == 0 => Some((n * k, n * k / 32)),
         _ => block_row_bytes(dtype, k).map(|r| (n * r, 0)),
     }

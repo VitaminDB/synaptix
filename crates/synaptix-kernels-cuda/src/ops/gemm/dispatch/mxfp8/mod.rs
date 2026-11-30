@@ -78,6 +78,85 @@ pub fn clear_mxfp8_scratch() -> usize {
     freed
 }
 
+pub fn mxfp6_linear(
+    qk: &Mxfp8QuantKernels,
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    x_u8: &CudaSlice<u8>,
+    out_u8: &mut CudaSlice<u8>,
+    w: &QuantWeight,
+    m: u32,
+    bf16: bool,
+) -> Result<()> {
+    let n = w.n() as u32;
+    let k = w.k() as u32;
+    if k % 32 != 0 {
+        return Err(SynaptixError::Cuda(format!(
+            "mxfp6_linear: K={k} должно быть кратно 32"
+        )));
+    }
+    let gk = if bf16 {
+        crate::ops::gemm::mxfp6::GemmMxFp6Kernels::for_context_bf16(ctx)?
+    } else {
+        crate::ops::gemm::mxfp6::GemmMxFp6Kernels::for_context(ctx)?
+    };
+    let packed_arc = w
+        .packed_arc()
+        .ok_or_else(|| SynaptixError::Cuda("mxfp6: packed W освобождён".into()))?;
+    let w_packed = packed_arc
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("mxfp6: packed non-cuda"))?
+        .slice();
+    let w_scales = w
+        .scales()
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("mxfp6: scales non-cuda"))?
+        .slice();
+    let (m_us, k_us) = (m as usize, k as usize);
+    let xq_need = m_us * k_us;
+    let sa_need = m_us * (k_us / 32);
+    with_mxfp8_scratch(stream, ctx.ordinal(), xq_need, sa_need, |xq, sa| {
+        {
+            let x_view = unsafe { x_u8.transmute::<f16>(m_us * k_us) }
+                .ok_or_else(|| SynaptixError::Cuda("mxfp6: transmute x→f16".into()))?;
+            crate::ops::quant::mxfp8::mxfp8_quant_natural(qk, stream, &x_view, xq, sa, m, k)?;
+        }
+        crate::ops::gemm::mxfp6::gemm_mxfp6_u8(&gk, stream, xq, w_packed, sa, w_scales, out_u8, m, n, k)
+    })
+}
+
+pub fn mxfp6_linear_prequant(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    xq: &CudaSlice<u8>,
+    sa: &CudaSlice<u8>,
+    out_u8: &mut CudaSlice<u8>,
+    w: &QuantWeight,
+    m: u32,
+    out_bf16: bool,
+) -> Result<()> {
+    let n = w.n() as u32;
+    let k = w.k() as u32;
+    let gk = if out_bf16 {
+        crate::ops::gemm::mxfp6::GemmMxFp6Kernels::for_context_bf16(ctx)?
+    } else {
+        crate::ops::gemm::mxfp6::GemmMxFp6Kernels::for_context(ctx)?
+    };
+    let packed_arc = w
+        .packed_arc()
+        .ok_or_else(|| SynaptixError::Cuda("mxfp6 prequant: packed W освобождён".into()))?;
+    let w_packed = packed_arc
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("mxfp6 prequant: packed non-cuda"))?
+        .slice();
+    let w_scales = w
+        .scales()
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("mxfp6 prequant: scales non-cuda"))?
+        .slice();
+    crate::ops::gemm::mxfp6::gemm_mxfp6_u8(&gk, stream, xq, w_packed, sa, w_scales, out_u8, m, n, k)
+}
+
 pub fn mxfp8_linear_tiled(
     qk: &Mxfp8QuantKernels,
     ctx: &Arc<CudaContext>,

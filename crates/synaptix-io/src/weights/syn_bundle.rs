@@ -399,7 +399,7 @@ impl SynBundleLoader {
         let Some((key, entry)) = self.any_quant_entry(name) else { return Ok(None) };
         let Some(kind) = entry.kind() else { return Ok(None) };
         let dtype = kind.dtype();
-        if matches!(dtype, DType::NVFP4 | DType::MXFP8) {
+        if matches!(dtype, DType::NVFP4 | DType::MXFP6 | DType::MXFP8) {
             return self.dequant_fp_entry(name, &entry, device, want_dtype).map(Some);
         }
         if !matches!(dtype, DType::Sq { .. } | DType::Ggml(_) | DType::Q8Row) {

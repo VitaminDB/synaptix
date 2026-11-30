@@ -543,7 +543,7 @@ impl Mlp {
             // MXFP8: silu(gate)·up сразу в квант fc2 — без strided-копий
             // половин h и отдельного кванта (бит-в-бит с цепочкой ниже).
             // LoRA у fc2 нужен BF16-вход — тогда через act ниже.
-            let fused_mx = if self.fc2.0.is_mxfp8() && !self.fc2.has_lora() { h.silu_mul_quant_mxfp8().ok() } else { None };
+            let fused_mx = if self.fc2.0.takes_mxfp8_act() && !self.fc2.has_lora() { h.silu_mul_quant_mxfp8().ok() } else { None };
             let y = if let Some((p2, s2)) = fused_mx {
                 drop(h);
                 self.fc2.0.forward_prequant(&p2, &s2, *n, out_dt)?
@@ -820,12 +820,13 @@ impl DiTBlock {
         let ridx = seg_index(segments, s, x.device())?;
         let sc_t = w.broadcast_mul(&scale_rows.to_dtype(dt)?.add_scalar(1.0)?)?.add_scalar(-1.0)?;
         let sh_t = shift_rows.to_dtype(dt)?.contiguous()?;
+        let act_fmt = if fmt == DType::MXFP6 { DType::MXFP8 } else { fmt };
         let mut out = Vec::with_capacity(s.div_ceil(LIN_CHUNK_ROWS));
         let mut off = 0;
         let mut seg_ok = true;
         while off < s {
             let n = LIN_CHUNK_ROWS.min(s - off);
-            match x.narrow(0, off, n)?.rms_segmod_quant(&sc_t, &sh_t, &ridx.narrow(0, off, n)?, self.eps, fmt) {
+            match x.narrow(0, off, n)?.rms_segmod_quant(&sc_t, &sh_t, &ridx.narrow(0, off, n)?, self.eps, act_fmt) {
                 Ok((packed, scales)) => out.push((packed, scales, off, n)),
                 Err(_) => {
                     seg_ok = false;
@@ -941,7 +942,7 @@ fn seg_index(segments: &[ModSegment], s: usize, device: Device) -> R<Tensor> {
 /// кванте (NVFP4 или MXFP8).
 fn fused_format(a: &Lin, b: &Lin) -> Option<DType> {
     match (a.0.quant_dtype(), b.0.quant_dtype()) {
-        (Some(x), Some(y)) if x == y && matches!(x, DType::NVFP4 | DType::MXFP8) => Some(x),
+        (Some(x), Some(y)) if x == y && matches!(x, DType::NVFP4 | DType::MXFP6 | DType::MXFP8) => Some(x),
         _ => None,
     }
 }
@@ -1810,6 +1811,7 @@ pub fn block_bytes(ckpt: &H3Checkpoint, quant: DType, compute: DType) -> (usize,
         let fmt = if dt.is_quantized() { dt } else { quant };
         q += match fmt {
             DType::NVFP4 if quantizable => numel / 2 + numel / 16,
+            DType::MXFP6 if quantizable => numel * 3 / 4 + numel / 32,
             DType::MXFP8 if quantizable => numel + numel / 32,
             _ => d,
         };
@@ -1826,6 +1828,7 @@ pub fn dit_resident_bytes(
     let qbits = |n: usize, k: usize, dt: DType| -> Option<usize> {
         match if dt.is_quantized() { dt } else { quant } {
             DType::NVFP4 if n % 64 == 0 && k % 64 == 0 => Some(n * k / 2 + n * k / 16),
+            DType::MXFP6 if k % 32 == 0 => Some(n * k * 3 / 4 + n * k / 32),
             DType::MXFP8 if k % 32 == 0 => Some(n * k + n * k / 32),
             _ => None,
         }

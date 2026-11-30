@@ -10,9 +10,8 @@ pub enum DType {
     F16,
     BF16,
 
-    /// E2M1 + E4M3-шкала на 16, шкалы отдельным тензором (тайл-мажорно).
     NVFP4,
-    /// E4M3 + E8M0-шкала на 32, шкалы отдельным тензором.
+    MXFP6,
     MXFP8,
 
     U8,
@@ -37,6 +36,7 @@ impl DType {
             DType::F16 => 16,
             DType::BF16 => 16,
             DType::NVFP4 => 4,
+            DType::MXFP6 => 6,
             DType::MXFP8 => 8,
             DType::U8 => 8,
             DType::U32 => 32,
@@ -54,7 +54,7 @@ impl DType {
     }
 
     pub const fn is_quantized(self) -> bool {
-        matches!(self, DType::NVFP4 | DType::MXFP8 | DType::Sq { .. } | DType::Ggml(_) | DType::Q8Row)
+        matches!(self, DType::NVFP4 | DType::MXFP6 | DType::MXFP8 | DType::Sq { .. } | DType::Ggml(_) | DType::Q8Row)
     }
 
     /// Формат «один блоб»: шкалы лежат внутри блока, отдельного тензора
@@ -69,7 +69,7 @@ impl DType {
 
     pub const fn is_sub_byte(self) -> bool {
         match self {
-            DType::NVFP4 => true,
+            DType::NVFP4 | DType::MXFP6 => true,
             DType::Sq { bits } => bits < 8,
             DType::Ggml(t) => t.block_bytes() * 8 < t.block_elems() * 8,
             _ => false,

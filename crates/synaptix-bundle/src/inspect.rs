@@ -99,8 +99,7 @@ pub enum QuantKind {
     /// 4 бита на вес + блочные E4M3-масштабы. Требует форму `[N, K]` с
     /// `N % 64 == 0` и `K % 64 == 0` (условие `QLinear::build`).
     Nvfp4,
-    /// Байт на вес + масштаб на каждые 32 элемента строки. Требует
-    /// `K % 32 == 0`.
+    Mxfp6,
     Mxfp8,
     /// Собственный блочный формат `bits ∈ 1..=8`, один блоб (шкалы внутри
     /// супер-блока 256). Требует `K % 32 == 0`. См. `synaptix_core::quant::sq`.
@@ -117,6 +116,7 @@ impl QuantKind {
         use synaptix_core::dtype::DType;
         match self {
             QuantKind::Nvfp4 => DType::NVFP4,
+            QuantKind::Mxfp6 => DType::MXFP6,
             QuantKind::Mxfp8 => DType::MXFP8,
             QuantKind::Sq(bits) => DType::Sq { bits },
             QuantKind::Ggml(t) => DType::Ggml(t),
@@ -128,6 +128,7 @@ impl QuantKind {
         use synaptix_core::dtype::DType;
         match dtype {
             DType::NVFP4 => Some(QuantKind::Nvfp4),
+            DType::MXFP6 => Some(QuantKind::Mxfp6),
             DType::MXFP8 => Some(QuantKind::Mxfp8),
             DType::Sq { bits } => Some(QuantKind::Sq(bits)),
             DType::Ggml(t) => Some(QuantKind::Ggml(t)),
@@ -139,7 +140,7 @@ impl QuantKind {
     /// Формат хранит масштабы отдельным блобом `.qscales` (NVFP4/MXFP8);
     /// одноблобные — нет.
     pub fn has_scales(self) -> bool {
-        matches!(self, QuantKind::Nvfp4 | QuantKind::Mxfp8 | QuantKind::Q8Row)
+        matches!(self, QuantKind::Nvfp4 | QuantKind::Mxfp6 | QuantKind::Mxfp8 | QuantKind::Q8Row)
     }
 }
 
@@ -175,6 +176,12 @@ pub fn quantized_bytes(shape: &[usize], kind: QuantKind) -> Option<u64> {
             let s_cols = n.div_ceil(128) * 128;
             Some(stack * (packed + s_rows * s_cols))
         }
+        QuantKind::Mxfp6 => {
+            if k % 32 != 0 {
+                return None;
+            }
+            Some(stack * (n * (k * 3 / 4) + n * (k / 32)))
+        }
         QuantKind::Mxfp8 => {
             if k % 32 != 0 {
                 return None;
@@ -196,6 +203,7 @@ pub fn quantized_bytes(shape: &[usize], kind: QuantKind) -> Option<u64> {
 pub struct SizeEstimate {
     pub dense: u64,
     pub nvfp4: u64,
+    pub mxfp6: u64,
     pub mxfp8: u64,
     /// Супер-блоков SQ (по 256 вдоль K, хвост — целиком) у тензоров, которые
     /// SQ возьмёт (`K % 32 == 0`): размер при SQ`b` = `sq_blocks × (20 + 32·b)`.
@@ -210,6 +218,9 @@ impl SizeEstimate {
         self.nvfp4 = self
             .nvfp4
             .saturating_add(quantized_bytes(&t.shape, QuantKind::Nvfp4).unwrap_or(t.bytes));
+        self.mxfp6 = self
+            .mxfp6
+            .saturating_add(quantized_bytes(&t.shape, QuantKind::Mxfp6).unwrap_or(t.bytes));
         self.mxfp8 = self
             .mxfp8
             .saturating_add(quantized_bytes(&t.shape, QuantKind::Mxfp8).unwrap_or(t.bytes));
@@ -232,6 +243,7 @@ impl SizeEstimate {
         match kind {
             None => self.dense,
             Some(QuantKind::Nvfp4) => self.nvfp4,
+            Some(QuantKind::Mxfp6) => self.mxfp6,
             Some(QuantKind::Mxfp8) => self.mxfp8,
             Some(QuantKind::Sq(b)) => self.sq_rest.saturating_add(self.sq_blocks.saturating_mul(20 + 32 * b as u64)),
             Some(QuantKind::Ggml(_)) => self.dense,

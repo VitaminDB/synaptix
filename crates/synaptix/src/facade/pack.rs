@@ -353,6 +353,7 @@ impl QuantizingStream {
                 .map_err(|e| format!("{name}: срез {s} на GPU: {e}"))?;
             let qw = match kind {
                 QuantKind::Nvfp4 => gpu.quantize_to_nvfp4(),
+                QuantKind::Mxfp6 => gpu.quantize_to_mxfp6(),
                 QuantKind::Mxfp8 => gpu.quantize_to_mxfp8(),
                 QuantKind::Sq(bits) => gpu.quantize_to_sq(bits),
                 // Энкодеров ggml нет и не будет: их форматы — только чтение GGUF.
@@ -445,6 +446,7 @@ fn split_shape(shape: &[usize]) -> Result<(usize, usize, usize), String> {
 fn packed_shape(kind: QuantKind, slices: usize, n: usize, k: usize) -> Vec<usize> {
     let last = match kind {
         QuantKind::Nvfp4 => k / 2,
+        QuantKind::Mxfp6 => k * 3 / 4,
         QuantKind::Mxfp8 => k,
         QuantKind::Sq(_) | QuantKind::Ggml(_) | QuantKind::Q8Row => {
             synaptix_core::quant::block_row_bytes(kind.dtype(), k).unwrap_or(k)

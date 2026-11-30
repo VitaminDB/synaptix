@@ -244,6 +244,24 @@ impl Backend for CudaBackend {
     ) -> Result<(Storage, Storage)> {
         self.quantize_nvfp4_impl(w, n, k, _stream)
     }
+    fn quantize_mxfp6(
+        &self,
+        w: (&Storage, &Layout),
+        n: usize,
+        k: usize,
+        _stream: &Stream,
+    ) -> Result<(Storage, Storage)> {
+        self.quantize_mxfp6_impl(w, n, k, _stream)
+    }
+    fn mxfp6_dequant(
+        &self,
+        packed: (&Storage, &Layout),
+        scales: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.mxfp6_dequant_impl(packed, scales, out, _stream)
+    }
     fn quantize_mxfp8(
         &self,
         w: (&Storage, &Layout),

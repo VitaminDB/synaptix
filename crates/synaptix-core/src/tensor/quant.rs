@@ -34,7 +34,7 @@ impl QuantWeight {
         n: usize,
         k: usize,
     ) -> Result<Self> {
-        if !matches!(dtype, DType::NVFP4 | DType::MXFP8 | DType::Q8Row) {
+        if !matches!(dtype, DType::NVFP4 | DType::MXFP6 | DType::MXFP8 | DType::Q8Row) {
             return Err(SynaptixError::Unsupported(
                 "QuantWeight::new: с отдельными масштабами только NVFP4/MXFP8/Q8Row; одноблобные — new_block",
             ));
@@ -115,6 +115,12 @@ impl QuantWeight {
         match self.dtype {
             DType::Sq { .. } | DType::Ggml(_) => {
                 backend.block_dequant(&packed, self.dtype, (&mut out, &out_layout), self.n, self.k, &stream)?;
+            }
+            DType::MXFP6 => {
+                let scales = self.scales();
+                let p_layout = Layout::contiguous(Shape::new(vec![self.n, self.k * 3 / 4]), DType::U8);
+                let s_layout = Layout::contiguous(Shape::new(vec![self.n, self.k / 32]), DType::U8);
+                backend.mxfp6_dequant((&packed, &p_layout), (scales, &s_layout), (&mut out, &out_layout), &stream)?;
             }
             DType::MXFP8 => {
                 let scales = self.scales();

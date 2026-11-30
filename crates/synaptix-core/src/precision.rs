@@ -44,6 +44,17 @@ impl PrecisionConfig {
 
     /// MXFP8 (Blackwell-нативный block-scale FP8): attn/mlp веса MXFP8, compute
     /// F16. Заменил legacy per-tensor FP8 E4M3 (preset `fp8` теперь = MXFP8).
+    pub fn mxfp6() -> Self {
+        Self {
+            compute: DType::BF16,
+            attn_w: DType::MXFP6,
+            mlp_w: DType::MXFP6,
+            lm_head: DType::F16,
+            embed: DType::F16,
+            kv: DType::F16,
+        }
+    }
+
     pub fn mxfp8() -> Self {
         Self {
             compute: DType::F16,
@@ -72,6 +83,7 @@ impl PrecisionConfig {
         match name.to_ascii_lowercase().as_str() {
             "none" | "" => Some(Self::default()),
             "nvfp4" => Some(Self::nvfp4()),
+            "fp6" | "mxfp6" => Some(Self::mxfp6()),
             "fp8" | "mxfp8" => Some(Self::mxfp8()),
             other => match parse_dtype(other) {
                 Some(DType::Sq { bits }) => Some(Self::sq(bits)),
@@ -107,6 +119,7 @@ pub fn parse_dtype(s: &str) -> Option<DType> {
         "bf16" => Some(DType::BF16),
         "f16" => Some(DType::F16),
         "fp8" | "mxfp8" => Some(DType::MXFP8),
+        "fp6" | "mxfp6" => Some(DType::MXFP6),
         "nvfp4" => Some(DType::NVFP4),
         "q8row" | "i8row" => Some(DType::Q8Row),
         // `sq4`, `sq2`, …: одноблобный формат движка на 1..=8 бит.
@@ -125,6 +138,7 @@ pub fn dtype_name(dt: DType) -> String {
         DType::F16 => "f16".into(),
         DType::BF16 => "bf16".into(),
         DType::NVFP4 => "nvfp4".into(),
+        DType::MXFP6 => "mxfp6".into(),
         DType::MXFP8 => "mxfp8".into(),
         DType::Sq { bits } => format!("sq{bits}"),
         DType::Q8Row => "q8row".into(),

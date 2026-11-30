@@ -158,6 +158,24 @@ impl CudaBackend {
                 Ok(())
             }
 
+            DType::MXFP6 => {
+                let qk = if bf16 {
+                    crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context_bf16(&ctx)?
+                } else {
+                    crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?
+                };
+                crate::ops::gemm::dispatch::mxfp6_linear(
+                    &qk,
+                    &ctx,
+                    &stream,
+                    x_buf.slice(),
+                    out_buf.slice_mut(),
+                    w,
+                    m,
+                    bf16,
+                )
+            }
+
             DType::MXFP8 => {
                 use half::f16;
 
@@ -546,6 +564,16 @@ impl CudaBackend {
                     k as u32,
                 )
             }
+            DType::MXFP6 => crate::ops::gemm::dispatch::mxfp6_linear_prequant(
+                &ctx,
+                &stream,
+                p_buf.slice(),
+                s_buf.slice(),
+                out_buf.slice_mut(),
+                w,
+                m as u32,
+                out_bf16,
+            ),
             DType::MXFP8 => crate::ops::gemm::dispatch::mxfp8_linear_prequant(
                 &ctx,
                 &stream,

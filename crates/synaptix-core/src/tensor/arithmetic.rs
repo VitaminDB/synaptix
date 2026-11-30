@@ -3,8 +3,8 @@ use crate::dtype::DType;
 use crate::error::Result;
 use crate::tensor::Tensor;
 use crate::tensor::ops::{
-    run_binary, run_linear_quant, run_linear_quant_bias, run_matmul, run_quantize_mxfp8,
-    run_quantize_ggml, run_quantize_nvfp4, run_quantize_sq, run_unary,
+    run_binary, run_linear_quant, run_linear_quant_bias, run_matmul, run_quantize_mxfp6,
+    run_quantize_mxfp8, run_quantize_ggml, run_quantize_nvfp4, run_quantize_sq, run_unary,
 };
 use crate::tensor::quant::QuantWeight;
 
@@ -28,6 +28,7 @@ impl Tensor {
     pub fn linear_quant_bias(&self, weight: &QuantWeight, bias: Option<&Tensor>) -> Result<Self> { run_linear_quant_bias(self, weight, bias) }
     pub fn quantize_to_nvfp4(&self) -> Result<QuantWeight> { run_quantize_nvfp4(self) }
     pub fn quantize_to_mxfp8(&self) -> Result<QuantWeight> { run_quantize_mxfp8(self) }
+    pub fn quantize_to_mxfp6(&self) -> Result<QuantWeight> { run_quantize_mxfp6(self) }
     /// Квант в SQ`bits` (1..=8 бит, супер-блоки по 256): F16/BF16 `[n, k]`.
     pub fn quantize_to_sq(&self, bits: u8) -> Result<QuantWeight> { run_quantize_sq(self, bits) }
     /// Квант в одноблобный формат ggml на устройстве (`GgmlType::Iq3S128`):
@@ -52,6 +53,7 @@ impl Tensor {
         };
         Ok(match quant {
             DType::NVFP4 if n % 64 == 0 && k % 64 == 0 => Some(half()?.to_dtype(DType::F16)?.quantize_to_nvfp4()?),
+            DType::MXFP6 if k % 32 == 0 => Some(half()?.quantize_to_mxfp6()?),
             DType::MXFP8 if k % 32 == 0 => Some(half()?.to_dtype(DType::F16)?.quantize_to_mxfp8()?),
             DType::Sq { bits } if k % 32 == 0 => Some(half()?.quantize_to_sq(bits)?),
             DType::Q8Row => Some(self.quantize_to_q8row()?),
@@ -117,9 +119,10 @@ impl Tensor {
     pub fn quantize_to(&self, dtype: DType) -> Result<QuantWeight> {
         match dtype {
             DType::NVFP4 => self.quantize_to_nvfp4(),
+            DType::MXFP6 => self.quantize_to_mxfp6(),
             DType::MXFP8 => self.quantize_to_mxfp8(),
             DType::Sq { bits } => self.quantize_to_sq(bits),
-            _ => Err(crate::error::SynaptixError::Unsupported("quantize_to: формат не квантованный вес (NVFP4/MXFP8/SQ)")),
+            _ => Err(crate::error::SynaptixError::Unsupported("quantize_to: формат не квантованный вес (NVFP4/MXFP6/MXFP8/SQ)")),
         }
     }
 
