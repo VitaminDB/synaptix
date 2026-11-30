@@ -307,7 +307,7 @@ impl FlashSplitQ6Kernels {
 }
 
 pub(crate) fn flash_v6_enabled() -> bool {
-    false
+    true
 }
 
 pub(crate) fn flash_v5_bshd_enabled() -> bool {

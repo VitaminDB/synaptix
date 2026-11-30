@@ -91,7 +91,7 @@ pub fn flash_splitq_u8(
         LaunchConfig {
             grid_dim: (t_q.div_ceil(64), b * nh, 1),
             block_dim: (160, 1, 1),
-            shared_mem_bytes: 2 * 2 * 32 * (d + 8) * 2,
+            shared_mem_bytes: 3 * 64 * d * 2,
         }
     } else if use_v5 {
         LaunchConfig {
