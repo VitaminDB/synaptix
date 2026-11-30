@@ -27,8 +27,11 @@
 | 2026-11-28 | inkling2-mini-native | то же | 4K zero-copy (64 слота) — + ping-pong DMA префилла, без 240 memset в графе | CLI `ink2_long` | префилл 968 → **1279 ток/с** (+32 %), декод 61,6 → **65,9 ток/с** (+7 %) |
 | 2026-11-28 | inkling2-mini-native | то же | 64K zero-copy (96 слотов) — + `ink2_attn_gqa` (≥32K) + ping-pong DMA префилла | CLI `ink2_long` | префилл 1299 → **1972 ток/с** (+52 %, 50,5 → 33,2 с), декод 57,5 → **61,8 ток/с** (+7,5 %; KL 0,0014, top-1 63/64) |
 | 2026-11-29 | qwen3.8-flash-next-uncensored | NVFP4/MXFP8 (64,6 ГБ экспертов в RAM) | чат 8K+2K (до → после: zero-copy FP4 Tensor Core `gemv_indexed` + CUDA-графы по умолчанию + многотокенный MTP + `SuffixDrafter`, T∈{2,4}) | CLI `qwen4exp_bench` | ход 0 декод 34,2 → **45,2 ток/с** (+32 %), ход 1 декод 28,7 → **44,0 ток/с** (+53 %; 2,64–2,81 ток/прогон, принято 80–86 %), префилл 1506 / 805 ток/с |
+| 2026-11-30 | ling-3-2-air (KDA+MLA MoE 512/8) | NVFP4 эксперты / MXFP8 (63,3 ГБ в RAM, 112 слотов/слой) | 51K контекст, 2000 новых токенов, `resume_at` KDA-снимок | служба | декод **48,6 ток/с**, переиспользование префикса **98,2 %** (`50337/51242`) |
+| 2026-11-30 | ling-3-2-air (KV с диска) | то же | выгрузка → повторная загрузка, `KvHeadBundle` (`SYNKVH2`, 4365 ток., 106 МБ) | служба | загрузка модели 1,1 с, подъём головы с диска **0,49 с** |
+| 2026-11-30 | ling-3-2-air (видео + эталоны) | то же + VisionTower (CLIP norm + 3D M-RoPE) | 8 видео (4,8 с ср.) и 5 сцен ОТК 6–7,5K токенов (PNG + видео) | служба | 8,3–14,1 с на сцену (ср. **12,2 с**), префилл ~1,7–1,8 тыс. ток/с, декод **~58 ток/с** |
 
-Qwen3.8-27B, Qwen4Exp, Inkling-2 — подробные таблицы в их документах (ссылки ниже); сюда переносить при новых замерах.
+Подробности по оптимизациям и KV-кэшу: [tips/cuda_optimization.md](tips/cuda_optimization.md), [tips/kv_cache.md](tips/kv_cache.md).
 
 ## Видео
 
@@ -107,12 +110,11 @@ YuE2, ACE-Step, Silero, OmniVoice, VoxCPM, GigaAM — нет замера.
 | 2026-11-27 | MiniMax Music 3 LM → MXFP8, 252 тензора | 30 с, 13,9 → 7,2 ГБ |
 | 2026-11-27 | Fish Drama 3 (основа с экспертами FP8 → MXFP8), 390 тензоров | 159 с, 67,2 → 34,7 ГБ (бандл 41,1 ГБ) |
 
-## Подробные документы
-- `docs/hy4_flash.md` — Hy4-flash: декод, DFly2, картинки.
-- `docs/OPTIMIZATION-2026-10.md` — H3, LTX, FLUX, Qwen-Image: слитые ядра, кванты (октябрь 2026).
-- `docs/QWEN38-27B-FULL-CONTEXT-2026-11.md` — Qwen3.8-27B на полном контексте.
-- `docs/INKLING2-MINI-PORT.md` — Inkling-2.
-- `docs/todo.md` — планы, в том числе по производительности.
+## Связанные документы
+- [README.md](README.md) — оглавление документации.
+- [tips/cuda_optimization.md](tips/cuda_optimization.md) — приёмы оптимизации на CUDA.
+- [tips/kv_cache.md](tips/kv_cache.md) — KV-кэш, префиксы и `KvHeadBundle`.
+- [todo.md](todo.md) — планы по производительности.
 
 ## Парковка голов ролей (28.11.2026, qwen3.8-flash-next-uncensored, RTX 5090 Laptop)
 
