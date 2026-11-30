@@ -23,7 +23,7 @@ use crate::loader::{Ling32Weights, LoadError};
 use crate::model::{Ling32Model, ModelCache};
 
 const PREFILL_CHUNK: usize = 8192;
-const VRAM_RESERVE_BYTES: usize = 3 << 30;
+const VRAM_RESERVE_BYTES: usize = 4 << 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
@@ -134,7 +134,7 @@ impl Ling32Pipeline {
                     .unwrap_or(0),
                 _ => 0,
             };
-            let dense_est: usize = 4 << 30;
+            let dense_est: usize = 7 << 30;
             let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
             let avail = free.saturating_sub(dense_est + kv_est + VRAM_RESERVE_BYTES);
             let expert_bytes: usize = 3_400_000;

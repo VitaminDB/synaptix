@@ -742,25 +742,87 @@ impl Ling32Model {
             return routed.add(&shared_out).map_err(fe);
         }
 
-        // Префилл по бакетам экспертов на GPU
+        // Префилл: забираем индексы/веса на хост и обновляем статистику экспертов
         let idx_host: Vec<u32> = idx_gpu.to_vec1::<u32>().map_err(fe)?;
         let w_host: Vec<f32> = w_gpu.to_vec1::<f32>().map_err(fe)?;
-        let e_n = cfg.num_experts;
-        let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e_n];
         {
             let mut counts = moe.counts.lock().unwrap_or_else(|e| e.into_inner());
-            for tok in 0..t {
-                for s in 0..k {
-                    let e = idx_host[tok * k + s] as usize;
-                    let w = w_host[tok * k + s];
-                    buckets[e].push((tok, w));
-                    counts[e] += 1.0;
+            for &e in &idx_host {
+                if let Some(c) = counts.get_mut(e as usize) {
+                    *c += 1.0;
                 }
             }
         }
 
         let dev = self.device;
         let acc = kern::zeros(vec![t, h], DType::F32, dev)?;
+
+        // Быстрый групповой zero-copy префилл через VRAM-слоты + gemm_grouped_dense_rows (FP8 MMA):
+        // вместо 512 отдельных fetch + nvfp4_w_repack — ~8–9 групп по половине слотов VRAM.
+        if self.ensure_zc(moe)? {
+            let pool = self.zc_pool.as_ref().unwrap();
+            let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(zc) = guard.as_ref() {
+                let mut order: Vec<u32> = (0..(t * k) as u32).collect();
+                order.sort_unstable_by_key(|p| (idx_host[*p as usize], *p));
+                let mut segs: Vec<(u32, usize, usize)> = Vec::new();
+                let mut i = 0usize;
+                while i < order.len() {
+                    let e = idx_host[order[i] as usize];
+                    let mut j = i + 1;
+                    while j < order.len() && idx_host[order[j] as usize] == e {
+                        j += 1;
+                    }
+                    segs.push((e, i, j));
+                    i = j;
+                }
+                let rows_all: Vec<u32> = order.iter().map(|p| *p / k as u32).collect();
+                let exp_all: Vec<u32> = order.iter().map(|p| idx_host[*p as usize]).collect();
+                let w_alpha_all: Vec<f32> = order
+                    .iter()
+                    .map(|p| {
+                        let e = idx_host[*p as usize] as usize;
+                        w_host[*p as usize] * moe.alpha_dn[e]
+                    })
+                    .collect();
+                let xc = kern::contig(hn)?;
+                let group = (zc.slots() / 2).max(1);
+                for g in segs.chunks(group) {
+                    let ids: Vec<u32> = g.iter().map(|s| s.0).collect();
+                    let idx_g = Tensor::from_slice(&ids, &[ids.len()], dev).map_err(fe)?;
+                    let (gu_t, dn_t, _) = zc.stage(pool, &idx_g)?;
+                    let (r0, r1) = (g[0].1, g[g.len() - 1].2);
+                    let segments: Vec<(u32, u32, u32)> = g
+                        .iter()
+                        .enumerate()
+                        .map(|(u, s)| (u as u32, (s.1 - r0) as u32, (s.2 - r0) as u32))
+                        .collect();
+                    let row_idx = Tensor::from_slice(&rows_all[r0..r1], &[r1 - r0], dev).map_err(fe)?;
+                    let gu = gu_t.gemm_grouped_dense_rows(&xc, Some(&row_idx), &segments, true).map_err(fe)?;
+                    let exp_ids_g = Tensor::from_slice(&exp_all[r0..r1], &[r1 - r0], dev).map_err(fe)?;
+                    let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&exp_ids_g), moe.expert_limit)?;
+                    let dn = dn_t.gemm_grouped_dense_rows(&act, None, &segments, true).map_err(fe)?;
+                    let dn_f32 = kern::to(&dn, DType::F32)?;
+                    let w_t = Tensor::from_slice(&w_alpha_all[r0..r1], &[r1 - r0, 1], dev).map_err(fe)?;
+                    let weighted = dn_f32.broadcast_mul(&w_t).map_err(fe)?;
+                    kern::scatter_add(&acc, &weighted, &row_idx)?;
+                }
+                drop(guard);
+                let routed = kern::to(&acc, ACT)?;
+                return routed.add(&shared_out).map_err(fe);
+            }
+        }
+
+        // Фолбэк по бакетам экспертов (пока зеркало в RAM ещё докопируется)
+        let e_n = cfg.num_experts;
+        let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e_n];
+        for tok in 0..t {
+            for s in 0..k {
+                let e = idx_host[tok * k + s] as usize;
+                let w = w_host[tok * k + s];
+                buckets[e].push((tok, w));
+            }
+        }
         for (e, pairs) in buckets.iter().enumerate() {
             if pairs.is_empty() {
                 continue;
