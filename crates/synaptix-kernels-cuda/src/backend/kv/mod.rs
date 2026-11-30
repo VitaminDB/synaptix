@@ -252,8 +252,8 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("flash_window_dev: out non-cuda"))?;
-        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
-        crate::ops::attention::prefill::splitq::flash_splitq_window_u8_dev(
+        let kernels = crate::ops::attention::prefill::fa4::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::fa4::flash_splitq_window_u8_dev(
             &kernels,
             &stream,
             dtype,
@@ -513,9 +513,9 @@ impl CudaBackend {
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported(
             "cuda flash_prefill_dev: out non-cuda",
         ))?;
-        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
+        let kernels = crate::ops::attention::prefill::fa4::FlashSplitQKernels::for_context(&ctx)?;
         if d == 512 {
-            return crate::ops::attention::prefill::splitq::flash_splitq_hd512_u8(
+            return crate::ops::attention::prefill::fa4::flash_splitq_hd512_u8(
                 &kernels,
                 &stream,
                 dtype,
@@ -527,7 +527,7 @@ impl CudaBackend {
                 v_lo.byte_offset(),
                 out_buf.slice_mut(),
                 0,
-                crate::ops::attention::prefill::splitq::Hd512Tkv::Device(tc_buf.slice(), tc_lo.byte_offset()),
+                crate::ops::attention::prefill::fa4::Hd512Tkv::Device(tc_buf.slice(), tc_lo.byte_offset()),
                 b as u32,
                 nh as u32,
                 nkv as u32,
@@ -537,7 +537,7 @@ impl CudaBackend {
                 t_stride,
             );
         }
-        crate::ops::attention::prefill::splitq::flash_splitq_u8_dev(
+        crate::ops::attention::prefill::fa4::flash_splitq_u8_dev(
             &kernels,
             &stream,
             q_buf.slice(),

@@ -110,8 +110,8 @@ impl CudaBackend {
             AttnMode::FlashDecode => false,
         };
         if use_fa4 {
-            let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
-            return crate::ops::attention::prefill::splitq::flash_splitq_u8(
+            let kernels = crate::ops::attention::prefill::fa4::FlashSplitQKernels::for_context(&ctx)?;
+            return crate::ops::attention::prefill::fa4::flash_splitq_u8(
                 &kernels,
                 &stream,
                 q_buf.slice(),
@@ -440,8 +440,8 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("flash_window: out non-cuda"))?;
-        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
-        crate::ops::attention::prefill::splitq::flash_splitq_window_u8(
+        let kernels = crate::ops::attention::prefill::fa4::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::fa4::flash_splitq_window_u8(
             &kernels,
             &stream,
             dtype,
@@ -514,8 +514,8 @@ impl CudaBackend {
                 &k8, &stream, (q_buf.slice(), 0), (k_buf.slice(), 0), (v_buf.slice(), 0), out_buf.slice_mut(), b, h, s_q, s_kv, scale, true,
             );
         }
-        let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
-        crate::ops::attention::prefill::splitq::flash_splitq_u8(
+        let kernels = crate::ops::attention::prefill::fa4::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::fa4::flash_splitq_u8(
             &kernels,
             &stream,
             q_buf.slice(),
@@ -688,7 +688,7 @@ impl CudaBackend {
         }
 
         if t_q > 1
-            && crate::ops::attention::prefill::mxfp8_splitq::splitq_shape_ok(
+            && crate::ops::attention::prefill::mxfp8::splitq::splitq_shape_ok(
                 d as u32,
                 q_dtype,
                 k_lo.byte_offset(),
@@ -698,9 +698,9 @@ impl CudaBackend {
             )
         {
             if let Some(k2) =
-                crate::ops::attention::prefill::mxfp8_splitq::FlashMxfp8SplitqKernels::try_for_context(&ctx)
+                crate::ops::attention::prefill::mxfp8::splitq::FlashMxfp8SplitqKernels::try_for_context(&ctx)
             {
-                return crate::ops::attention::prefill::mxfp8_splitq::flash_mxfp8_splitq_u8(
+                return crate::ops::attention::prefill::mxfp8::splitq::flash_mxfp8_splitq_u8(
                     &k2,
                     &stream,
                     q_buf.slice(),
@@ -731,8 +731,8 @@ impl CudaBackend {
 
         if t_q > 1 && (d == 128 || d == 256) {
             let kernels =
-                crate::ops::attention::prefill::mxfp8::FlashMxfp8PrefillKernels::for_context(&ctx)?;
-            return crate::ops::attention::prefill::mxfp8::flash_mxfp8_prefill_u8(
+                crate::ops::attention::prefill::mxfp8::fallback::FlashMxfp8PrefillKernels::for_context(&ctx)?;
+            return crate::ops::attention::prefill::mxfp8::fallback::flash_mxfp8_prefill_u8(
                 &kernels,
                 &stream,
                 q_buf.slice(),

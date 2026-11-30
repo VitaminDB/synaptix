@@ -8,7 +8,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 use synaptix_core::dtype::DType;
-use synaptix_kernels_cuda::ops::attention::prefill::splitq::{flash_splitq_hd512_u8, Hd512Tkv, 
+use synaptix_kernels_cuda::ops::attention::prefill::fa4::{flash_splitq_hd512_u8, Hd512Tkv, 
     flash_splitq_u8, flash_splitq_u8_dev, FlashSplitQKernels,
 };
 
