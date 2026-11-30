@@ -6,7 +6,7 @@
 use cudarc::driver::CudaSlice;
 use half::f16;
 
-use synaptix_kernels_cuda::best_cu::gemm::gemm_nvfp4::{
+use synaptix_kernels_cuda::gemm::nvfp4::{
     gemm_nvfp4_full_cfg_view, GemmNvfp4FullKernels, Nvfp4FullCfg,
 };
 use synaptix_kernels_cuda::elementwise::quant::{

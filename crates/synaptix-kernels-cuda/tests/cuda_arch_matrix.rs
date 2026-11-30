@@ -9,7 +9,7 @@
 //! Только компиляция, без загрузки в контекст (PTX под `sm_90a` на карте
 //! sm_120 не загрузить). Нужен NVRTC, карта не нужна.
 
-use synaptix_kernels_cuda::kernels::compile::compile_ptx_only;
+use synaptix_kernels_cuda::runtime::compile::compile_ptx_only;
 
 const ARCHES: &[&str] = &["sm_80", "sm_86", "sm_89", "sm_90a", "sm_120a"];
 

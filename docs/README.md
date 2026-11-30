@@ -9,6 +9,7 @@
 | CLI | [cli.md](cli.md) | Справочник по всем подкомандам `synaptix` |
 | Служба | [service.md](service.md) | Архитектура `synaptixd`, клиент `synaptixctl`, IPC, KV-кэш, медиа, LoRA |
 | Замеры | [performance.md](performance.md) | Живая таблица производительности всех моделей («было → стало») |
+| Аудит | [optimization_audit.md](optimization_audit.md) | Статус fused-ядер, zero-copy MoE, CUDA-графов и KV-Head по всем моделям |
 | Планы | [todo.md](todo.md) | Актуальные задачи и незавершённые улучшения |
 
 ## Бэкенды и инструменты (`backends/`)

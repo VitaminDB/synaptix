@@ -5,7 +5,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::f16;
 use rayon::prelude::*;
 
-use synaptix_kernels_cuda::best_cu::gemv::gemv_nvfp4::{
+use synaptix_kernels_cuda::gemm::gemv_nvfp4::{
     nvfp4_mma_gemv_shuf_f16, nvfp4_w_repack, Nvfp4MmaGemvShufKernels,
 };
 use synaptix_kernels_cuda::elementwise::quant::{

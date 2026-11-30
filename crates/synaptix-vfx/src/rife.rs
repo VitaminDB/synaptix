@@ -74,7 +74,7 @@ pub struct Rife {
 
 impl Rife {
     pub fn load(g: Arc<Gpu>, wts: &Weights) -> Result<Self> {
-        let module = synaptix_kernels_cuda::kernels::compile::compile_module_with_opts(&g.ctx, include_str!("rife.cu"), "synaptix-vfx/rife.cu", &[], None)
+        let module = synaptix_kernels_cuda::runtime::compile::compile_module_with_opts(&g.ctx, include_str!("rife.cu"), "synaptix-vfx/rife.cu", &[], None)
             .map_err(|e| Error::Cuda(e.to_string()))?;
         let f = |n: &str| module.load_function(n).map_err(|e| Error::Cuda(format!("{n}: {e:?}")));
         let k = K {

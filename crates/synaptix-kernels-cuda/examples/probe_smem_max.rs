@@ -42,7 +42,7 @@ fn main() {
         default_max as f64 / 1024.0
     );
 
-    let module = synaptix_kernels_cuda::kernels::compile::compile_module_with_opts(
+    let module = synaptix_kernels_cuda::runtime::compile::compile_module_with_opts(
         &ctx,
         SRC,
         "touch_smem.cu",

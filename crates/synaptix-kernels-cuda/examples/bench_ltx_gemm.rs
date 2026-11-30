@@ -440,14 +440,14 @@ fn main() {
         for (m, n, k) in shapes {
             let x = Tensor::randn(vec![m, k], Device::Cpu).unwrap().to_device(dev).unwrap().mul_scalar(0.1).unwrap().to_dtype(DType::BF16).unwrap();
             let w = Tensor::randn(vec![n, k], Device::Cpu).unwrap().to_device(dev).unwrap().mul_scalar(0.1).unwrap().to_dtype(DType::BF16).unwrap();
-            synaptix_kernels_cuda::best_cu::gemm::gemm_bf16::set_bf16_cfg_override(None);
+            synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(None);
             let yd = x.linear(&w).unwrap().to_dtype(DType::F32).unwrap();
-            synaptix_kernels_cuda::best_cu::gemm::gemm_bf16::set_bf16_cfg_override(Some(&cfg));
+            synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(Some(&cfg));
             let yn = x.linear(&w).unwrap().to_dtype(DType::F32).unwrap();
             let m_sub = (m / 3).max(1);
             let x_sub = x.narrow(0, 0, m_sub).unwrap().contiguous().unwrap();
             let yn_sub = x_sub.linear(&w).unwrap().to_dtype(DType::F32).unwrap();
-            synaptix_kernels_cuda::best_cu::gemm::gemm_bf16::set_bf16_cfg_override(None);
+            synaptix_kernels_cuda::gemm::bf16::set_bf16_cfg_override(None);
             // Независимый f32-референс (ядро gemm_f32, другой загрузчик) — ловит
             // системные баги общего bf16-загрузчика, которые cfg-vs-default скрыл бы.
             let x32 = x.to_dtype(DType::F32).unwrap();

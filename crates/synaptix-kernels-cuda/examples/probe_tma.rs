@@ -12,7 +12,7 @@ use std::ffi::c_void;
 
 use cudarc::driver::sys;
 use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
-use synaptix_kernels_cuda::kernels::compile::{compile_module_with_opts, load_fn};
+use synaptix_kernels_cuda::runtime::compile::{compile_module_with_opts, load_fn};
 
 const ROWS: u32 = 64;
 const COLS: u32 = 128;

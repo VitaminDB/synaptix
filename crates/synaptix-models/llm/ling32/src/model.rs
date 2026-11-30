@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use synaptix_core::device::cuda::OffloadPinCacheGuard;
+use synaptix_llm_common::zc_runtime::ZeroCopyMirror;
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
@@ -494,10 +494,7 @@ fn load_kv_b_absorbed(w: &Ling32Weights, layer: usize, nh: usize, nope: usize, v
 }
 
 pub struct Ling32Model {
-    /// Первое поле: гард останавливает и джойнит фоновых копировщиков и
-    /// синхронизирует DMA раньше, чем освобождаются `layers` (`ZcLayer`) и
-    /// `expert_source` (`mmap`), на которые они ссылаются.
-    _host_mirror: Option<OffloadPinCacheGuard>,
+    zc: ZeroCopyMirror,
     pub config: Ling32Config,
     pub device: Device,
     embed: Tensor,     // [V, H] BF16
@@ -518,9 +515,9 @@ impl Ling32Model {
         max_seq: usize,
         zc_slots: usize,
         expert_source: Arc<dyn ExpertSource>,
-        zc_pool: Option<Arc<ZcPool>>,
-        host_mirror: Option<OffloadPinCacheGuard>,
+        zc: ZeroCopyMirror,
     ) -> R<Self> {
+        let zc_pool = zc.pool();
         let cfg = w.config.clone();
         let t = &cfg.text;
         let nh = t.num_attention_heads;
@@ -624,7 +621,7 @@ impl Ling32Model {
             expert_source,
             zc_pool,
             zc_slots,
-            _host_mirror: host_mirror,
+            zc,
         })
     }
 
@@ -642,8 +639,8 @@ impl Ling32Model {
         self.layers.iter().filter(|l| matches!(l.mlp, MlpBlock::Moe(_))).count()
     }
 
-    pub fn host_mirror(&self) -> Option<&OffloadPinCacheGuard> {
-        self._host_mirror.as_ref()
+    pub fn zc_mirror(&self) -> &ZeroCopyMirror {
+        &self.zc
     }
 
     fn ensure_zc(&self, moe: &MoeBlock) -> R<bool> {

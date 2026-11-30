@@ -9,7 +9,7 @@ extern "C" __global__ void smaxnreg_probe(int *out) {
 "#;
 fn main() {
     let ctx = synaptix_core::device::cuda::get(0).expect("ctx");
-    match synaptix_kernels_cuda::kernels::compile::compile_module_with_opts(&ctx, SRC, "smaxnreg.cu", &[], Some("sm_120a")) {
+    match synaptix_kernels_cuda::runtime::compile::compile_module_with_opts(&ctx, SRC, "smaxnreg.cu", &[], Some("sm_120a")) {
         Ok(m) => match m.load_function("smaxnreg_probe") {
             Ok(_) => println!("OK: setmaxnreg компилится под sm_120a — register reallocation доступна → warp-spec может пробить cliff"),
             Err(e) => println!("LOAD FAIL: {e:?}"),

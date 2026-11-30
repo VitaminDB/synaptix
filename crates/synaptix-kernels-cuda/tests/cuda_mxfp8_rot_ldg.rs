@@ -5,7 +5,7 @@
 use cudarc::driver::CudaSlice;
 use half::f16;
 
-use synaptix_kernels_cuda::best_cu::gemm::gemm_mxfp8::{gemm_mxfp8, gemm_mxfp8_rot, GemmMxFp8Kernels};
+use synaptix_kernels_cuda::gemm::mxfp8::{gemm_mxfp8, gemm_mxfp8_rot, GemmMxFp8Kernels};
 use synaptix_kernels_cuda::elementwise::quant::{mxfp8_quant_natural, Mxfp8QuantKernels};
 
 fn det_f16(seed: u64, n: usize, scale: f32) -> Vec<f16> {

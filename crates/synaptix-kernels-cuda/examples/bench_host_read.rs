@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
-use synaptix_kernels_cuda::kernels::compile::{compile_module, load_fn};
+use synaptix_kernels_cuda::runtime::compile::{compile_module, load_fn};
 
 const SRC: &str = r#"
 #define RD(NAME, T, XOR)                                                          \

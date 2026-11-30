@@ -90,8 +90,8 @@ fn pinned_read_bandwidth_wide_loads() {
 extern "C" __global__ void copy16(const uint4* __restrict__ s, uint4* __restrict__ d, unsigned long long n) {
     for (unsigned long long i = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; i < n; i += (unsigned long long)gridDim.x * blockDim.x) d[i] = s[i];
 }"#;
-    let module = synaptix_kernels_cuda::kernels::compile::compile_module(&ctx, src, "copy16.cu").unwrap();
-    let f = synaptix_kernels_cuda::kernels::compile::load_fn(&module, "copy16").unwrap();
+    let module = synaptix_kernels_cuda::runtime::compile::compile_module(&ctx, src, "copy16.cu").unwrap();
+    let f = synaptix_kernels_cuda::runtime::compile::load_fn(&module, "copy16").unwrap();
     let bytes = 64usize << 20;
     let mut host = synaptix_core::memory::pinned::PinnedBuf::new(bytes);
     host.as_mut_slice()[123] = 7;

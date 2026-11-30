@@ -12,7 +12,7 @@
 //! cargo run -p synaptix-kernels-cuda --features cuda --release --example probe_ldmatrix
 
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
-use synaptix_kernels_cuda::kernels::compile::{compile_module_with_opts, load_fn};
+use synaptix_kernels_cuda::runtime::compile::{compile_module_with_opts, load_fn};
 
 const SRC: &str = r#"
 extern "C" __global__ void probe_ldmatrix(

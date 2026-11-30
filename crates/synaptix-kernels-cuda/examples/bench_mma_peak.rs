@@ -49,13 +49,13 @@ extern "C" __global__ void mma_peak_f16acc(float* out, int iters) {
 fn main() {
     let ctx = synaptix_core::device::cuda::get(0).expect("ctx");
     let stream = synaptix_core::device::cuda::default_stream(0).expect("stream");
-    let module = synaptix_kernels_cuda::kernels::compile::compile_module(&ctx, SRC, "mma_peak.cu").expect("compile");
+    let module = synaptix_kernels_cuda::runtime::compile::compile_module(&ctx, SRC, "mma_peak.cu").expect("compile");
     let out = stream.alloc_zeros::<f32>(4).unwrap();
     let iters: i32 = 20000;
     // grid: насытить все SM варпами: 82 SM × 12 warps = 4 блока по 256 на SM
     let cfg = LaunchConfig { grid_dim: (82 * 4, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
     for name in ["mma_peak", "mma_peak_f16acc"] {
-        let f = synaptix_kernels_cuda::kernels::compile::load_fn(&module, name).expect("fn");
+        let f = synaptix_kernels_cuda::runtime::compile::load_fn(&module, name).expect("fn");
         for _ in 0..2 {
             let mut b = stream.launch_builder(&f);
             b.arg(&out).arg(&iters);

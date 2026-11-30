@@ -2,20 +2,17 @@
 //! чанкованный префилл и декод через CUDA-граф.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::grad::no_grad;
 use synaptix_core::tensor::Tensor;
-use synaptix_llm_common::expert_mirror as em;
+use synaptix_llm_common::zc_runtime::{MoeZeroCopyModel, ZeroCopyMirror};
 use synaptix_llm_common::generate::{
     eos_set, GenerationConfig, GenerationStats, StreamSink, TokenSampler, INTERRUPTED,
 };
 use synaptix_llm_common::kv_head::{KvHeadBundle, KvHeadPipeline, KvHeadSession};
-use synaptix_llm_common::moe::ExpertSource;
-use synaptix_llm_common::moe_zc::ZcPool;
 use synaptix_llm_common::placement::PlacementProbe;
 use synaptix_llm_common::ModelError;
 use synaptix_tokenizer::hf::HfTokenizer;
@@ -126,6 +123,12 @@ pub struct Ling32Pipeline {
     vision: Option<Ling32Vision>,
 }
 
+impl MoeZeroCopyModel for Ling32Pipeline {
+    fn zc_mirror(&self) -> &ZeroCopyMirror {
+        self.model.zc_mirror()
+    }
+}
+
 impl Ling32Pipeline {
     pub fn load(path: impl AsRef<Path>, device: Device, max_seq_override: Option<usize>) -> Result<Self, PipelineError> {
         let w = Ling32Weights::open(path).map_err(|e: LoadError| PipelineError::Load(e.to_string()))?;
@@ -137,70 +140,36 @@ impl Ling32Pipeline {
             .map_err(|e| PipelineError::Tokenize(e.to_string()))?;
         let chat_template = w.chat_template.clone();
 
-        // Закреплённое зеркало NVFP4-экспертов в RAM (~63.3 ГБ) для zero-copy декода
-        let stacks = Arc::new(w.stacks());
-        let ranges = em::mirror_ranges_natural(&*stacks, device);
-        let experts_bytes: u64 = ranges.iter().map(|r| r.bytes.len() as u64).sum();
-        let (host_mirror, mirror_budget) = if device.is_cuda() {
-            match em::host_mirror(&ranges, "ling32") {
-                Some((g, b)) => (Some(g), Some(b as u64)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        let expert_source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(stacks.clone()));
-
         let n_moe = w.config.text.num_hidden_layers.saturating_sub(w.config.text.first_k_dense_replace);
-        let zc_pool = host_mirror.is_some().then(|| {
-            let pool = ZcPool::new(device);
-            pool.set_min_slots(8);
-            pool
-        });
+        let (zc, expert_source) = ZeroCopyMirror::open(
+            w.stacks(),
+            device,
+            "ling32",
+            n_moe,
+            w.config.text.num_experts,
+            8,
+        );
+        let placement = zc.placement();
+        let model = Ling32Model::load(&w, device, max_seq, 0, expert_source, zc)?;
 
-        let placement = (n_moe > 0 && w.config.text.num_experts > 0).then(|| {
-            PlacementProbe::for_zc(
-                n_moe,
-                w.config.text.num_experts,
-                experts_bytes,
-                zc_pool.clone(),
-                mirror_budget,
-            )
-        });
-
-        // Сначала загружаем плотные веса, чтобы измерить точную свободную VRAM без гаданий
-        let model = Ling32Model::load(&w, device, max_seq, 0, expert_source, zc_pool.clone(), host_mirror)?;
-
-        if let Some(pool) = &zc_pool {
-            let free = match device {
-                Device::Cuda(ord) => synaptix_core::device::cuda::mem_info(ord)
-                    .map(|(f, _)| f)
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
-            let avail = free.saturating_sub(kv_est + VRAM_RESERVE_BYTES);
-            let inter = w.config.text.moe_intermediate_size;
-            let h = w.config.text.hidden_size;
-            let slot_bytes = synaptix_core::quant::matrix_blob_bytes(synaptix_core::dtype::DType::NVFP4, 2 * inter, h)
-                .and_then(|(a, b)| {
-                    synaptix_core::quant::matrix_blob_bytes(synaptix_core::dtype::DType::NVFP4, h, inter)
-                        .map(|(c, d)| a + b + c + d)
-                })
-                .unwrap_or(3_317_760);
-            let per_layer = (avail / (n_moe.max(1) * slot_bytes)).clamp(16, w.config.text.num_experts);
-            eprintln!(
-                "[ling32] VRAM-слотов на MoE-слой: {per_layer}/{} (свободно после плотных весов {:.1} ГБ, слот {:.2} МБ)",
-                w.config.text.num_experts,
-                free as f64 / 1e9,
-                slot_bytes as f64 / (1024.0 * 1024.0),
-            );
-            pool.set_slots_per_layer(per_layer);
-        }
-
-        if let Some(m) = model.host_mirror() {
-            m.resume();
-        }
+        let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
+        let inter = w.config.text.moe_intermediate_size;
+        let h = w.config.text.hidden_size;
+        let slot_bytes = synaptix_core::quant::matrix_blob_bytes(synaptix_core::dtype::DType::NVFP4, 2 * inter, h)
+            .and_then(|(a, b)| {
+                synaptix_core::quant::matrix_blob_bytes(synaptix_core::dtype::DType::NVFP4, h, inter)
+                    .map(|(c, d)| a + b + c + d)
+            })
+            .unwrap_or(3_317_760);
+        model.zc_mirror().configure_vram_slots(
+            n_moe,
+            w.config.text.num_experts,
+            slot_bytes,
+            kv_est,
+            VRAM_RESERVE_BYTES,
+            16,
+        );
+        model.zc_mirror().resume();
         Ok(Self { model, tokenizer, chat_template, max_seq, placement, vision: None })
     }
 
@@ -315,9 +284,7 @@ impl Ling32Pipeline {
         if session.parked {
             session.unpark_to(self.model.device)?;
         }
-        if let Some(g) = self.model.host_mirror() {
-            em::host_mirror_top_up(g, "ling32");
-        }
+        self.model.zc_mirror().top_up();
         let need = prompt_ids.len() + cfg.max_new_tokens + 1;
         if need > session.cache.max_seq {
             self.grow_session(session, need)?;
@@ -441,9 +408,7 @@ impl Ling32Pipeline {
         if session.parked {
             session.unpark_to(self.model.device)?;
         }
-        if let Some(g) = self.model.host_mirror() {
-            em::host_mirror_top_up(g, "ling32");
-        }
+        self.model.zc_mirror().top_up();
         let need = prompt_ids.len() + cfg.max_new_tokens + 1;
         if need > session.cache.max_seq {
             self.grow_session(session, need)?;

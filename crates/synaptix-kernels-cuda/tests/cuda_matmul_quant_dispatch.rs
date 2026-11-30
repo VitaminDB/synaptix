@@ -11,7 +11,7 @@ use synaptix_core::tensor::quant::QuantWeight;
 use synaptix_core::tensor::storage::{CudaBuf, Storage};
 use synaptix_core::tensor::Tensor;
 
-use synaptix_kernels_cuda::best_cu::gemm::gemm_nvfp4::Nvfp4FullCfg;
+use synaptix_kernels_cuda::gemm::nvfp4::Nvfp4FullCfg;
 use synaptix_kernels_cuda::elementwise::quant::{
     nvfp4_dequant_f16, nvfp4_scale_buffer_size, quantize_f16_to_nvfp4, Nvfp4QuantKernels,
 };

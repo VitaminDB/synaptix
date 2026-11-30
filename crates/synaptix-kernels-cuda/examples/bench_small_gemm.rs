@@ -1,10 +1,10 @@
 use cudarc::driver::CudaSlice;
 use half::bf16;
 
-use synaptix_kernels_cuda::best_cu::gemm::gemm_bf16::{
+use synaptix_kernels_cuda::gemm::bf16::{
     best_gemm_bf16_linear_u8, BestGemmBf16Kernels,
 };
-use synaptix_kernels_cuda::best_cu::gemv::mma_gemv::{gemv_bf16, MmaGemvKernels};
+use synaptix_kernels_cuda::gemm::mma_gemv::{gemv_bf16, MmaGemvKernels};
 
 fn det_bf16(seed: u64, n: usize, scale: f32) -> Vec<bf16> {
     let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);

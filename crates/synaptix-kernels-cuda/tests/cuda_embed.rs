@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
-use synaptix_kernels_cuda::embed::{
+use synaptix_kernels_cuda::elementwise::embed::{
     embed_gather_bf16, embed_gather_f16, embed_gather_f32, EmbedKernels,
 };
 

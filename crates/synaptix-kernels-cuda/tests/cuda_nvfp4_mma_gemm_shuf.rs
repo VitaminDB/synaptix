@@ -5,13 +5,13 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::f16;
 use rayon::prelude::*;
 
-use synaptix_kernels_cuda::best_cu::gemm::gemm_nvfp4::{
+use synaptix_kernels_cuda::gemm::nvfp4::{
     gemm_nvfp4_full_cfg_view, nvfp4_mma_gemm_shuf_2d_f16, nvfp4_mma_gemm_shuf_2dr_f16,
     nvfp4_mma_gemm_shuf_f16,
     nvfp4_mma_gemm_shuf_n8_f16, GemmNvfp4FullKernels,
     Gemm2drConfig, Nvfp4FullCfg, Nvfp4MmaGemmShufKernels,
 };
-use synaptix_kernels_cuda::best_cu::gemv::gemv_nvfp4::{nvfp4_w_repack, Nvfp4MmaGemvShufKernels};
+use synaptix_kernels_cuda::gemm::gemv_nvfp4::{nvfp4_w_repack, Nvfp4MmaGemvShufKernels};
 use synaptix_kernels_cuda::elementwise::quant::{
     nvfp4_dequant_f16, nvfp4_scale_buffer_size, quantize_f16_to_nvfp4, Nvfp4QuantKernels,
 };

@@ -2,6 +2,7 @@ pub mod ablit;
 pub mod config;
 pub mod expert_mirror;
 pub mod generate;
+pub mod graph_decode;
 pub mod kv_head;
 pub mod logit_eval;
 pub mod model;
@@ -14,6 +15,10 @@ pub mod rope_scaling;
 pub mod mtp;
 pub mod placement;
 pub mod weights;
+pub mod zc_runtime;
+
+pub use graph_decode::GraphedDecode;
+pub use zc_runtime::{MoeZeroCopyModel, ZeroCopyMirror};
 
 pub use config::{
     Activation, DecoderConfig, DecoderExt, GlobalAttn, LayerKind, LinearAttnConfig, MoeBranch,

@@ -8,11 +8,9 @@ use std::time::Instant;
 use synaptix_core::device::Device;
 use synaptix_core::grad::no_grad;
 use synaptix_llm_common::ablit::AblitDirs;
-use synaptix_llm_common::expert_mirror as em;
 use synaptix_llm_common::generate::{eos_set, GenerationConfig, GenerationStats, StreamSink, TokenSampler, INTERRUPTED};
 use synaptix_llm_common::kv_head::{KvHeadBundle, KvHeadPipeline, KvHeadSession};
-use synaptix_llm_common::moe::ExpertSource;
-use synaptix_llm_common::moe_zc::ZcPool;
+use synaptix_llm_common::zc_runtime::{MoeZeroCopyModel, ZeroCopyMirror};
 use synaptix_llm_common::ModelError;
 use synaptix_tokenizer::hf::HfTokenizer;
 
@@ -34,16 +32,19 @@ pub enum PipelineError {
 }
 
 pub struct GptOssPipeline {
-    /// Закреплённое зеркало экспертов в RAM (первое поле: роняется раньше модели).
-    _mirror: Option<synaptix_core::device::cuda::OffloadPinCacheGuard>,
+    zc: ZeroCopyMirror,
     pub model: GptOssModel,
     pub tokenizer: HfTokenizer,
     pub chat_template: Option<String>,
     pub config: GptOssConfig,
     pub path: PathBuf,
-    zc_pool: Option<Arc<ZcPool>>,
     max_seq: usize,
-    placement: Option<synaptix_llm_common::placement::PlacementProbe>,
+}
+
+impl MoeZeroCopyModel for GptOssPipeline {
+    fn zc_mirror(&self) -> &ZeroCopyMirror {
+        &self.zc
+    }
 }
 
 pub struct GptOssSession {
@@ -134,78 +135,54 @@ impl GptOssPipeline {
         let cfg = w.config.clone();
         let max_seq = max_seq.unwrap_or(32768).min(cfg.max_position_embeddings);
 
-        let stacks = w.stacks();
-        let ranges = em::mirror_ranges_natural(&stacks, device);
-        let experts_bytes: u64 = ranges.iter().map(|r| r.bytes.len() as u64).sum();
-        let (mirror, mirror_budget) = if matches!(device, Device::Cuda(_)) {
-            match em::host_mirror(&ranges, "gpt_oss") {
-                Some((g, b)) => (Some(g), Some(b as u64)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        let source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(Arc::new(stacks)));
-
-        let zc_pool = if matches!(device, Device::Cuda(_)) && mirror.is_some() {
-            let p = ZcPool::new(device);
-            p.set_min_slots(8);
-            Some(p)
-        } else {
-            None
-        };
-
-        let placement = (cfg.num_hidden_layers > 0 && cfg.num_local_experts > 0).then(|| {
-            synaptix_llm_common::placement::PlacementProbe::for_zc(
-                cfg.num_hidden_layers,
-                cfg.num_local_experts,
-                experts_bytes,
-                zc_pool.clone(),
-                mirror_budget,
-            )
-        });
-
-        let model = GptOssModel::load(&w, device, max_seq, source, zc_pool.clone())?;
-        if let Some(m) = &mirror {
-            m.resume();
-        }
-        let pipe = Self {
-            _mirror: mirror,
+        let (zc, source) = ZeroCopyMirror::open(
+            w.stacks(),
+            device,
+            "gpt_oss",
+            cfg.num_hidden_layers,
+            cfg.num_local_experts,
+            8,
+        );
+        let model = GptOssModel::load(&w, device, max_seq, source, zc.pool())?;
+        zc.resume();
+        let expert_bytes = (2 * cfg.intermediate_size + cfg.hidden_size)
+            * (cfg.hidden_size / 32)
+            * 17;
+        zc.configure_vram_slots(
+            cfg.num_hidden_layers,
+            cfg.num_local_experts,
+            expert_bytes,
+            0,
+            VRAM_RESERVE_BYTES,
+            8,
+        );
+        Ok(Self {
+            zc,
             model,
             tokenizer,
             chat_template: w.chat_template,
             config: cfg,
             path,
-            zc_pool,
             max_seq,
-            placement,
-        };
-        pipe.fit_zc_slots();
-        Ok(pipe)
+        })
     }
 
     pub fn placement_probe(&self) -> Option<synaptix_llm_common::placement::PlacementProbe> {
-        self.placement.clone()
+        self.zc.placement()
     }
 
-    /// Автоподбор числа VRAM-слотов zero-copy на слой по свободной памяти GPU.
     fn fit_zc_slots(&self) {
-        let (Some(pool), Device::Cuda(ord)) = (&self.zc_pool, self.model.device) else {
-            return;
-        };
-        let Ok((free, _)) = synaptix_core::device::cuda::mem_info(ord) else {
-            return;
-        };
-        let avail = free.saturating_sub(VRAM_RESERVE_BYTES);
-        // Размер 1 эксперта в MXFP4: (2*I + H) * (H/32) * 17 байт ≈ 13.22 МБ
         let expert_bytes = (2 * self.config.intermediate_size + self.config.hidden_size)
             * (self.config.hidden_size / 32)
             * 17;
-        let per_layer_budget = avail / self.config.num_hidden_layers.max(1);
-        let slots = (per_layer_budget / expert_bytes.max(1)).min(self.config.num_local_experts);
-        if slots >= 8 {
-            pool.set_slots_per_layer(slots);
-        }
+        self.zc.configure_vram_slots(
+            self.config.num_hidden_layers,
+            self.config.num_local_experts,
+            expert_bytes,
+            0,
+            VRAM_RESERVE_BYTES,
+            8,
+        );
     }
 
     pub fn set_ablit(&self, dirs: Option<Arc<AblitDirs>>) {
