@@ -530,6 +530,10 @@ impl GptOssModel {
             if let Some(ab) = &ablit {
                 x = ab.apply(l, x, 1.0)?;
             }
+            if t > 1 {
+                let n_layers = self.layers.len().max(1);
+                synaptix_llm_common::prefill_progress::add(t * (l + 1) / n_layers - t * l / n_layers);
+            }
         }
 
         let h_out = if all_logits || t == 1 {

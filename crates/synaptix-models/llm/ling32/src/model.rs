@@ -687,6 +687,10 @@ impl Ling32Model {
                 MlpBlock::Moe(m) => self.forward_moe(m, &hn2)?,
             };
             x = x.add(&mlp_out).map_err(fe)?;
+            if t > 1 {
+                let n_layers = self.layers.len().max(1);
+                synaptix_llm_common::prefill_progress::add(t * (l + 1) / n_layers - t * l / n_layers);
+            }
         }
 
         let h_last = if t == 1 {
