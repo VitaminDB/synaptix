@@ -35,8 +35,6 @@ pub struct FlashSplitQKernels {
     pub(crate) bf16_hd128_dev: CudaFunction,
     pub(crate) bf16_hd256_dev: CudaFunction,
 
-    pub(crate) f16_hd128_v5: CudaFunction,
-    pub(crate) bf16_hd128_v5: CudaFunction,
     pub(crate) bf16_hd128_win: CudaFunction,
     pub(crate) bf16_hd128_v5_win: CudaFunction,
     pub(crate) f16_hd128_win: CudaFunction,
@@ -45,11 +43,6 @@ pub struct FlashSplitQKernels {
     pub(crate) bf16_hd128_win_dev: CudaFunction,
     pub(crate) f16_hd256_win_dev: CudaFunction,
     pub(crate) bf16_hd256_win_dev: CudaFunction,
-    pub(crate) f16_hd128_bshd_facc: CudaFunction,
-    pub(crate) f16_hd128_v5_facc: CudaFunction,
-    pub(crate) f16_hd128_v5_bshd: CudaFunction,
-    pub(crate) bf16_hd128_v5_bshd: CudaFunction,
-    pub(crate) f16_hd128_v5_bshd_facc: CudaFunction,
     pub(crate) f16_hd512: CudaFunction,
     pub(crate) bf16_hd512: CudaFunction,
     pub(crate) f16_hd512_dev: CudaFunction,
@@ -88,8 +81,6 @@ impl FlashSplitQKernels {
         let bf16_hd64_dev = load_fn(&module, "flash_splitq_bf16_hd64_dev")?;
         let bf16_hd128_dev = load_fn(&module, "flash_splitq_bf16_hd128_dev")?;
         let bf16_hd256_dev = load_fn(&module, "flash_splitq_bf16_hd256_dev")?;
-        let f16_hd128_v5 = load_fn(&module, "flash_splitq5_f16_hd128")?;
-        let bf16_hd128_v5 = load_fn(&module, "flash_splitq5_bf16_hd128")?;
         let bf16_hd128_win = load_fn(&module, "flash_splitq_bf16_hd128_win")?;
         let bf16_hd128_v5_win = load_fn(&module, "flash_splitq5_bf16_hd128_win")?;
         let f16_hd128_win = load_fn(&module, "flash_splitq_f16_hd128_win")?;
@@ -98,11 +89,6 @@ impl FlashSplitQKernels {
         let bf16_hd128_win_dev = load_fn(&module, "flash_splitq_bf16_hd128_win_dev")?;
         let f16_hd256_win_dev = load_fn(&module, "flash_splitq_f16_hd256_win_dev")?;
         let bf16_hd256_win_dev = load_fn(&module, "flash_splitq_bf16_hd256_win_dev")?;
-        let f16_hd128_bshd_facc = load_fn(&module, "flash_splitq_f16_hd128_bshd_facc")?;
-        let f16_hd128_v5_facc = load_fn(&module, "flash_splitq5_f16_hd128_facc")?;
-        let f16_hd128_v5_bshd = load_fn(&module, "flash_splitq5_f16_hd128_bshd")?;
-        let bf16_hd128_v5_bshd = load_fn(&module, "flash_splitq5_bf16_hd128_bshd")?;
-        let f16_hd128_v5_bshd_facc = load_fn(&module, "flash_splitq5_f16_hd128_bshd_facc")?;
         let f16_hd512 = load_fn(&module, "flash_splitq_f16_hd512")?;
         let bf16_hd512 = load_fn(&module, "flash_splitq_bf16_hd512")?;
         let f16_hd512_dev = load_fn(&module, "flash_splitq_f16_hd512_dev")?;
@@ -116,7 +102,7 @@ impl FlashSplitQKernels {
             .map_err(|e| SynaptixError::Cuda(format!("set_attribute flash_splitq hd512 shared: {e:?}")))?;
         }
 
-        for func in [&f16_hd128_v5, &bf16_hd128_v5, &bf16_hd128_v5_win, &f16_hd128_v5_win, &f16_hd128_v5_facc, &f16_hd128_v5_bshd, &bf16_hd128_v5_bshd, &f16_hd128_v5_bshd_facc] {
+        for func in [&bf16_hd128_v5_win, &f16_hd128_v5_win] {
             func.set_attribute(
                 CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 96 * 1024,
@@ -135,7 +121,6 @@ impl FlashSplitQKernels {
             &bf16_hd64_bshd,
             &f16_hd128_bshd,
             &bf16_hd128_bshd,
-            &f16_hd128_bshd_facc,
             &bf16_hd128_win,
             &f16_hd128_win,
             &f16_hd128_win_dev,
@@ -172,8 +157,6 @@ impl FlashSplitQKernels {
             bf16_hd64_dev,
             bf16_hd128_dev,
             bf16_hd256_dev,
-            f16_hd128_v5,
-            bf16_hd128_v5,
             bf16_hd128_win,
             bf16_hd128_v5_win,
             f16_hd128_win,
@@ -182,11 +165,6 @@ impl FlashSplitQKernels {
             bf16_hd128_win_dev,
             f16_hd256_win_dev,
             bf16_hd256_win_dev,
-            f16_hd128_bshd_facc,
-            f16_hd128_v5_facc,
-            f16_hd128_v5_bshd,
-            bf16_hd128_v5_bshd,
-            f16_hd128_v5_bshd_facc,
             f16_hd512,
             bf16_hd512,
             f16_hd512_dev,
@@ -306,14 +284,5 @@ impl FlashSplitQ6Kernels {
     }
 }
 
-pub(crate) fn flash_v6_enabled() -> bool {
-    true
-}
 
-pub(crate) fn flash_v5_bshd_enabled() -> bool {
-    false
-}
 
-pub(crate) fn flash_f16acc_enabled() -> bool {
-    false
-}

@@ -46,18 +46,9 @@ pub fn flash_splitq_u8(
             "flash_splitq: NH={nh} must be a multiple of NKV={nkv}"
         )));
     }
-    let use_facc = flash_f16acc_enabled() && dtype == DType::F16 && d == 128 && t_q >= 1024;
-    let use_v6 = !use_facc && flash_v6_enabled() && d == 128 && t_q >= 1024;
+    let use_v6 = d == 128 && t_q >= 1024;
     let k6;
-
-    let use_v5 = !use_facc && !use_v6 && (!bshd || flash_v5_bshd_enabled()) && d == 128 && t_q >= 1024;
-    let func = if use_facc {
-        match (bshd, flash_v5_bshd_enabled()) {
-            (true, true) => &kernels.f16_hd128_v5_bshd_facc,
-            (true, false) => &kernels.f16_hd128_bshd_facc,
-            (false, _) => &kernels.f16_hd128_v5_facc,
-        }
-    } else if use_v6 {
+    let func = if use_v6 {
         k6 = FlashSplitQ6Kernels::for_context(&stream.context())?;
         match (dtype, bshd) {
             (DType::F16, false) => &k6.f16_hd128,
@@ -66,38 +57,14 @@ pub fn flash_splitq_u8(
             (DType::BF16, true) => &k6.bf16_hd128_bshd,
             _ => return Err(SynaptixError::Unsupported("flash_splitq_u8: dtype (F16/BF16)")),
         }
-    } else if use_v5 {
-        match (dtype, bshd) {
-            (DType::F16, false) => &kernels.f16_hd128_v5,
-            (DType::BF16, false) => &kernels.bf16_hd128_v5,
-            (DType::F16, true) => &kernels.f16_hd128_v5_bshd,
-            (DType::BF16, true) => &kernels.bf16_hd128_v5_bshd,
-            _ => return Err(SynaptixError::Unsupported("flash_splitq_u8: dtype (F16/BF16)")),
-        }
     } else {
         splitq_pick_func(kernels, dtype, d, bshd)?
     };
-    let cfg = if use_facc {
-        if bshd && !flash_v5_bshd_enabled() {
-            splitq_cfg(b, nh, t_q, d)
-        } else {
-            LaunchConfig {
-                grid_dim: (t_q.div_ceil(BM), b * nh, 1),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 2 * 64 * (d + 8) * 2,
-            }
-        }
-    } else if use_v6 {
+    let cfg = if use_v6 {
         LaunchConfig {
             grid_dim: (t_q.div_ceil(64), b * nh, 1),
             block_dim: (160, 1, 1),
             shared_mem_bytes: 3 * 64 * d * 2,
-        }
-    } else if use_v5 {
-        LaunchConfig {
-            grid_dim: (t_q.div_ceil(BM), b * nh, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 2 * 64 * (d + 8) * 2,
         }
     } else {
         splitq_cfg(b, nh, t_q, d)
