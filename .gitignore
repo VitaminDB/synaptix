@@ -35,3 +35,4 @@ tests/reference_data/
 /third_party/minimax-h3
 /models/
 /dist/
+/crates/synaptix-models/llm/gemma3/models/
