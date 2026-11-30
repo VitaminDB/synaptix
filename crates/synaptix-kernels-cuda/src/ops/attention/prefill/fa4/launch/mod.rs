@@ -62,9 +62,9 @@ pub fn flash_splitq_u8(
     };
     let cfg = if use_v6 {
         LaunchConfig {
-            grid_dim: (t_q.div_ceil(64), b * nh, 1),
-            block_dim: (160, 1, 1),
-            shared_mem_bytes: 3 * 64 * d * 2,
+            grid_dim: (t_q.div_ceil(128), b * nh, 1),
+            block_dim: (384, 1, 1),
+            shared_mem_bytes: 6 * 64 * d * 2,
         }
     } else {
         splitq_cfg(b, nh, t_q, d)

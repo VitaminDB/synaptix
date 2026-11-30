@@ -117,7 +117,7 @@ __device__ __forceinline__ int fsq6_swz(int row, int col) {
   return (((col >> 3) ^ (row & 7)) << 3);
 }
 
-template <typename T, int HD = 128, int BM = 64, int BN = 64, int CWARPS = 4>
+template <typename T, int HD = 128, int BM = 128, int BN = 64, int CWARPS = 8, int STAGES = 2>
 __device__ __forceinline__ void flash_splitq6_impl(
     const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
     T* __restrict__ out, float scale,
@@ -127,7 +127,9 @@ __device__ __forceinline__ void flash_splitq6_impl(
   constexpr int ON_TILES  = HD / 8;
   constexpr int PV_KSTEPS = BN / 16;
   constexpr int KV_CHUNKS = BN * HD / 8;
-  constexpr int KV_PASSES = KV_CHUNKS / 32;
+  constexpr int PWARPS    = 4;
+  constexpr int PTHREADS  = PWARPS * 32;
+  constexpr int KV_PASSES = KV_CHUNKS / PTHREADS;
 
   unsigned int q_tile = blockIdx.x;
   unsigned int bh     = blockIdx.y;
@@ -157,22 +159,26 @@ __device__ __forceinline__ void flash_splitq6_impl(
       : ((size_t)b * NH + h) * (size_t)Tq * HD;
 
   extern __shared__ unsigned char smem[];
-  T* k_sm_s[2];
-  k_sm_s[0] = (T*)smem;
-  k_sm_s[1] = k_sm_s[0] + BN * HD;
-  T* v_sm   = k_sm_s[1] + BN * HD;
+  T* k_sm_s[STAGES];
+  T* v_sm_s[STAGES];
+  #pragma unroll
+  for (int s = 0; s < STAGES; ++s) {
+    k_sm_s[s] = (T*)smem + (size_t)s * 2 * BN * HD;
+    v_sm_s[s] = k_sm_s[s] + BN * HD;
+  }
 
-  __shared__ unsigned long long full_k_bar[2];
-  __shared__ unsigned long long empty_k_bar[2];
-  __shared__ unsigned long long full_v_bar;
-  __shared__ unsigned long long empty_v_bar;
+  __shared__ unsigned long long full_k_bar[STAGES];
+  __shared__ unsigned long long empty_k_bar[STAGES];
+  __shared__ unsigned long long full_v_bar[STAGES];
+  __shared__ unsigned long long empty_v_bar[STAGES];
   if (tid == 0) {
-    fsq6_mbar_init(&full_k_bar[0], 32);
-    fsq6_mbar_init(&full_k_bar[1], 32);
-    fsq6_mbar_init(&empty_k_bar[0], CWARPS * 32);
-    fsq6_mbar_init(&empty_k_bar[1], CWARPS * 32);
-    fsq6_mbar_init(&full_v_bar, 32);
-    fsq6_mbar_init(&empty_v_bar, CWARPS * 32);
+    #pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      fsq6_mbar_init(&full_k_bar[s], PTHREADS);
+      fsq6_mbar_init(&empty_k_bar[s], CWARPS * 32);
+      fsq6_mbar_init(&full_v_bar[s], PTHREADS);
+      fsq6_mbar_init(&empty_v_bar[s], CWARPS * 32);
+    }
   }
   __syncthreads();
 
@@ -183,33 +189,36 @@ __device__ __forceinline__ void flash_splitq6_impl(
     if (blocks_needed < n_kv_blocks) n_kv_blocks = blocks_needed;
   }
 
-  if (warp_id == CWARPS) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
-    unsigned int phase_ek[2] = {0u, 0u};
-    unsigned int phase_ev = 0u;
+  if (warp_id >= CWARPS) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;");
+    int ptid = (int)tid - CWARPS * 32;
+    unsigned int phase_ek[STAGES];
+    unsigned int phase_ev[STAGES];
+    #pragma unroll
+    for (int s = 0; s < STAGES; ++s) { phase_ek[s] = 0u; phase_ev[s] = 0u; }
     for (int i = 0; i < n_kv_blocks; ++i) {
-      int s = i & 1;
+      int s = i % STAGES;
       int kv_base_local = i * BN;
       bool full_kv = (kv_base_local + BN <= Tkv);
-      if (i >= 2) {
+      if (i >= STAGES) {
         fsq6_mbar_wait(&empty_k_bar[s], phase_ek[s]);
         phase_ek[s] ^= 1u;
       }
       T* kdst = k_sm_s[s];
       if (full_kv) {
         const T* ksrc = k + kv_base_offset + (size_t)kv_base_local * kv_row_stride;
-        #pragma unroll 4
+        #pragma unroll
         for (int pass = 0; pass < KV_PASSES; ++pass) {
-          int chunk = pass * 32 + lane;
+          int chunk = pass * PTHREADS + ptid;
           int row = chunk >> 4;
           int col = (chunk & 15) << 3;
           unsigned int smem_dst = fsq6_smem_ptr(kdst + row * HD + fsq6_swz(row, col));
           fsq6_cp_async_16(smem_dst, ksrc + (size_t)row * kv_row_stride + col);
         }
       } else {
-        #pragma unroll 2
+        #pragma unroll
         for (int pass = 0; pass < KV_PASSES; ++pass) {
-          int chunk = pass * 32 + lane;
+          int chunk = pass * PTHREADS + ptid;
           int row = chunk >> 4;
           int col = (chunk & 15) << 3;
           unsigned int smem_dst = fsq6_smem_ptr(kdst + row * HD + fsq6_swz(row, col));
@@ -223,27 +232,28 @@ __device__ __forceinline__ void flash_splitq6_impl(
       }
       fsq6_mbar_cp_arrive(&full_k_bar[s]);
 
-      if (i >= 1) {
-        fsq6_mbar_wait(&empty_v_bar, phase_ev);
-        phase_ev ^= 1u;
+      if (i >= STAGES) {
+        fsq6_mbar_wait(&empty_v_bar[s], phase_ev[s]);
+        phase_ev[s] ^= 1u;
       }
+      T* vdst = v_sm_s[s];
       if (full_kv) {
         const T* vsrc = v + kv_base_offset + (size_t)kv_base_local * kv_row_stride;
-        #pragma unroll 4
+        #pragma unroll
         for (int pass = 0; pass < KV_PASSES; ++pass) {
-          int chunk = pass * 32 + lane;
+          int chunk = pass * PTHREADS + ptid;
           int row = chunk >> 4;
           int col = (chunk & 15) << 3;
-          unsigned int smem_dst = fsq6_smem_ptr(v_sm + row * HD + fsq6_swz(row, col));
+          unsigned int smem_dst = fsq6_smem_ptr(vdst + row * HD + fsq6_swz(row, col));
           fsq6_cp_async_16(smem_dst, vsrc + (size_t)row * kv_row_stride + col);
         }
       } else {
-        #pragma unroll 2
+        #pragma unroll
         for (int pass = 0; pass < KV_PASSES; ++pass) {
-          int chunk = pass * 32 + lane;
+          int chunk = pass * PTHREADS + ptid;
           int row = chunk >> 4;
           int col = (chunk & 15) << 3;
-          unsigned int smem_dst = fsq6_smem_ptr(v_sm + row * HD + fsq6_swz(row, col));
+          unsigned int smem_dst = fsq6_smem_ptr(vdst + row * HD + fsq6_swz(row, col));
           int kv_t = kv_base_local + row;
           if (kv_t < Tkv) {
             fsq6_cp_async_16(smem_dst, &v[kv_base_offset + (size_t)kv_t * kv_row_stride + col]);
@@ -252,12 +262,12 @@ __device__ __forceinline__ void flash_splitq6_impl(
           }
         }
       }
-      fsq6_mbar_cp_arrive(&full_v_bar);
+      fsq6_mbar_cp_arrive(&full_v_bar[s]);
     }
     return;
   }
 
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 168;");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
 
   unsigned int q_frag[K_STEPS][4];
   {
@@ -294,11 +304,13 @@ __device__ __forceinline__ void flash_splitq6_impl(
   int q_pos_hi = q_pos_base + (int)q_base + wrow_hi;
   const float sc2 = scale * FSQ6_LOG2E;
 
-  unsigned int phase_fk[2] = {0u, 0u};
-  unsigned int phase_fv = 0u;
+  unsigned int phase_fk[STAGES];
+  unsigned int phase_fv[STAGES];
+  #pragma unroll
+  for (int s = 0; s < STAGES; ++s) { phase_fk[s] = 0u; phase_fv[s] = 0u; }
 
   for (int kv_block = 0; kv_block < n_kv_blocks; ++kv_block) {
-    int stg = kv_block & 1;
+    int stg = kv_block % STAGES;
     fsq6_mbar_wait(&full_k_bar[stg], phase_fk[stg]);
     phase_fk[stg] ^= 1u;
     T* k_sm = k_sm_s[stg];
@@ -313,10 +325,10 @@ __device__ __forceinline__ void flash_splitq6_impl(
       s_frag[n][0] = 0.0f; s_frag[n][1] = 0.0f; s_frag[n][2] = 0.0f; s_frag[n][3] = 0.0f;
     }
     {
-      constexpr int QK_ITERS = SN_TILES * (K_STEPS / 2);
+      constexpr int QK_ITERS = (K_STEPS / 2) * SN_TILES;
       auto kb_addr = [&](int i) {
-        int n = i / (K_STEPS / 2);
-        int kp = i % (K_STEPS / 2);
+        int kp = i / SN_TILES;
+        int n  = i % SN_TILES;
         int row = n * 8 + (lane & 7);
         int col = kp * 32 + ((lane >> 3) & 3) * 8;
         return fsq6_smem_ptr(k_sm + row * HD + fsq6_swz(row, col));
@@ -329,8 +341,8 @@ __device__ __forceinline__ void flash_splitq6_impl(
         if (i + 1 < QK_ITERS) {
           fsq6_ldmatrix_x4(kb[cur ^ 1][0], kb[cur ^ 1][1], kb[cur ^ 1][2], kb[cur ^ 1][3], kb_addr(i + 1));
         }
-        int n = i / (K_STEPS / 2);
-        int kp = i % (K_STEPS / 2);
+        int kp = i / SN_TILES;
+        int n  = i % SN_TILES;
         fsq6_mma16x8x16<T>(s_frag[n][0], s_frag[n][1], s_frag[n][2], s_frag[n][3],
             q_frag[2 * kp][0], q_frag[2 * kp][1], q_frag[2 * kp][2], q_frag[2 * kp][3],
             kb[cur][0], kb[cur][1], s_frag[n][0], s_frag[n][1], s_frag[n][2], s_frag[n][3]);
@@ -427,8 +439,9 @@ __device__ __forceinline__ void flash_splitq6_impl(
       }
     }
 
-    fsq6_mbar_wait(&full_v_bar, phase_fv);
-    phase_fv ^= 1u;
+    fsq6_mbar_wait(&full_v_bar[stg], phase_fv[stg]);
+    phase_fv[stg] ^= 1u;
+    T* v_sm = v_sm_s[stg];
 
     {
       constexpr int PV_NP = ON_TILES / 2;
@@ -464,7 +477,7 @@ __device__ __forceinline__ void flash_splitq6_impl(
             o_acc[2 * np + 1][0], o_acc[2 * np + 1][1], o_acc[2 * np + 1][2], o_acc[2 * np + 1][3]);
       }
     }
-    fsq6_mbar_arrive(&empty_v_bar);
+    fsq6_mbar_arrive(&empty_v_bar[stg]);
   }
 
   {
@@ -492,27 +505,27 @@ __device__ __forceinline__ void flash_splitq6_impl(
 
 extern "C" {
 
-__global__ __launch_bounds__(160, 2) void flash_splitq6_f16_hd128(
+__global__ __launch_bounds__(384, 1) void flash_splitq6_f16_hd128(
     const __half* q, const __half* k, const __half* v, __half* out, float scale,
     int B, int NH, int NKV, int Tq, int Tkv, int causal, int t_stride) {
-  flash_splitq6_impl<__half, 128, 64, 64>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride);
+  flash_splitq6_impl<__half, 128, 128, 64, 8, 3>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride);
 }
-__global__ __launch_bounds__(160, 2) void flash_splitq6_bf16_hd128(
+__global__ __launch_bounds__(384, 1) void flash_splitq6_bf16_hd128(
     const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
     __nv_bfloat16* out, float scale,
     int B, int NH, int NKV, int Tq, int Tkv, int causal, int t_stride) {
-  flash_splitq6_impl<__nv_bfloat16, 128, 64, 64>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride);
+  flash_splitq6_impl<__nv_bfloat16, 128, 128, 64, 8, 3>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride);
 }
-__global__ __launch_bounds__(160, 2) void flash_splitq6_f16_hd128_bshd(
+__global__ __launch_bounds__(384, 1) void flash_splitq6_f16_hd128_bshd(
     const __half* q, const __half* k, const __half* v, __half* out, float scale,
     int B, int NH, int NKV, int Tq, int Tkv, int causal, int t_stride) {
-  flash_splitq6_impl<__half, 128, 64, 64>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride, 1);
+  flash_splitq6_impl<__half, 128, 128, 64, 8, 3>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride, 1);
 }
-__global__ __launch_bounds__(160, 2) void flash_splitq6_bf16_hd128_bshd(
+__global__ __launch_bounds__(384, 1) void flash_splitq6_bf16_hd128_bshd(
     const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
     __nv_bfloat16* out, float scale,
     int B, int NH, int NKV, int Tq, int Tkv, int causal, int t_stride) {
-  flash_splitq6_impl<__nv_bfloat16, 128, 64, 64>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride, 1);
+  flash_splitq6_impl<__nv_bfloat16, 128, 128, 64, 8, 3>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride, 1);
 }
 
 }
