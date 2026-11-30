@@ -535,21 +535,11 @@ fn sparse_cfg_for_step(
         return None;
     }
     let veda = crate::veda::is_active();
-    let dense_steps = std::env::var("SYN_H3_SPARSE_DENSE_STEPS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| if veda { 0 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) });
+    let dense_steps = if veda { 1 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) };
     if step < dense_steps {
         return None;
     }
-    let keep_ratio = std::env::var("SYN_H3_SPARSE_KEEP")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(if veda { 0.15 } else { 0.25 })
-        .clamp(0.08, 1.0);
-    if keep_ratio >= 0.999 {
-        return None;
-    }
+    let keep_ratio = 0.25f32;
     Some(synaptix_core::precision::AttentionSparseConfig {
         // Text + Cond + Ref* + Audio и кадры латентного хвоста (они в начале
         // видео): без них новые кадры теряют внимание к хвосту — продолжение
