@@ -79,6 +79,21 @@ pub fn scatter_add(acc: &Tensor, vals: &Tensor, tok_ids: &Tensor) -> R<()> {
     launch(dev, "gpt_oss_scatter_add", &a, (n as u32, (h as u32).div_ceil(256), 1), 256)
 }
 
+/// Слитый GPU scatter-add для BF16 без F32-буферов: `acc[tok_ids[n], :] += dn[n, :] * w[n]`.
+pub fn scatter_add_bf16_w(acc: &Tensor, dn: &Tensor, w: &Tensor, tok_ids: &Tensor) -> R<()> {
+    let n = dn.dims()[0];
+    let h = dn.dims()[1];
+    let dev = acc.device();
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(acc)?;
+    a.a[1] = addr(dn)?;
+    a.a[2] = addr(w)?;
+    a.a[3] = addr(tok_ids)?;
+    a.u[0] = n as u32;
+    a.u[1] = h as u32;
+    launch(dev, "ling32_scatter_add_bf16_w", &a, (n as u32, (h as u32).div_ceil(256), 1), 256)
+}
+
 /// Causal depthwise Conv1D (K=4, без bias) + SiLU, обновляет `state [C, 3]` in-place.
 pub fn conv1d_silu(x: &Tensor, w: &Tensor, state: &Tensor) -> R<Tensor> {
     let t = x.dims()[0];
@@ -92,7 +107,18 @@ pub fn conv1d_silu(x: &Tensor, w: &Tensor, state: &Tensor) -> R<Tensor> {
     a.a[3] = addr(&out)?;
     a.u[0] = t as u32;
     a.u[1] = c as u32;
-    launch(dev, "ling32_conv1d_silu", &a, ((c as u32).div_ceil(256), 1, 1), 256)?;
+    let cg = (c as u32).div_ceil(256);
+    if t <= 1 {
+        launch(dev, "ling32_conv1d_silu", &a, (cg, 1, 1), 256)?;
+    } else {
+        launch(dev, "ling32_conv1d_silu_prefill", &a, (cg, (t as u32).div_ceil(32), 1), 256)?;
+        let mut s = Ink2Launch::default();
+        s.a[0] = addr(x)?;
+        s.a[1] = addr(state)?;
+        s.u[0] = t as u32;
+        s.u[1] = c as u32;
+        launch(dev, "ling32_conv1d_state_put", &s, (cg, 1, 1), 256)?;
+    }
     Ok(out)
 }
 
@@ -246,7 +272,7 @@ pub fn mla_decode_splitk(
     a.u[1] = nh as u32;
     a.u[2] = cap as u32;
     a.f[0] = scale;
-    launch(dev, "ling32_mla_splitk", &a, (splits as u32, nh as u32, 1), 128)?;
+    launch(dev, "ling32_mla_splitk", &a, (splits as u32, (nh as u32).div_ceil(32), 1), 256)?;
 
     let mut r = Ink2Launch::default();
     r.a[0] = addr(part_m)?;

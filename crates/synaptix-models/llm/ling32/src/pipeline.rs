@@ -20,10 +20,10 @@ use synaptix_tokenizer::Tokenizer;
 
 use crate::config::Ling32Config;
 use crate::loader::{Ling32Weights, LoadError};
-use crate::model::{Ling32Model, ModelCache};
+use crate::model::{KdaSnapshot, Ling32Model, ModelCache};
 
 const PREFILL_CHUNK: usize = 8192;
-const VRAM_RESERVE_BYTES: usize = 2200 << 20;
+const VRAM_RESERVE_BYTES: usize = 3200 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
@@ -37,6 +37,7 @@ pub enum PipelineError {
 
 pub struct Ling32Session {
     pub cache: ModelCache,
+    snap: Option<KdaSnapshot>,
     resume_at: Option<usize>,
     parked: bool,
     device: Device,
@@ -57,6 +58,7 @@ impl Ling32Session {
     }
     pub fn invalidate(&mut self) {
         let _ = self.cache.reset();
+        self.snap = None;
     }
     pub fn device_bytes(&self) -> usize {
         if self.parked { 0 } else { self.cache.device_bytes() }
@@ -81,14 +83,24 @@ impl Ling32Session {
     pub fn is_parked(&self) -> bool {
         self.parked
     }
-    /// KDA-состояния не откатываются: префикс годен, только если новый промпт продолжает кэш целиком.
+    /// Сколько префиксных токенов `prompt_ids` можно переиспользовать:
+    /// 1) полное совпадение всего кэша;
+    /// 2) совпадение со снимком KDA на конце прошлого префилла (откат до снимка без перепрефилла всего контекста).
     pub fn reusable(&self, prompt_ids: &[u32]) -> usize {
         let ids = &self.cache.ids;
         if !ids.is_empty() && prompt_ids.len() > ids.len() && &prompt_ids[..ids.len()] == ids.as_slice() {
-            ids.len()
-        } else {
-            0
+            return ids.len();
         }
+        if let Some(cp) = &self.snap {
+            if cp.len > 0
+                && cp.len <= ids.len()
+                && prompt_ids.len() > cp.len
+                && &prompt_ids[..cp.len] == &ids[..cp.len]
+            {
+                return cp.len;
+            }
+        }
+        0
     }
 }
 
@@ -154,14 +166,20 @@ impl Ling32Pipeline {
             };
             let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
             let avail = free.saturating_sub(kv_est + VRAM_RESERVE_BYTES);
-            let total_experts = (n_moe * w.config.text.num_experts).max(1);
-            let expert_bytes = (experts_bytes as usize / total_experts).max(1);
-            let per_layer = (avail / (n_moe.max(1) * expert_bytes)).clamp(16, w.config.text.num_experts);
+            let inter = w.config.text.moe_intermediate_size;
+            let h = w.config.text.hidden_size;
+            let slot_bytes = synaptix_core::quant::matrix_blob_bytes(synaptix_core::dtype::DType::NVFP4, 2 * inter, h)
+                .and_then(|(a, b)| {
+                    synaptix_core::quant::matrix_blob_bytes(synaptix_core::dtype::DType::NVFP4, h, inter)
+                        .map(|(c, d)| a + b + c + d)
+                })
+                .unwrap_or(3_317_760);
+            let per_layer = (avail / (n_moe.max(1) * slot_bytes)).clamp(16, w.config.text.num_experts);
             eprintln!(
-                "[ling32] VRAM-слотов на MoE-слой: {per_layer}/{} (свободно после плотных весов {:.1} ГБ, эксперт {:.2} МБ)",
+                "[ling32] VRAM-слотов на MoE-слой: {per_layer}/{} (свободно после плотных весов {:.1} ГБ, слот {:.2} МБ)",
                 w.config.text.num_experts,
                 free as f64 / 1e9,
-                expert_bytes as f64 / (1024.0 * 1024.0),
+                slot_bytes as f64 / (1024.0 * 1024.0),
             );
             pool.set_slots_per_layer(per_layer);
         }
@@ -194,7 +212,7 @@ impl Ling32Pipeline {
     pub fn new_session(&self, max_seq: usize) -> Result<Ling32Session, PipelineError> {
         let cap = max_seq.min(self.max_seq).max(16);
         let cache = ModelCache::new(&self.model.config, cap, self.model.device)?;
-        Ok(Ling32Session { cache, resume_at: None, parked: false, device: self.model.device })
+        Ok(Ling32Session { cache, snap: None, resume_at: None, parked: false, device: self.model.device })
     }
 
     pub fn grow_session(&self, s: &mut Ling32Session, new_max: usize) -> Result<(), PipelineError> {
@@ -202,8 +220,10 @@ impl Ling32Pipeline {
         if cap <= s.cache.max_seq {
             return Ok(());
         }
-        s.cache = ModelCache::new(&self.model.config, cap, self.model.device)?;
-        s.parked = false;
+        if s.parked {
+            s.unpark_to(self.model.device)?;
+        }
+        s.cache.grow(cap)?;
         Ok(())
     }
 
@@ -224,6 +244,13 @@ impl Ling32Pipeline {
         let reuse = session.reusable(prompt_ids);
         if reuse == 0 {
             session.cache.reset()?;
+            session.snap = None;
+        } else if reuse < session.cache.seq_len() {
+            if let Some(cp) = session.snap.as_ref() {
+                session.cache.restore_kda_snapshot(cp)?;
+            } else {
+                session.cache.reset()?;
+            }
         }
         let to_prefill = &prompt_ids[reuse..];
         let t_start = Instant::now();
@@ -236,6 +263,12 @@ impl Ling32Pipeline {
             last_logits = Some(lg);
         }
         let t_prefill = t_start.elapsed();
+
+        // Сохраняем снимок KDA-состояний на конце префилла (до генерации ответа):
+        // если на следующем ходе шаблон переформатирует прошлый ответ, откатимся сюда за ~3 мс.
+        if !session.cache.ids.is_empty() {
+            session.snap = Some(session.cache.save_kda_snapshot()?);
+        }
 
         let Some(mut logits) = last_logits else {
             return Ok((

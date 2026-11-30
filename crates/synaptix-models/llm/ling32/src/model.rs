@@ -18,7 +18,7 @@ use crate::kern::{self, R};
 use crate::loader::Ling32Weights;
 
 const ACT: DType = DType::BF16;
-const MLA_SPLIT_K: usize = 16;
+const MLA_SPLIT_K: usize = 32;
 
 fn fe(e: impl std::fmt::Display) -> ModelError {
     ModelError::Forward(e.to_string())
@@ -39,6 +39,11 @@ struct DecodeGraph {
 }
 
 // ---- Cache ----
+
+pub struct KdaSnapshot {
+    pub len: usize,
+    layers: Vec<(usize, Tensor, Tensor, Tensor, Tensor)>,
+}
 
 pub enum LayerState {
     Kda {
@@ -166,6 +171,84 @@ impl ModelCache {
         self.split_l = self.split_l.to_device(dev).map_err(fe)?;
         self.split_o = self.split_o.to_device(dev).map_err(fe)?;
         Ok(prev)
+    }
+
+    /// Сохранить снимок KDA + Conv1D состояний на CPU (~70 МБ, 0 байт VRAM) для отката при расхождении хвоста чата.
+    pub fn save_kda_snapshot(&self) -> R<KdaSnapshot> {
+        let mut layers = Vec::new();
+        for (idx, s) in self.layers.iter().enumerate() {
+            if let LayerState::Kda { conv_q, conv_k, conv_v, kda_state } = s {
+                layers.push((
+                    idx,
+                    conv_q.to_device(Device::Cpu).map_err(fe)?,
+                    conv_k.to_device(Device::Cpu).map_err(fe)?,
+                    conv_v.to_device(Device::Cpu).map_err(fe)?,
+                    kda_state.to_device(Device::Cpu).map_err(fe)?,
+                ));
+            }
+        }
+        Ok(KdaSnapshot { len: self.ids.len(), layers })
+    }
+
+    /// Откатить KDA + Conv1D состояния к снимку и обрезать `ids` (MLA KV append-only — откатывается бесплатно).
+    pub fn restore_kda_snapshot(&mut self, snap: &KdaSnapshot) -> R<()> {
+        let dev = self.split_m.device();
+        for (idx, cq, ck, cv, ks) in &snap.layers {
+            if let Some(LayerState::Kda { conv_q, conv_k, conv_v, kda_state }) = self.layers.get_mut(*idx) {
+                let cq_d = cq.to_device(dev).map_err(fe)?;
+                let ck_d = ck.to_device(dev).map_err(fe)?;
+                let cv_d = cv.to_device(dev).map_err(fe)?;
+                let ks_d = ks.to_device(dev).map_err(fe)?;
+                if dev.is_cuda() {
+                    copy_d2d(conv_q, &cq_d)?;
+                    copy_d2d(conv_k, &ck_d)?;
+                    copy_d2d(conv_v, &cv_d)?;
+                    copy_d2d(kda_state, &ks_d)?;
+                } else {
+                    *conv_q = cq_d;
+                    *conv_k = ck_d;
+                    *conv_v = cv_d;
+                    *kda_state = ks_d;
+                }
+            }
+        }
+        self.ids.truncate(snap.len);
+        Ok(())
+    }
+
+    /// Расширить MLA KV-буферы до `new_max`, сохранив все накопленные KDA-состояния и MLA KV `[0..seq_len]`.
+    pub fn grow(&mut self, new_max: usize) -> R<()> {
+        if new_max <= self.max_seq {
+            return Ok(());
+        }
+        let dev = self.split_m.device();
+        let used = self.ids.len();
+        for s in &mut self.layers {
+            if let LayerState::Mla { kv } = s {
+                let kv_dim = kv.dims()[1];
+                let new_kv = kern::zeros(vec![new_max, kv_dim], ACT, dev)?;
+                if used > 0 {
+                    let bytes = used * kv_dim * ACT.bytes_for_numel(1);
+                    if let Device::Cuda(ord) = dev {
+                        let (d, _) = new_kv.cuda_region().map_err(fe)?;
+                        let (src_p, _) = kv.cuda_region().map_err(fe)?;
+                        let ds = synaptix_core::device::cuda::default_stream(ord).map_err(fe)?;
+                        synaptix_core::device::cuda::dtod_into_region(&ds, d, src_p, bytes).map_err(fe)?;
+                    } else {
+                        let old_used = kv.narrow(0, 0, used).map_err(fe)?.contiguous().map_err(fe)?;
+                        let pad = kern::zeros(vec![new_max - used, kv_dim], ACT, dev)?;
+                        let merged = Tensor::cat(&[&old_used, &pad], 0).map_err(fe)?;
+                        *kv = merged;
+                        continue;
+                    }
+                }
+                *kv = new_kv;
+            }
+        }
+        self.max_seq = new_max;
+        self.decode_graph = None;
+        self.warm_steps = 0;
+        Ok(())
     }
 }
 
@@ -803,10 +886,8 @@ impl Ling32Model {
                     let exp_ids_g = Tensor::from_slice(&exp_all[r0..r1], &[r1 - r0], dev).map_err(fe)?;
                     let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&exp_ids_g), moe.expert_limit)?;
                     let dn = dn_t.gemm_grouped_dense_rows(&act, None, &segments, true).map_err(fe)?;
-                    let dn_f32 = kern::to(&dn, DType::F32)?;
-                    let w_t = Tensor::from_slice(&w_alpha_all[r0..r1], &[r1 - r0, 1], dev).map_err(fe)?;
-                    let weighted = dn_f32.broadcast_mul(&w_t).map_err(fe)?;
-                    kern::scatter_add(&acc, &weighted, &row_idx)?;
+                    let w_t = Tensor::from_slice(&w_alpha_all[r0..r1], &[r1 - r0], dev).map_err(fe)?;
+                    kern::scatter_add_bf16_w(&acc, &dn, &w_t, &row_idx)?;
                 }
                 drop(guard);
                 let routed = kern::to(&acc, ACT)?;

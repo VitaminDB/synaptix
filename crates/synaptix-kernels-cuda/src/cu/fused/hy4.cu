@@ -1165,6 +1165,65 @@ extern "C" __global__ void ling32_conv1d_silu(Hy4Args args) {
     S[2] = __float2bfloat16(s2);
 }
 
+// ---- Ling32: параллельная Conv1D K=4 + SiLU для префилла (T > 1) без гонки за state ----
+// a0 x [T, C] bf16; a1 w [C, 4] bf16; a2 state [C, 3] bf16 (только чтение); a3 out [T, C] bf16.
+// u0 T, u1 C. Grid: (ceil(C/256), ceil(T/32), 1), Block: 256.
+extern "C" __global__ void ling32_conv1d_silu_prefill(Hy4Args args) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned T = args.u[0], C = args.u[1];
+    if (c >= C) return;
+    const unsigned t0 = blockIdx.y * 32u;
+    const unsigned t1 = min(T, t0 + 32u);
+    const __nv_bfloat16* X = (const __nv_bfloat16*)args.a[0];
+    const __nv_bfloat16* W = (const __nv_bfloat16*)args.a[1] + (size_t)c * 4ull;
+    const __nv_bfloat16* S = (const __nv_bfloat16*)args.a[2] + (size_t)c * 3ull;
+    __nv_bfloat16* O = (__nv_bfloat16*)args.a[3];
+
+    const float w0 = __bfloat162float(W[0]);
+    const float w1 = __bfloat162float(W[1]);
+    const float w2 = __bfloat162float(W[2]);
+    const float w3 = __bfloat162float(W[3]);
+    auto get_x = [&](int idx) -> float {
+        if (idx < 0) return __bfloat162float(S[3 + idx]);
+        return __bfloat162float(X[(size_t)idx * C + c]);
+    };
+    float s0 = get_x((int)t0 - 3);
+    float s1 = get_x((int)t0 - 2);
+    float s2 = get_x((int)t0 - 1);
+    for (unsigned t = t0; t < t1; ++t) {
+        const float xt = __bfloat162float(X[(size_t)t * C + c]);
+        const float v = w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt;
+        O[(size_t)t * C + c] = __float2bfloat16(v / (1.0f + expf(-v)));
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+    }
+}
+
+// ---- Ling32: обновление state [C, 3] после параллельной Conv1D префилла ----
+// a0 x [T, C] bf16; a1 state [C, 3] bf16 (in-place). u0 T, u1 C. Grid: (ceil(C/256), 1, 1), Block: 256.
+extern "C" __global__ void ling32_conv1d_state_put(Hy4Args args) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned T = args.u[0], C = args.u[1];
+    if (c >= C) return;
+    const __nv_bfloat16* X = (const __nv_bfloat16*)args.a[0];
+    __nv_bfloat16* S = (__nv_bfloat16*)args.a[1] + (size_t)c * 3ull;
+    const __nv_bfloat16 old1 = S[1], old2 = S[2];
+    if (T >= 3u) {
+        S[0] = X[(size_t)(T - 3u) * C + c];
+        S[1] = X[(size_t)(T - 2u) * C + c];
+        S[2] = X[(size_t)(T - 1u) * C + c];
+    } else if (T == 2u) {
+        S[0] = old2;
+        S[1] = X[c];
+        S[2] = X[(size_t)C + c];
+    } else if (T == 1u) {
+        S[0] = old1;
+        S[1] = old2;
+        S[2] = X[c];
+    }
+}
+
 // ---- Ling32: KDA (Kimi Delta Attention) рекуррентный шаг для T>=1 (state в регистрах!) ----
 // a0 q [T, H, 128] bf16; a1 k [T, H, 128] bf16; a2 v [T, H, 128] bf16;
 // a3 g_in [T, H, 128] bf16; a4 beta_in [T, H] bf16; a5 A_log [H] f32;
@@ -1521,17 +1580,30 @@ extern "C" __global__ void ling32_mla_prefill(Hy4Args args) {
     }
 }
 
-// ---- Ling32: Split-K Absorbed MLA декод (T=1) ----
+// ---- Ling32: Tensor Core Split-K Absorbed MLA декод (T=1, 32 головы делят 1 загрузку KV!) ----
 // a0 q_abs [1, NH, 512] bf16; a1 q_raw [1, NH, 192] bf16; a2 kv_cache [CAP, 576] bf16;
 // a3 pos [1] i32; a4 part_m [NH, S] f32; a5 part_l [NH, S] f32; a6 part_o [NH, S, 512] f32.
-// u0 S, u1 NH, u2 CAP; f0 scale. Grid: (S, NH, 1), Block: 128.
+// u0 S, u1 NH, u2 CAP; f0 scale.
+// Grid: (S, ceil(NH/32), 1), Block: 256 (8 варпов: w_m=0..1 × 16 голов, w_o=0..3 × 128 вых. столбцов).
 extern "C" __global__ void ling32_mla_splitk(Hy4Args args) {
-    __shared__ float sdot[4];
-    const unsigned sp = blockIdx.x, h = blockIdx.y;
+    __shared__ __nv_bfloat16 s_kv[32][576];
+    __shared__ float s_S[32][32];
+    __shared__ __nv_bfloat16 s_P[32][32];
+    __shared__ float s_m[32];
+    __shared__ float s_l[32];
+    __shared__ float s_alpha[32];
+
+    const unsigned sp = blockIdx.x;
+    const unsigned h_base = blockIdx.y * 32u;
     const unsigned S = args.u[0], NH = args.u[1], CAP = args.u[2];
     const unsigned tid = threadIdx.x;
-    const unsigned wid = tid >> 5;
+    const unsigned warp = tid >> 5;
     const unsigned lane = tid & 31u;
+    const unsigned w_m = warp >> 2;  // 0..1 (16 голов на группу)
+    const unsigned w_o = warp & 3u;  // 0..3 (4×8=32 KV для QK^T; 4×128=512 для PV)
+    const unsigned gid = lane >> 2;  // 0..7
+    const unsigned tid4 = lane & 3u; // 0..3
+
     const int p = ((const int*)args.a[3])[0];
     const int total = p + 1;
     const int chunk = (total + (int)S - 1) / (int)S;
@@ -1539,61 +1611,190 @@ extern "C" __global__ void ling32_mla_splitk(Hy4Args args) {
     const int hi = min(total, lo + chunk);
     const float scale = args.f[0];
 
-    const __nv_bfloat16* QA = (const __nv_bfloat16*)args.a[0] + (size_t)h * 512ull;
-    const __nv_bfloat16* QR = (const __nv_bfloat16*)args.a[1] + (size_t)h * 192ull + 128ull;
+    const __nv_bfloat16* QA = (const __nv_bfloat16*)args.a[0];
+    const __nv_bfloat16* QR = (const __nv_bfloat16*)args.a[1];
     const __nv_bfloat16* KV = (const __nv_bfloat16*)args.a[2];
 
-    float qa0 = __bfloat162float(QA[tid * 4u + 0u]) * scale;
-    float qa1 = __bfloat162float(QA[tid * 4u + 1u]) * scale;
-    float qa2 = __bfloat162float(QA[tid * 4u + 2u]) * scale;
-    float qa3 = __bfloat162float(QA[tid * 4u + 3u]) * scale;
-    float qr = (tid < 64u) ? (__bfloat162float(QR[tid]) * scale) : 0.0f;
+    if (tid < 32u) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 0.0f;
+    }
 
-    float m = -INFINITY, l = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o_reg[16][4];
+    #pragma unroll
+    for (int n8 = 0; n8 < 16; ++n8) {
+        o_reg[n8][0] = 0.0f; o_reg[n8][1] = 0.0f;
+        o_reg[n8][2] = 0.0f; o_reg[n8][3] = 0.0f;
+    }
 
-    for (int j = lo; j < hi; ++j) {
-        const __nv_bfloat16* kv = KV + (size_t)((unsigned)j % CAP) * 576ull;
-        const float k0 = __bfloat162float(kv[tid * 4u + 0u]);
-        const float k1 = __bfloat162float(kv[tid * 4u + 1u]);
-        const float k2 = __bfloat162float(kv[tid * 4u + 2u]);
-        const float k3 = __bfloat162float(kv[tid * 4u + 3u]);
-        float part = qa0 * k0 + qa1 * k1 + qa2 * k2 + qa3 * k3;
-        if (tid < 64u) part += qr * __bfloat162float(kv[512u + tid]);
-        part = warp_sum(part);
-        if (lane == 0) sdot[wid] = part;
+    const unsigned h0 = h_base + w_m * 16u + gid;
+    const unsigned h1 = h0 + 8u;
+    const __nv_bfloat16* qa0_ptr = (h0 < NH) ? (QA + (size_t)h0 * 512ull) : nullptr;
+    const __nv_bfloat16* qa1_ptr = (h1 < NH) ? (QA + (size_t)h1 * 512ull) : nullptr;
+    const __nv_bfloat16* qr0_ptr = (h0 < NH) ? (QR + (size_t)h0 * 192ull + 128ull) : nullptr;
+    const __nv_bfloat16* qr1_ptr = (h1 < NH) ? (QR + (size_t)h1 * 192ull + 128ull) : nullptr;
+
+    __syncthreads();
+
+    for (int jb = lo; jb < hi; jb += 32) {
+        // 1. Загрузка тайла KV [32, 576] BF16 в shared memory ОДИН раз на все 32 головы
+        #pragma unroll
+        for (unsigned idx = tid; idx < 32u * 72u; idx += 256u) {
+            const unsigned r = idx / 72u;
+            const unsigned c8 = (idx % 72u) * 8u;
+            const int j = jb + (int)r;
+            uint4 val;
+            if (j < hi) {
+                val = *(const uint4*)(KV + (size_t)((unsigned)j % CAP) * 576ull + c8);
+            } else {
+                val = make_uint4(0u, 0u, 0u, 0u);
+            }
+            *(uint4*)(&s_kv[r][c8]) = val;
+        }
         __syncthreads();
-        const float s = sdot[0] + sdot[1] + sdot[2] + sdot[3];
-        if (s > m) {
-            const float sc = (m == -INFINITY) ? 0.0f : expf(m - s);
-            l = l * sc + 1.0f;
-            o0 = o0 * sc + k0;
-            o1 = o1 * sc + k1;
-            o2 = o2 * sc + k2;
-            o3 = o3 * sc + k3;
-            m = s;
-        } else {
-            const float e = expf(s - m);
-            l += e;
-            o0 += e * k0;
-            o1 += e * k1;
-            o2 += e * k2;
-            o3 += e * k3;
+
+        // 2. QK^T: [16, 576] @ [8, 576]^T -> s[4]
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const unsigned kv_r = w_o * 8u + gid;
+        const unsigned kc0 = tid4 * 2u;
+        const unsigned kc1 = kc0 + 8u;
+        #pragma unroll 4
+        for (unsigned k = 0; k < 512u; k += 16u) {
+            unsigned int a[4];
+            a[0] = qa0_ptr ? *(const unsigned int*)(qa0_ptr + k + kc0) : 0u;
+            a[1] = qa1_ptr ? *(const unsigned int*)(qa1_ptr + k + kc0) : 0u;
+            a[2] = qa0_ptr ? *(const unsigned int*)(qa0_ptr + k + kc1) : 0u;
+            a[3] = qa1_ptr ? *(const unsigned int*)(qa1_ptr + k + kc1) : 0u;
+            const unsigned int b0 = *(const unsigned int*)(&s_kv[kv_r][k + kc0]);
+            const unsigned int b1 = *(const unsigned int*)(&s_kv[kv_r][k + kc1]);
+            mma_m16n8k16_bf16(s, a, b0, b1);
+        }
+        #pragma unroll
+        for (unsigned k = 0; k < 64u; k += 16u) {
+            unsigned int a[4];
+            a[0] = qr0_ptr ? *(const unsigned int*)(qr0_ptr + k + kc0) : 0u;
+            a[1] = qr1_ptr ? *(const unsigned int*)(qr1_ptr + k + kc0) : 0u;
+            a[2] = qr0_ptr ? *(const unsigned int*)(qr0_ptr + k + kc1) : 0u;
+            a[3] = qr1_ptr ? *(const unsigned int*)(qr1_ptr + k + kc1) : 0u;
+            const unsigned int b0 = *(const unsigned int*)(&s_kv[kv_r][512u + k + kc0]);
+            const unsigned int b1 = *(const unsigned int*)(&s_kv[kv_r][512u + k + kc1]);
+            mma_m16n8k16_bf16(s, a, b0, b1);
+        }
+
+        const unsigned sc0 = w_o * 8u + tid4 * 2u;
+        const unsigned sc1 = sc0 + 1u;
+        const int j0 = jb + (int)sc0;
+        const int j1 = jb + (int)sc1;
+        const unsigned sr0 = w_m * 16u + gid;
+        const unsigned sr1 = sr0 + 8u;
+        s_S[sr0][sc0] = (j0 < hi) ? (s[0] * scale) : -INFINITY;
+        s_S[sr0][sc1] = (j1 < hi) ? (s[1] * scale) : -INFINITY;
+        s_S[sr1][sc0] = (j0 < hi) ? (s[2] * scale) : -INFINITY;
+        s_S[sr1][sc1] = (j1 < hi) ? (s[3] * scale) : -INFINITY;
+        __syncthreads();
+
+        // 3. Online Softmax по строкам s_S[32][32]
+        {
+            const unsigned row = tid >> 3;
+            const unsigned sub = tid & 7u;
+            const unsigned c = sub * 4u;
+            const float v0 = s_S[row][c + 0u];
+            const float v1 = s_S[row][c + 1u];
+            const float v2 = s_S[row][c + 2u];
+            const float v3 = s_S[row][c + 3u];
+            float rmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 4));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
+
+            const float m_old = s_m[row];
+            const float m_new = fmaxf(m_old, rmax);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+            const float p0 = (v0 == -INFINITY) ? 0.0f : expf(v0 - m_new);
+            const float p1 = (v1 == -INFINITY) ? 0.0f : expf(v1 - m_new);
+            const float p2 = (v2 == -INFINITY) ? 0.0f : expf(v2 - m_new);
+            const float p3 = (v3 == -INFINITY) ? 0.0f : expf(v3 - m_new);
+            s_P[row][c + 0u] = __float2bfloat16(p0);
+            s_P[row][c + 1u] = __float2bfloat16(p1);
+            s_P[row][c + 2u] = __float2bfloat16(p2);
+            s_P[row][c + 3u] = __float2bfloat16(p3);
+
+            float rsum = p0 + p1 + p2 + p3;
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 4);
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 2);
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 1);
+            if (sub == 0u) {
+                s_l[row] = s_l[row] * alpha + rsum;
+                s_m[row] = m_new;
+                s_alpha[row] = alpha;
+            }
+        }
+        __syncthreads();
+
+        // 4. Перемасштабирование O + P @ V ([16, 32] @ [32, 128])
+        const float a0 = s_alpha[sr0];
+        const float a1 = s_alpha[sr1];
+        #pragma unroll
+        for (int n8 = 0; n8 < 16; ++n8) {
+            o_reg[n8][0] *= a0; o_reg[n8][1] *= a0;
+            o_reg[n8][2] *= a1; o_reg[n8][3] *= a1;
+        }
+
+        unsigned int p_frag[2][4];
+        #pragma unroll
+        for (int k16 = 0; k16 < 2; ++k16) {
+            const unsigned pk = (unsigned)k16 * 16u;
+            p_frag[k16][0] = *(const unsigned int*)(&s_P[sr0][pk + kc0]);
+            p_frag[k16][1] = *(const unsigned int*)(&s_P[sr1][pk + kc0]);
+            p_frag[k16][2] = *(const unsigned int*)(&s_P[sr0][pk + kc1]);
+            p_frag[k16][3] = *(const unsigned int*)(&s_P[sr1][pk + kc1]);
+        }
+
+        #pragma unroll
+        for (int n8 = 0; n8 < 16; ++n8) {
+            const unsigned vc = w_o * 128u + (unsigned)n8 * 8u + gid;
+            #pragma unroll
+            for (int k16 = 0; k16 < 2; ++k16) {
+                const unsigned kr = (unsigned)k16 * 16u + tid4 * 2u;
+                const unsigned int b0 = pack_bf16_pair(s_kv[kr][vc], s_kv[kr + 1u][vc]);
+                const unsigned int b1 = pack_bf16_pair(s_kv[kr + 8u][vc], s_kv[kr + 9u][vc]);
+                mma_m16n8k16_bf16(o_reg[n8], p_frag[k16], b0, b1);
+            }
         }
         __syncthreads();
     }
 
-    const size_t hs = (size_t)h * S + sp;
-    if (tid == 0) {
-        ((float*)args.a[4])[hs] = m;
-        ((float*)args.a[5])[hs] = l;
+    // Запись частичных (m, l, o) для каждого сплита sp и головы h
+    float* PM = (float*)args.a[4];
+    float* PL = (float*)args.a[5];
+    float* PO = (float*)args.a[6];
+    if (tid < 32u) {
+        const unsigned h = h_base + tid;
+        if (h < NH) {
+            const size_t hs = (size_t)h * S + sp;
+            PM[hs] = s_m[tid];
+            PL[hs] = s_l[tid];
+        }
     }
-    float* po = (float*)args.a[6] + hs * 512ull;
-    po[tid * 4u + 0u] = o0;
-    po[tid * 4u + 1u] = o1;
-    po[tid * 4u + 2u] = o2;
-    po[tid * 4u + 3u] = o3;
-    (void)NH;
+    if (h0 < NH) {
+        float* po0 = PO + ((size_t)h0 * S + sp) * 512ull;
+        #pragma unroll
+        for (int n8 = 0; n8 < 16; ++n8) {
+            const unsigned c = w_o * 128u + (unsigned)n8 * 8u + tid4 * 2u;
+            po0[c + 0u] = o_reg[n8][0];
+            po0[c + 1u] = o_reg[n8][1];
+        }
+    }
+    if (h1 < NH) {
+        float* po1 = PO + ((size_t)h1 * S + sp) * 512ull;
+        #pragma unroll
+        for (int n8 = 0; n8 < 16; ++n8) {
+            const unsigned c = w_o * 128u + (unsigned)n8 * 8u + tid4 * 2u;
+            po1[c + 0u] = o_reg[n8][2];
+            po1[c + 1u] = o_reg[n8][3];
+        }
+    }
 }
 
 // ---- Ling32: редукция S сплитов MLA -> out_lat [1, NH, 512] bf16 ----
@@ -1882,4 +2083,18 @@ extern "C" __global__ void ling32_weighted_sum_alpha(Hy4Args args) {
         }
     }
     ((__nv_bfloat16*)args.a[4])[(size_t)t * H + d] = __float2bfloat16(acc);
+}
+
+// ---- Ling32: слитый scatter-add BF16 с весом: acc[tok_ids[n], d] += bf16(dn[n, d]) * w[n] ----
+// a0 acc [T, H] f32 (in-place); a1 dn [N, H] bf16; a2 w [N] f32; a3 tok_ids [N] u32.
+// u0 N, u1 H. Grid: (N, ceil(H/256), 1), Block: 256.
+extern "C" __global__ void ling32_scatter_add_bf16_w(Hy4Args args) {
+    const unsigned n = blockIdx.x;
+    const unsigned d = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned H = args.u[1];
+    if (d >= H) return;
+    const unsigned tok = ((const unsigned*)args.a[3])[n];
+    const float w = ((const float*)args.a[2])[n];
+    const float v = __bfloat162float(((const __nv_bfloat16*)args.a[1])[(size_t)n * H + d]) * w;
+    atomicAdd((float*)args.a[0] + (size_t)tok * H + d, v);
 }
