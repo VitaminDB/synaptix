@@ -20,7 +20,7 @@ use synaptix_tokenizer::Tokenizer;
 
 use crate::config::Ling32Config;
 use crate::loader::{Ling32Weights, LoadError};
-use crate::model::{KdaSnapshot, Ling32Model, ModelCache};
+use crate::model::{HeadState, KdaSnapshot, Ling32Model, ModelCache};
 
 const PREFILL_CHUNK: usize = 8192;
 const VRAM_RESERVE_BYTES: usize = 3200 << 20;
@@ -101,6 +101,10 @@ impl Ling32Session {
             }
         }
         0
+    }
+    /// Экспорт головы кэша на хост (переживает полную выгрузку модели с карты и парковку на диск).
+    pub fn export_head(&self) -> Result<Option<(Vec<u32>, HeadState)>, PipelineError> {
+        Ok(self.cache.export_head(self.snap.as_ref())?)
     }
 }
 
@@ -213,6 +217,13 @@ impl Ling32Pipeline {
         let cap = max_seq.min(self.max_seq).max(16);
         let cache = ModelCache::new(&self.model.config, cap, self.model.device)?;
         Ok(Ling32Session { cache, snap: None, resume_at: None, parked: false, device: self.model.device })
+    }
+
+    pub fn import_head(&self, ids: &[u32], head: &HeadState, max_seq: usize) -> Result<Ling32Session, PipelineError> {
+        let cap = max_seq.max(ids.len() + 2).min(self.max_seq).max(16);
+        let mut cache = ModelCache::new(&self.model.config, cap, self.model.device)?;
+        let snap = cache.import_head(ids, head)?;
+        Ok(Ling32Session { cache, snap: Some(snap), resume_at: None, parked: false, device: self.model.device })
     }
 
     pub fn grow_session(&self, s: &mut Ling32Session, new_max: usize) -> Result<(), PipelineError> {

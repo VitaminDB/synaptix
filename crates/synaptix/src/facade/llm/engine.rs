@@ -973,6 +973,7 @@ pub struct KvHead {
 #[derive(Clone)]
 enum KvHeadState {
     Qwen4Exp(synaptix_llm_qwen4_exp::HeadState),
+    Ling32(synaptix_llm_ling32::HeadState),
 }
 
 impl KvHead {
@@ -986,6 +987,7 @@ impl KvHead {
         4 * self.ids.len()
             + match &self.state {
                 KvHeadState::Qwen4Exp(h) => h.bytes(),
+                KvHeadState::Ling32(h) => h.bytes(),
             }
     }
 
@@ -993,10 +995,12 @@ impl KvHead {
     /// (каталог по модели): голова чужой модели при загрузке отвергается
     /// по формам, но одинаковые формы у разных весов не отличить.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let KvHeadState::Qwen4Exp(h) = &self.state;
-        let body = h.to_bytes();
+        let (magic, body): (&[u8], Vec<u8>) = match &self.state {
+            KvHeadState::Qwen4Exp(h) => (b"SYNKVH1q4", h.to_bytes()),
+            KvHeadState::Ling32(h) => (b"SYNKVH1l3", h.to_bytes()),
+        };
         let mut out = Vec::with_capacity(body.len() + 4 * self.ids.len() + 32);
-        out.extend_from_slice(b"SYNKVH1q4");
+        out.extend_from_slice(magic);
         out.extend_from_slice(&(self.ids.len() as u64).to_le_bytes());
         for t in &self.ids {
             out.extend_from_slice(&t.to_le_bytes());
@@ -1007,12 +1011,22 @@ impl KvHead {
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, LlmError> {
         let bad = || LlmError("голова сессии: не тот формат".into());
-        let rest = b.strip_prefix(b"SYNKVH1q4".as_slice()).ok_or_else(bad)?;
+        let (is_ling32, rest) = if let Some(r) = b.strip_prefix(b"SYNKVH1q4".as_slice()) {
+            (false, r)
+        } else if let Some(r) = b.strip_prefix(b"SYNKVH1l3".as_slice()) {
+            (true, r)
+        } else {
+            return Err(bad());
+        };
         let n = u64::from_le_bytes(rest.get(..8).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
         let ids_end = 8usize.checked_add(n.checked_mul(4).ok_or_else(bad)?).ok_or_else(bad)?;
         let ids = rest.get(8..ids_end).ok_or_else(bad)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let state = synaptix_llm_qwen4_exp::HeadState::from_bytes(&rest[ids_end..]).map_err(|e| LlmError(e.to_string()))?;
-        Ok(Self { ids, lora_gen: 0, state: KvHeadState::Qwen4Exp(state) })
+        let state = if is_ling32 {
+            KvHeadState::Ling32(synaptix_llm_ling32::HeadState::from_bytes(&rest[ids_end..]).map_err(|e| LlmError(e.to_string()))?)
+        } else {
+            KvHeadState::Qwen4Exp(synaptix_llm_qwen4_exp::HeadState::from_bytes(&rest[ids_end..]).map_err(|e| LlmError(e.to_string()))?)
+        };
+        Ok(Self { ids, lora_gen: 0, state })
     }
 }
 
@@ -1370,6 +1384,10 @@ impl LlmKvSession {
                 .export_head()
                 .map_err(|e| LlmError(e.to_string()))?
                 .map(|(ids, h)| KvHead { ids, lora_gen: self.lora_gen, state: KvHeadState::Qwen4Exp(h) })),
+            SessionKind::Ling32(s) => Ok(s
+                .export_head()
+                .map_err(|e| LlmError(e.to_string()))?
+                .map(|(ids, h)| KvHead { ids, lora_gen: self.lora_gen, state: KvHeadState::Ling32(h) })),
             _ => Ok(None),
         }
     }
@@ -1810,6 +1828,18 @@ impl Llm {
                     ids: Vec::new(),
                     ctx_tokens: ctx,
                     kind: SessionKind::Qwen4Exp(Box::new(session)),
+                    media: Vec::new(),
+                    resume_at: None,
+                    lora_gen: head.lora_gen,
+                }))
+            }
+            (LlmPipeline::Ling32(p), KvHeadState::Ling32(h)) => {
+                let session = p.import_head(&head.ids, h, ctx).map_err(|e| LlmError(e.to_string()))?;
+                Ok(Some(LlmKvSession {
+                    kv: LlmKvCache { layers: Vec::new(), seq_len: 0, max_seq: ctx, decode_graph: Default::default() },
+                    ids: Vec::new(),
+                    ctx_tokens: ctx,
+                    kind: SessionKind::Ling32(Box::new(session)),
                     media: Vec::new(),
                     resume_at: None,
                     lora_gen: head.lora_gen,
