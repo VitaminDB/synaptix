@@ -102,40 +102,14 @@ impl CudaBackend {
         }
 
         use synaptix_core::backend::attn::{mode, AttnMode};
-        enum Choice {
-            Fa4,
-            Fa2,
-            Decode,
-        }
         let fa4_ok =
             (dtype == DType::BF16 || dtype == DType::F16) && (d == 64 || d == 128 || d == 256);
-        let fa2_ok = dtype == DType::BF16 && (d == 128 || d == 256);
-        let choice = match mode() {
-            AttnMode::Auto => {
-                if t_q > 1 && fa4_ok {
-                    Choice::Fa4
-                } else {
-                    Choice::Decode
-                }
-            }
-            AttnMode::Fa4 => {
-                if fa4_ok {
-                    Choice::Fa4
-                } else {
-                    Choice::Decode
-                }
-            }
-            AttnMode::Fa2 => {
-                if fa2_ok {
-                    Choice::Fa2
-                } else {
-                    Choice::Decode
-                }
-            }
-            AttnMode::FlashDecode => Choice::Decode,
+        let use_fa4 = match mode() {
+            AttnMode::Auto => t_q > 1 && fa4_ok,
+            AttnMode::Fa4 | AttnMode::Fa2 => fa4_ok,
+            AttnMode::FlashDecode => false,
         };
-        if let Choice::Fa4 = choice {
-
+        if use_fa4 {
             let kernels = crate::ops::attention::prefill::splitq::FlashSplitQKernels::for_context(&ctx)?;
             return crate::ops::attention::prefill::splitq::flash_splitq_u8(
                 &kernels,
@@ -160,33 +134,6 @@ impl CudaBackend {
                 dtype,
                 false,
             );
-        } else if let Choice::Fa2 = choice {
-            let kernels = crate::ops::attention::prefill::bf16::FlashAttnBf16Kernels::for_context(&ctx)?;
-            let n_rep = (nh / nkv) as u32;
-            let q_pos_base = (t_kv - t_q) as u32;
-
-            kernels.flash_attn2_fwd_u8(
-                &stream,
-                q_buf.slice(),
-                q_lo.byte_offset(),
-                k_buf.slice(),
-                k_lo.byte_offset(),
-                v_buf.slice(),
-                v_lo.byte_offset(),
-                out_buf.slice_mut(),
-                0,
-                scale,
-                b as u32,
-                nh as u32,
-                nkv as u32,
-                t_q as u32,
-                t_kv as u32,
-                d as u32,
-                n_rep,
-                q_pos_base,
-                if causal { 1 } else { 0 },
-                t_stride,
-            )
         } else {
 
             let rows = (b * nh * t_q) as u32;
