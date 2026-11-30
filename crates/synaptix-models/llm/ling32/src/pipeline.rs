@@ -252,23 +252,32 @@ impl Ling32Pipeline {
                 session.cache.reset()?;
             }
         }
-        let to_prefill = &prompt_ids[reuse..];
+        // Точка сохранения снимка KDA: граница `resume_at` от движка (до `<role>ASSISTANT</role><think>`)
+        // либо с запасом 16 токенов до конца промпта, чтобы переформатирование хвоста чата не ломало кэш.
+        let snap_at = session
+            .resume_at
+            .filter(|&a| a > 0 && a <= prompt_ids.len())
+            .unwrap_or_else(|| prompt_ids.len().saturating_sub(16));
+
         let t_start = Instant::now();
         let mut last_logits = None;
-        for chunk in to_prefill.chunks(PREFILL_CHUNK) {
+        let mut off = reuse;
+        while off < prompt_ids.len() {
             if sink.interrupted() {
                 return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
             }
-            let lg = no_grad(|| self.model.forward(chunk, &mut session.cache))?;
+            let mut end = (off + PREFILL_CHUNK).min(prompt_ids.len());
+            if snap_at > off && end > snap_at {
+                end = snap_at;
+            }
+            let lg = no_grad(|| self.model.forward(&prompt_ids[off..end], &mut session.cache))?;
             last_logits = Some(lg);
+            off = end;
+            if off == snap_at && snap_at > 0 {
+                session.snap = Some(session.cache.save_kda_snapshot()?);
+            }
         }
         let t_prefill = t_start.elapsed();
-
-        // Сохраняем снимок KDA-состояний на конце префилла (до генерации ответа):
-        // если на следующем ходе шаблон переформатирует прошлый ответ, откатимся сюда за ~3 мс.
-        if !session.cache.ids.is_empty() {
-            session.snap = Some(session.cache.save_kda_snapshot()?);
-        }
 
         let Some(mut logits) = last_logits else {
             return Ok((
