@@ -577,7 +577,7 @@ impl<'a> Reader<'a> {
 }
 
 /// Коды типов KV и ключей в записи головы (только те, что бывают в кэше).
-const HEAD_DTYPES: [DType; 5] = [DType::F32, DType::BF16, DType::F16, DType::MXFP8, DType::U8];
+const HEAD_DTYPES: [DType; 6] = [DType::F32, DType::BF16, DType::F16, DType::MXFP8, DType::MXFP6, DType::U8];
 
 fn dtype_code(d: DType) -> u64 {
     HEAD_DTYPES.iter().position(|x| *x == d).map(|i| i as u64).unwrap_or(u64::MAX)

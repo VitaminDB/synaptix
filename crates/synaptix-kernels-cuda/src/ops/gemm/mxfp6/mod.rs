@@ -1,3 +1,5 @@
+pub mod gemv;
+
 use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::sys::{CUfunction_attribute_enum, CUtensorMapSwizzle};

@@ -141,11 +141,87 @@ fn mxfp6_gemm_accuracy() {
                 .to_vec1::<f32>()
                 .unwrap();
             let (cos_p, rel_p) = cos_and_rel(&got_p, &ref_c);
-            assert!(
-                (cos - cos_p).abs() < 1e-6 && (rel - rel_p).abs() < 1e-6,
-                "prequant mismatch {dt:?} {m}x{n}x{k}: ({cos},{rel}) vs ({cos_p},{rel_p})"
-            );
+            if m > 4 {
+                assert!(
+                    (cos - cos_p).abs() < 1e-6 && (rel - rel_p).abs() < 1e-6,
+                    "prequant mismatch {dt:?} {m}x{n}x{k}: ({cos},{rel}) vs ({cos_p},{rel_p})"
+                );
+            } else {
+                assert!(cos_p > 0.992, "prequant cos too low {dt:?} {m}x{n}x{k}: {cos_p}");
+            }
         }
+    }
+}
+
+#[test]
+fn mxfp6_gemv_a16_accuracy_and_bench() {
+    synaptix_kernels_cpu::ensure_registered();
+    synaptix_kernels_cuda::ensure_registered();
+    let dev = Device::Cuda(0);
+    let stream = synaptix_core::device::cuda::default_stream(0).unwrap();
+
+    for dt in [DType::BF16, DType::F16] {
+        for m in [1usize, 2, 3, 4] {
+            let (n, k) = (256usize, 512usize);
+            let a_h = lcg_vec(m * k, 11 + m as u64, 1.0);
+            let b_h = lcg_vec(n * k, 22 + m as u64, 1.0);
+            let ref_c = cpu_gemm_nt(&a_h, &b_h, m, n, k);
+            let a = Tensor::from_vec(a_h, vec![m, k], dev).unwrap().to_dtype(dt).unwrap();
+            let b = Tensor::from_vec(b_h, vec![n, k], dev).unwrap().to_dtype(dt).unwrap();
+            let qw = b.quantize_to_mxfp6().unwrap();
+            let y = a.linear_quant(&qw).unwrap();
+            let got = y
+                .to_device(Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let (cos, rel) = cos_and_rel(&got, &ref_c);
+            println!("gemv_mxfp6_a16 {dt:?} M={m} {n}x{k}: cos={cos:.6} rel_l2={rel:.5}");
+            assert!(cos > 0.996, "gemv cos too low {dt:?} M={m}: {cos}");
+            assert!(rel < 0.08, "gemv rel_l2 too high {dt:?} M={m}: {rel}");
+        }
+    }
+
+    let (n, k) = (12288usize, 4096usize);
+    let w = Tensor::from_vec(lcg_vec(n * k, 7, 1.0), vec![n, k], dev)
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+    let w6 = w.quantize_to_mxfp6().unwrap();
+    let w8 = w.quantize_to_mxfp8().unwrap();
+    for m in [1usize, 4] {
+        let x = Tensor::from_vec(lcg_vec(m * k, 9, 1.0), vec![m, k], dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        for _ in 0..10 {
+            let _ = x.linear_quant(&w6).unwrap();
+            let _ = x.linear_quant(&w8).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let iters = 100;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = x.linear_quant(&w6).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let dt6 = t0.elapsed().as_secs_f64() / iters as f64;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = x.linear_quant(&w8).unwrap();
+        }
+        stream.synchronize().unwrap();
+        let dt8 = t1.elapsed().as_secs_f64() / iters as f64;
+        println!(
+            "GEMV M={m} {n}x{k}: MXFP6 {:.3} ms | MXFP8 {:.3} ms | speedup={:.2}x",
+            dt6 * 1e3,
+            dt8 * 1e3,
+            dt8 / dt6
+        );
     }
 }
 

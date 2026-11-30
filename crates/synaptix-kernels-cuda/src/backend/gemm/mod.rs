@@ -159,6 +159,36 @@ impl CudaBackend {
             }
 
             DType::MXFP6 => {
+                if m >= 1 && m <= 4 {
+                    let gv = if bf16 {
+                        crate::ops::gemm::mxfp6::gemv::GemvMxfp6Kernels::for_context_bf16(&ctx)?
+                    } else {
+                        crate::ops::gemm::mxfp6::gemv::GemvMxfp6Kernels::for_context(&ctx)?
+                    };
+                    let w_packed_arc = w.packed_arc().ok_or_else(|| {
+                        SynaptixError::Cuda("linear_quant MXFP6: packed W освобождён".into())
+                    })?;
+                    let w_packed = w_packed_arc
+                        .as_cuda()
+                        .ok_or(SynaptixError::Unsupported("linear_quant MXFP6: packed W non-cuda"))?
+                        .slice();
+                    let w_scales = w
+                        .scales()
+                        .as_cuda()
+                        .ok_or(SynaptixError::Unsupported("linear_quant MXFP6: scales W non-cuda"))?
+                        .slice();
+                    return crate::ops::gemm::mxfp6::gemv::gemv_mxfp6_a16_u8(
+                        &gv,
+                        &stream,
+                        w_packed,
+                        w_scales,
+                        x_buf.slice(),
+                        out_buf.slice_mut(),
+                        w.n() as u32,
+                        k as u32,
+                        m,
+                    );
+                }
                 let qk = if bf16 {
                     crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context_bf16(&ctx)?
                 } else {
