@@ -1496,12 +1496,23 @@ impl Qwen4ExpModel {
         };
         if let Some(g) = &slot.graph {
             copy_into_fixed(&g.input, hidden)?;
-            launch(g)?;
-            crate::seg_graph::LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let out = g.output.clone();
-            push_snaps(cache, snaps, multi_snaps);
-            cache.seg.slots.insert(key, slot);
-            return Ok(Some(out));
+            match launch(g) {
+                Ok(()) => {
+                    crate::seg_graph::LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let out = g.output.clone();
+                    push_snaps(cache, snaps, multi_snaps);
+                    cache.seg.slots.insert(key, slot);
+                    return Ok(Some(out));
+                }
+                Err(e) => {
+                    eprintln!("[qwen4_exp] граф декода, слои {l0}..{l1} (строк {s}): запуск не удался, обычный путь: {e}");
+                    slot.graph = None;
+                    slot.failed = true;
+                    let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(ord);
+                    cache.seg.slots.insert(key, slot);
+                    return Ok(None);
+                }
+            }
         }
         if slot.failed || slot.warm < crate::seg_graph::WARM_STEPS {
             crate::seg_graph::EAGER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1509,7 +1520,6 @@ impl Qwen4ExpModel {
             cache.seg.slots.insert(key, slot);
             return Ok(None);
         }
-        // Захват: ядра только записываются, шаг исполнит первый запуск графа.
         let input = like_fixed(hidden)?;
         let output = like_fixed(hidden)?;
         copy_into_fixed(&input, hidden)?;
@@ -1529,13 +1539,24 @@ impl Qwen4ExpModel {
         match captured {
             Ok(graph) => {
                 let g = SegGraph { graph: crate::seg_graph::GraphHandle(graph), input, output };
-                launch(&g)?;
-                crate::seg_graph::CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let out = g.output.clone();
-                slot.graph = Some(g);
-                push_snaps(cache, snaps, multi_snaps);
-                cache.seg.slots.insert(key, slot);
-                Ok(Some(out))
+                match launch(&g) {
+                    Ok(()) => {
+                        crate::seg_graph::CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let out = g.output.clone();
+                        slot.graph = Some(g);
+                        push_snaps(cache, snaps, multi_snaps);
+                        cache.seg.slots.insert(key, slot);
+                        Ok(Some(out))
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4_exp] граф декода, слои {l0}..{l1} (строк {s}): первый запуск не удался, обычный путь: {e}");
+                        drop(g);
+                        slot.failed = true;
+                        let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(ord);
+                        cache.seg.slots.insert(key, slot);
+                        Ok(None)
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("[qwen4_exp] граф декода, слои {l0}..{l1} (строк {s}): захват не удался, обычный путь: {e}");

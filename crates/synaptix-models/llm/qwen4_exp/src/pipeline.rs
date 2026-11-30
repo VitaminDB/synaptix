@@ -1818,13 +1818,7 @@ impl Qwen4ExpPipeline {
                 },
             );
         }
-        // Запас — только на декод: перед длинным префиллом слоты отдаются
-        // (`zc_release_for_prefill`) и собираются заново после него.
-        // Плюс место соседям по карте: слоты забирали всю свободную VRAM, и любая малая модель службы,
-        // пришедшая между ходами или во время хода (озвучка, распознавание речи — 0,3–1,7 ГБ), либо
-        // вытесняла эту модель целиком (перезагрузка на каждом сообщении), либо роняла ход по OOM.
-        // `SYN_QWEN4EXP_ZC_HEADROOM_MB` (1536; 0 — всё под слоты).
-        let headroom = std::env::var("SYN_QWEN4EXP_ZC_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1536) << 20;
+        let headroom = 2560usize << 20;
         let reserve = decode_reserve(&self.config) + headroom;
         let layers = self.config.num_hidden_layers + self.mtp.is_some() as usize;
         // Реальный размер эксперта из стопок бандла (IQ3_S-128 = 7/16, NVFP4 = 9/16 и т.д.).
