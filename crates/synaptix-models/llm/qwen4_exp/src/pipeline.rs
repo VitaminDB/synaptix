@@ -73,15 +73,8 @@ impl VideoPromptInfo {
 }
 
 pub struct Qwen4ExpPipeline {
-    /// Пул декода MoE без синхронизации (`SYN_QWEN4EXP_ZC=1`).
-    zc_pool: Option<Arc<synaptix_llm_common::moe_zc::ZcPool>>,
-    /// Реальный размер одного эксперта в байтах (по стопкам бандла: IQ3_S-128,
-    /// NVFP4, MXFP8 и т.д.) — для точного расчёта числа слотов zero-copy.
+    zc: synaptix_llm_common::ZeroCopyMirror,
     zc_expert_bytes: usize,
-    /// Pinned-зеркало стопок экспертов в RAM (см. [`em::host_mirror`]).
-    /// Первое поле — гард умирает раньше модели, а с ней и mmap-диапазонов,
-    /// на которые он ссылается.
-    _host_mirror: Option<synaptix_core::device::cuda::OffloadPinCacheGuard>,
     pub model: Qwen4ExpModel,
     pub vision: Option<synaptix_vlm_qwen3::VisionTower>,
     pub config: Qwen4ExpConfig,
@@ -89,10 +82,14 @@ pub struct Qwen4ExpPipeline {
     pub mtp: Option<MtpHead>,
     tokenizer: Option<HfTokenizer>,
     max_seq: usize,
-    /// Раскладка экспертов для виджетов (читается без замка пайплайна).
     placement: Option<synaptix_llm_common::placement::PlacementProbe>,
-    /// Принятые драфты MTP с загрузки.
     spec_counters: Arc<synaptix_llm_common::placement::SpecCounters>,
+}
+
+impl synaptix_llm_common::MoeZeroCopyModel for Qwen4ExpPipeline {
+    fn zc_mirror(&self) -> &synaptix_llm_common::ZeroCopyMirror {
+        &self.zc
+    }
 }
 
 /// Сессия префикс-KV: посчитанный контекст диалога живёт между ходами, и ход
@@ -369,25 +366,24 @@ impl Qwen4ExpPipeline {
         let expert_cache = expert_cache_for(&config, device);
         let stacks = weights.expert_stacks().map(Arc::new);
         let lazy = expert_cache.is_some() && stacks.as_deref().is_some_and(|s| em::has_lazy_stacks(s, 0));
-        let expert_source: Option<Arc<dyn ExpertSource>> = lazy
-            .then(|| Arc::new(em::BundleExperts::new(stacks.clone().expect("lazy"))) as Arc<dyn ExpertSource>);
-        let (host_mirror, mirror_budget) =
-            match lazy
-                .then(|| {
-                    let s = &**stacks.as_ref().expect("lazy");
-                    // На Blackwell `mirror_ranges` зеркалит NVFP4 в перемешанной
-                    // раскладке — её читают напрямую и FP4 Tensor Core `gemv_indexed`
-                    // в zero-copy, и групповой GEMM префилла без переупаковки.
-                    let ranges = em::mirror_ranges(s, device);
-                    em::host_mirror(&ranges, "qwen4_exp")
-                })
-                .flatten()
-            {
-                Some((g, b)) => (Some(g), Some(b as u64)),
-                None => (None, None),
-            };
-        let experts_bytes: u64 = stacks.as_deref().map_or(0, |s| s.total_bytes(device));
         let one_blob = stacks.as_deref().is_some_and(|s| if zc_split_on() { em::experts_zc_capable(s) } else { em::experts_one_blob(s) });
+        let (zc_rt, expert_source) = if lazy {
+            let (z, src) = synaptix_llm_common::ZeroCopyMirror::open_arc(
+                stacks.clone().expect("lazy"),
+                device,
+                "qwen4_exp",
+                config.num_hidden_layers,
+                config.moe.num_experts,
+                16,
+                false,
+                zc_on() && one_blob,
+            );
+            (z, Some(src))
+        } else {
+            (synaptix_llm_common::ZeroCopyMirror::empty(device, "qwen4_exp"), None)
+        };
+        let mirror_budget = zc_rt.mirror_budget();
+        let experts_bytes: u64 = stacks.as_deref().map_or(0, |s| s.total_bytes(device));
         if let Some(cache) = &expert_cache {
             eprintln!(
                 "[qwen4_exp] эксперты {}, на карте кэш {:.1} ГБ",
@@ -419,8 +415,8 @@ impl Qwen4ExpPipeline {
         // Спекуляция MTP по умолчанию — там, где эксперты в RAM или на карте:
         // на NVFP4 с зеркалом в RAM приёмка 80–91 % (~1.88 ток/прогон) даёт
         // +16–20 % к скорости декода.
-        let zc_eligible = zc_on() && lazy && host_mirror.is_some() && one_blob;
-        let spec_default = zc_eligible || (lazy && host_mirror.is_some()) || model.expert_cache().is_none();
+        let zc_eligible = zc_rt.pool().is_some();
+        let spec_default = zc_eligible || (lazy && zc_rt.has_mirror()) || model.expert_cache().is_none();
         let mtp = if speculation_on(spec_default) && mtp_present(&*weights) {
             let cache = model.expert_cache().cloned();
             let source: Option<Arc<dyn ExpertSource>> = (cache.is_some()
@@ -442,12 +438,7 @@ impl Qwen4ExpPipeline {
         } else {
             None
         };
-        if let Some(m) = &host_mirror {
-            m.resume();
-        }
-        // Декод MoE без синхронизации: только эксперты из бандла с зеркалом в
-        // RAM. Старый кэш нужен лишь префиллу — ужимаем его потолок, место
-        // отдадут слотам на первом декоде.
+        zc_rt.resume();
         let zc_expert_bytes: usize = {
             use em::BundleStacks;
             let active_layers = stacks.as_deref().map_or(0, |s| {
@@ -462,39 +453,31 @@ impl Qwen4ExpPipeline {
                 fallback
             }
         };
-        let zc_pool = if zc_on() && lazy && host_mirror.is_some() && one_blob {
-            let pool = synaptix_llm_common::moe_zc::ZcPool::new(device);
-            // 16 слотов/слой в zero-copy (CUDA-графы, без синка с CPU)
-            // заметно быстрее отката на старый кэш экспертов.
-            pool.set_min_slots(16);
+        let mut mtp = mtp;
+        if let Some(pool) = zc_rt.pool() {
             model.attach_zc(&pool);
             if let Some(cache) = model.expert_cache() {
                 cache.set_ceiling(zc_prefill_cache_bytes());
             }
+            if let Some(head) = mtp.as_mut() {
+                head.attach_zc(&pool);
+            }
             eprintln!("[qwen4_exp] декод MoE без синхронизации (zero-copy): эксперты из закреплённой RAM + слоты VRAM");
-            Some(pool)
-        } else {
-            None
-        };
-        let mut mtp = mtp;
-        if let (Some(pool), Some(head)) = (&zc_pool, mtp.as_mut()) {
-            head.attach_zc(pool);
         }
         let placement = model.expert_cache().map(|cache| synaptix_llm_common::placement::PlacementProbe {
             layers: config.num_hidden_layers as u32,
             experts_per_layer: config.moe.num_experts as u32,
             total_bytes: experts_bytes,
             cache: Some(cache.clone()),
-            zc_pool: None,
+            zc_pool: zc_rt.pool(),
             mirror_budget,
             live: None,
         });
         Ok(Self {
+            zc: zc_rt,
+            zc_expert_bytes,
             placement,
             spec_counters: Arc::default(),
-            zc_pool,
-            zc_expert_bytes,
-            _host_mirror: host_mirror,
             model,
             vision: None,
             config,
@@ -1023,9 +1006,7 @@ impl Qwen4ExpPipeline {
         if prompt_ids.is_empty() {
             return Err(PipelineError::Tokenize("пустой промпт".into()));
         }
-        if let Some(g) = &self._host_mirror {
-            em::host_mirror_top_up(g, "qwen4_exp");
-        }
+        self.zc.top_up();
         let media: Vec<(u32, Tensor)> =
             inputs.iter().map(|m| (m.pad, m.embeds.clone())).collect();
         let media = media.as_slice();
@@ -1721,7 +1702,7 @@ impl Qwen4ExpPipeline {
     /// Перед префиллом длиннее `SYN_QWEN4EXP_ZC_RELEASE` (1024) токенов —
     /// отдать слоты zero-copy под активации; частоты остаются затравкой.
     fn zc_release_for_prefill(&self, new_tokens: usize) {
-        let Some(pool) = &self.zc_pool else { return };
+        let Some(pool) = self.zc.pool() else { return };
         let limit = std::env::var("SYN_QWEN4EXP_ZC_RELEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024usize);
         if pool.slots_per_layer() == 0 {
             return;
@@ -1766,7 +1747,7 @@ impl Qwen4ExpPipeline {
     /// пул отдаётся целиком, кэш возвращается подряд. Порог слабины —
     /// `SYN_QWEN4EXP_COMPACT_MB` (512; 0 — не уплотнять).
     fn compact_session_vram(&self, cache: &mut ModelCache) {
-        let Some(pool) = &self.zc_pool else { return };
+        let Some(pool) = self.zc.pool() else { return };
         if pool.slots_per_layer() != 0 {
             return;
         }
@@ -1807,7 +1788,7 @@ impl Qwen4ExpPipeline {
     /// VRAM за вычетом запаса под активации следующего префилла, поровну на
     /// MoE-слои (48 + голова MTP).
     fn size_zc_pool(&self) {
-        let Some(pool) = &self.zc_pool else { return };
+        let Some(pool) = self.zc.pool() else { return };
         if pool.slots_per_layer() != 0 {
             return;
         }

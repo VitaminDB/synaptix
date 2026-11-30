@@ -19,15 +19,15 @@
 | `gemma3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `gemma4` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel`, NVFP4/MXFP8 |
 | `gpt_oss` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ✅ | Переведена на `ZeroCopyMirror` + `MoeZeroCopyModel`, свои ядра `fused/gpt_oss/` |
-| `hy_v4_flash` | Custom | ✅ | ✅ | ⏳ | ⏳ | Свои ядра `fused/hy4/`, кандидат на `ZeroCopyMirror` + `GraphedDecode` |
-| `inkling2` | Custom | ✅ | ✅ | ✅ | ⏳ | Свои ядра `fused/inkling2/`, кандидат на `ZeroCopyMirror` |
+| `hy_v4_flash` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ⏳ | ⏳ | Переведена на `ZeroCopyMirror` + `MoeZeroCopyModel`, свои ядра `fused/hy4/` |
+| `inkling2` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ⏳ | Переведена на `ZeroCopyMirror`, свои ядра `fused/inkling2/` |
 | `lfm3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `ling32` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ✅ | Переведена на `ZeroCopyMirror` + `MoeZeroCopyModel`, свои ядра `fused/ling32/` |
 | `llama` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `muse_glimmer` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `qwen3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `qwen3_next_hybrid` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` (Gated DeltaNet + GQA) |
-| `qwen4_exp` | Custom | ✅ | ✅ | ✅ | ⏳ | Свои ядра `fused/qwen4_decode/`, кандидат на `ZeroCopyMirror` |
+| `qwen4_exp` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ⏳ | Переведена на `ZeroCopyMirror` + `MoeZeroCopyModel` (исправлен порядок `Drop`), свои ядра `fused/qwen4_decode/` |
 
 ---
 
@@ -70,8 +70,6 @@
 
 - `synaptix_llm_common::zc_runtime::{ZeroCopyMirror, MoeZeroCopyModel}` — единый владелец `OffloadPinCacheGuard` (гарантированный порядок `Drop` первым полем!), `ZcPool`, `PlacementProbe`, автоподбора `configure_vram_slots()`, `resume()` и `top_up()`.
 - `synaptix_llm_common::graph_decode::GraphedDecode` — единый обёртчик CUDA Graph декода (`tok_buf`, `pos_buf`, `logits_buf`, `warm_steps`, `stamp`-инвалидация, `step_or_capture`).
-- **Приоритет миграции**:
-  1. `hy_v4_flash`, `inkling2`, `qwen4_exp` → перевести на `ZeroCopyMirror` + `MoeZeroCopyModel` (как `gpt_oss` и `ling32`).
-  2. `hy_v4_flash` → подключить `GraphedDecode`.
-  3. `tts/drama3` → подключить `ZeroCopyMirror` для host mirror.
-  4. `image/sdxl` и `vlm/minicpm_v` → перевести на `flash_attention` и `conv2d_implicit_nhwc`.
+- **Следующие шаги**:
+  1. `hy_v4_flash` → подключить `GraphedDecode` для декода.
+  2. `image/sdxl` и `vlm/minicpm_v` → перевести на `flash_attention` и `conv2d_implicit_nhwc`.

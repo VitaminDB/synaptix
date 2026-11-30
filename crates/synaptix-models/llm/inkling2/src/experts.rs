@@ -107,15 +107,10 @@ pub(crate) struct KvNeed<'a> {
 }
 
 struct HubState {
-    /// Закреплённое зеркало стопок (поднимается при первой нужде в zero-copy
-    /// и остаётся: следующие переходы и подъём экспертов на карту идут из него).
-    mirror: Option<synaptix_core::device::cuda::OffloadPinCacheGuard>,
-    /// Зеркало поднять не вышло (RAM, чужое зеркало) — zero-copy недоступен.
+    mirror: Option<synaptix_llm_common::ZeroCopyMirror>,
     mirror_failed: bool,
-    /// Режим сейчас; `None` — эксперты не подняты (переход сорвался).
     mode: Option<ExpertMode>,
     slots: usize,
-    /// VRAM под экспертов на карте (замер при подъёме).
     resident_bytes: usize,
 }
 
@@ -432,7 +427,6 @@ impl ExpertHub {
         Ok(())
     }
 
-    /// Поднять закреплённое зеркало стопок и дождаться его целиком.
     fn ensure_mirror(&self, g: &mut HubState) -> Result<(), PipelineError> {
         if g.mirror.is_some() {
             return Ok(());
@@ -441,12 +435,14 @@ impl ExpertHub {
             return Err(PipelineError::Load("zero-copy экспертов: нужен .syn-бандл NVFP4/MXFP8 и CUDA".into()));
         }
         let stacks = self.stacks.as_ref().expect("zc_capable");
-        let ranges = em::mirror_ranges_natural(&**stacks, self.device);
-        let (mirror, budget) =
-            em::host_mirror(&ranges, "inkling2").ok_or_else(|| PipelineError::Load("zero-copy: зеркало экспертов в RAM не поднято".into()))?;
+        let mirror = synaptix_llm_common::ZeroCopyMirror::open_mirror_only(&**stacks, self.device, "inkling2", true);
+        if !mirror.has_mirror() {
+            return Err(PipelineError::Load("zero-copy: зеркало экспертов в RAM не поднято".into()));
+        }
+        let budget = mirror.mirror_budget().unwrap_or(0) as usize;
         if budget < self.experts_bytes {
             return Err(PipelineError::Load(format!(
-                "zero-copy: RAM под зеркало {:.1} ГБ < стопок {:.1} ГБ (SYN_HOST_MIRROR_GB / SYN_MIRROR_RESERVE_GB)",
+                "zero-copy: RAM под зеркало {:.1} ГБ < стопок {:.1} ГБ",
                 budget as f64 / GB,
                 self.experts_bytes as f64 / GB
             )));
@@ -457,26 +453,20 @@ impl ExpertHub {
         Ok(())
     }
 
-    /// Поднять экспертов при загрузке под первую сессию `need` (байт KV по
-    /// формату): план как у новой сессии.
     pub(crate) fn initial(&self, need: &dyn Fn(KvFormat) -> usize) -> Result<KvFormat, PipelineError> {
         self.arrange(KvNeed { held: 0, need, fixed: None, upgrade: true }, Ok)
     }
 
-    /// Начать заполнять зеркало в фоне (`SYN_INKLING2_MIRROR=eager`): первый
-    /// переход в zero-copy тогда не ждёт копирования.
     pub(crate) fn prefetch_mirror(&self) {
         let mut g = self.lock();
         if g.mirror.is_some() || !self.zc_capable {
             return;
         }
         let stacks = self.stacks.as_ref().expect("zc_capable");
-        let ranges = em::mirror_ranges_natural(&**stacks, self.device);
-        if let Some((mirror, budget)) = em::host_mirror(&ranges, "inkling2") {
-            if budget >= self.experts_bytes {
-                mirror.resume();
-                g.mirror = Some(mirror);
-            }
+        let mirror = synaptix_llm_common::ZeroCopyMirror::open_mirror_only(&**stacks, self.device, "inkling2", true);
+        if mirror.has_mirror() && mirror.mirror_budget().unwrap_or(0) as usize >= self.experts_bytes {
+            mirror.resume();
+            g.mirror = Some(mirror);
         }
     }
 }

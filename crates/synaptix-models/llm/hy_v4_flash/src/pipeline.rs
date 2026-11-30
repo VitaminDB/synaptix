@@ -42,22 +42,22 @@ pub fn prefill_chunk() -> usize {
 }
 
 pub struct Hy4Pipeline {
-    /// Закреплённое зеркало стопок экспертов в RAM (сколько влезло). Первое
-    /// поле: поля роняются по порядку, и копировщики зеркала должны встать
-    /// раньше, чем модель отпустит mmap бандла, из которого они читают.
-    _mirror: Option<synaptix_core::device::cuda::OffloadPinCacheGuard>,
+    zc: synaptix_llm_common::ZeroCopyMirror,
     pub model: Hy4Model,
     pub tokenizer: HfTokenizer,
     pub chat_template: Option<String>,
     pub config: Hy4Config,
     pub path: PathBuf,
-    zc_pool: Option<Arc<synaptix_llm_common::moe_zc::ZcPool>>,
-    /// Драфтер DFly (спекулятивный декод), если есть в бандле и `SYN_HY4_DFLY=1`.
     pub dfly: Option<crate::dfly::Dfly>,
-    /// Башня зрения (грузится по требованию, `load_vision`).
     vision: Option<crate::vision::Hy4Vision>,
     has_vision_weights: bool,
     max_seq: usize,
+}
+
+impl synaptix_llm_common::MoeZeroCopyModel for Hy4Pipeline {
+    fn zc_mirror(&self) -> &synaptix_llm_common::ZeroCopyMirror {
+        &self.zc
+    }
 }
 
 pub struct Hy4Session {
@@ -180,61 +180,39 @@ impl Hy4Pipeline {
         let stacks = w.expert_stacks().map(Arc::new);
         let first_sparse = w.config.dense.iter().position(|d| !d).unwrap_or(0);
         let lazy = cache.is_some() && stacks.as_deref().is_some_and(|s| em::has_lazy_stacks(s, first_sparse));
-        let source: Option<Arc<dyn ExpertSource>> = lazy.then(|| Arc::new(em::BundleExperts::new(stacks.clone().expect("lazy"))) as Arc<dyn ExpertSource>);
-        // Zero-copy декод MoE (`SYN_HY4_ZC=0` — выкл): ядра читают NVFP4
-        // экспертов прямо из закреплённой RAM, поэтому зеркало — в натуральной
-        // раскладке.
-        let zc = zc_on() && lazy && stacks.as_deref().is_some_and(|s| em::experts_zc_capable(s));
-        let mirror = if lazy && std::env::var("SYN_HY4_MIRROR").as_deref() != Ok("0") {
-            let s = &**stacks.as_ref().expect("lazy");
-            let ranges = if zc { em::mirror_ranges_natural(s, device) } else { em::mirror_ranges(s, device) };
-            em::host_mirror(&ranges, "hy4").map(|(g, _)| g)
+        let n_sparse = w.config.dense.iter().filter(|d| !**d).count();
+        let zc_capable = zc_on() && lazy && stacks.as_deref().is_some_and(|s| em::experts_zc_capable(s));
+        let (zc_rt, source) = if lazy {
+            let s = stacks.clone().expect("lazy");
+            let (z, src) = synaptix_llm_common::ZeroCopyMirror::open_arc(
+                s,
+                device,
+                "hy4",
+                n_sparse,
+                w.config.n_experts,
+                16,
+                zc_capable,
+                zc_capable,
+            );
+            (z, Some(src))
         } else {
-            None
+            (synaptix_llm_common::ZeroCopyMirror::empty(device, "hy4"), None)
         };
         let t0 = Instant::now();
         let guard = synaptix_core::device::cuda::WeightsAllocGuard::for_device(device);
         let mut model = no_grad(|| Hy4Model::build(&w, device, cache, source, prefill_chunk()))?;
         drop(guard);
-        // Драфтер держит ~0,8 ГБ VRAM, а выигрыша на этой карте не даёт
-        // (верификация упирается в шину) — грузится по `SYN_HY4_DFLY=1`.
         let has_vision_weights = w.config.image_token_id.is_some() && synaptix_llm_common::WeightSource::contains(&w, "vit.embeddings.patch_embedding.weight");
-        let dfly = if std::env::var("SYN_HY4_DFLY").as_deref() == Ok("1") {
-            // `SYN_HY4_DFLY_FROM=путь` — веса драфтера из другого источника
-            // (каталог HF с BF16-оригиналом или бандл) — сверка точности драфта.
-            match std::env::var("SYN_HY4_DFLY_FROM") {
-                Ok(from) => {
-                    let src = Hy4Weights::open(&from).map_err(le)?;
-                    no_grad(|| crate::dfly::Dfly::load(&src, &w.config, device))?
-                }
-                Err(_) => no_grad(|| crate::dfly::Dfly::load(&w, &w.config, device))?,
-            }
-        } else {
-            None
-        };
-        if let Some(d) = &dfly {
-            eprintln!("[hy4] драфтер DFly: {} слоёв, цели {:?}", d.cfg.layers, d.cfg.target_layers);
-        }
-        let zc_pool = if zc && mirror.is_some() {
-            let pool = synaptix_llm_common::moe_zc::ZcPool::new(device);
-            // 512 экспертов, top-16: слоя хватает и ~16 слотов — промахи
-            // читаются прямо из RAM, а не ждут копии. `SYN_HY4_ZC_MIN_SLOTS`.
-            pool.set_min_slots(std::env::var("SYN_HY4_ZC_MIN_SLOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16));
+        let dfly = None;
+        if let Some(pool) = zc_rt.pool() {
             model.attach_zc(&pool);
-            // Старый кэш нужен лишь префиллу: потолок ужимается, VRAM отходит
-            // слотам zero-copy на первом декоде.
             if let Some(cache) = model.expert_cache() {
                 cache.set_ceiling(zc_prefill_cache_bytes());
             }
             eprintln!("[hy4] декод MoE без синхронизации (zero-copy): эксперты из закреплённой RAM + слоты VRAM");
-            Some(pool)
-        } else {
-            None
-        };
-        if let Some(m) = &mirror {
-            m.resume();
         }
-        fit_cache(&model, zc_pool.is_some());
+        zc_rt.resume();
+        fit_cache(&model, zc_rt.pool().is_some());
         eprintln!(
             "[hy4] модель поднята за {:.1} с; эксперты {}",
             t0.elapsed().as_secs_f64(),
@@ -244,24 +222,26 @@ impl Hy4Pipeline {
             eprintln!("[hy4] кэш экспертов на карте: {:.1} ГБ", c.capacity_bytes() as f64 / (1u64 << 30) as f64);
         }
         let max_seq = max_seq.unwrap_or(32768).min(w.config.max_position_embeddings);
-        Ok(Self { _mirror: mirror, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, zc_pool, dfly, vision: None, has_vision_weights, max_seq })
+        Ok(Self { zc: zc_rt, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, dfly, vision: None, has_vision_weights, max_seq })
     }
 
-    /// Готовность зеркала экспертов в RAM: (готово байт, всего), `None` — зеркала нет.
+    pub fn placement_probe(&self) -> Option<synaptix_llm_common::placement::PlacementProbe> {
+        self.zc.placement()
+    }
+
     pub fn mirror_progress(&self) -> Option<(usize, usize)> {
-        self._mirror.as_ref().map(|m| m.progress())
+        self.zc.progress()
     }
 
-    /// Копировщики зеркала закончили (или зеркала нет).
     pub fn mirror_finished(&self) -> bool {
-        self._mirror.as_ref().is_none_or(|m| m.finished())
+        self.zc.guard().is_none_or(|m| m.finished())
     }
 
     /// Назначить слоты zero-copy (на первом декоде после загрузки или
     /// длинного префилла): свободная VRAM за вычетом запаса, поровну на MoE-слои.
     /// Запас `SYN_HY4_ZC_HEADROOM_MB` (2048) — соседям службы по карте и KV.
     pub fn size_zc_pool(&self) {
-        let Some(pool) = &self.zc_pool else { return };
+        let Some(pool) = self.zc.pool() else { return };
         if pool.slots_per_layer() != 0 {
             return;
         }
@@ -295,9 +275,9 @@ impl Hy4Pipeline {
         let (h, i) = (c.moe_hidden, c.moe_intermediate);
         let fallback_per_expert = (3 * h * i) * 9 / 16;
         let per_expert = self
-            ._mirror
-            .as_ref()
-            .map(|m| m.progress().1 / (layers * c.n_experts).max(1))
+            .zc
+            .progress()
+            .map(|(_, total)| total / (layers * c.n_experts).max(1))
             .filter(|&b| b > 0)
             .unwrap_or(fallback_per_expert);
         let slots = (free.saturating_sub(reserve) / layers / per_expert.max(1)).min(c.n_experts);
@@ -495,7 +475,7 @@ impl Hy4Pipeline {
         // Длинный префилл: слоты zero-copy отдать под активации (частоты
         // выбора остаются затравкой следующего декода).
         let zc_release = std::env::var("SYN_HY4_ZC_RELEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024usize);
-        if let Some(pool) = self.zc_pool.as_ref().filter(|_| prompt_ids.len() - reuse > zc_release) {
+        if let Some(pool) = self.zc.pool().filter(|_| prompt_ids.len() - reuse > zc_release) {
             self.model.zc_release();
             pool.set_slots_per_layer(0);
             if let Some(cache) = self.model.expert_cache() {
@@ -540,7 +520,7 @@ impl Hy4Pipeline {
         if need > s.cache.max_seq {
             self.grow_session(s, need.min(self.max_seq.max(need)))?;
         }
-        fit_cache(&self.model, self.zc_pool.is_some());
+        fit_cache(&self.model, self.zc.pool().is_some());
         let eos = eos_set(cfg);
         let mut sampler = TokenSampler::new(cfg, prompt_ids);
         let t0 = Instant::now();

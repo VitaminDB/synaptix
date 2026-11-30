@@ -116,10 +116,7 @@ impl Drama3 {
     pub fn load(bundle: &Path, device: Device) -> R<Self> {
         let compute = if device.is_cuda() { DType::BF16 } else { DType::F32 };
         let cap = MAX_PROMPT_ROWS + MAX_FRAMES + 16;
-        // Основа считает в BF16, как оригинал. F16 (`D3_LM_F16=1`) портит речь:
-        // состояния префилла расходятся с BF16 (cos 0,997, отдельные строки 0,94).
-        let lm_dtype = if device.is_cuda() && std::env::var_os("D3_LM_F16").is_some() { DType::F16 } else { compute };
-        let mut lm = HybridPipeline::load_with_experts_in_ram(bundle, device, PrecisionConfig::dense(lm_dtype), Some(cap)).map_err(|e| Drama3Error::Load(format!("основа: {e}")))?;
+        let mut lm = HybridPipeline::load_with_experts_in_ram(bundle, device, PrecisionConfig::dense(compute), Some(cap)).map_err(|e| Drama3Error::Load(format!("основа: {e}")))?;
         if lm.config.hidden_size != DIM {
             return Err(Drama3Error::Load(format!("hidden_size основы {} ≠ {DIM}", lm.config.hidden_size)));
         }
@@ -146,29 +143,16 @@ impl Drama3 {
         };
         let shape = CodecShape { num_codebooks: CODEBOOKS, post_layers: 8, post_heads: 16, post_local_heads: 16 };
         let codec = Codec::load(&codec_src, shape, false).map_err(|e| Drama3Error::Load(format!("кодек: {e}")))?;
-        // Эксперты основы — в RAM; кэш экспертов на карте по умолчанию мал,
-        // и каждый шаг тянул бы их по шине. Башня и кодек уже загружены —
-        // остаток видеопамяти (минус запас под активации префилла) отдаём кэшу.
-        // Декод MoE без синхронизации с хостом (zero-copy): выбор экспертов и
-        // счёт — на карте, эксперт читается из слота VRAM или прямо из
-        // закреплённой RAM. Слотов на слой — по свободной видеопамяти: 16…160,
-        // запас 3 ГБ под префилл, KV и кодек; `D3_ZC=N` — задать, `D3_ZC=0` — выключить.
-        let zc_slots = std::env::var("D3_ZC").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| {
+        let zc_slots = {
             let free = match device {
-                Device::Cuda(ord) => synaptix_core::device::cuda::mem_info(ord).map(|(f, _)| f as usize).unwrap_or(0),
+                Device::Cuda(ord) => synaptix_core::device::cuda::mem_info(ord).map(|(f, _)| f).unwrap_or(0),
                 _ => 0,
             };
             let c = &lm.config;
-            // gate_up [2I, H] + down [H, I] в MXFP8: байт на вес + масштабы блоков по 32.
-            // Оставляем запас 4,5 ГБ под KV/SSM, префилл, кодек и арену (перелив VRAM
-            // в системную память через драйвер замедляет декод почти вдвое).
             let per_expert = 3 * c.hidden_size * 512 * 33 / 32;
             (free.saturating_sub(4608usize << 20) / c.num_hidden_layers.max(1) / per_expert.max(1)).clamp(16, 160)
-        });
-        let zc = if zc_slots > 0 { lm.model.attach_zc(zc_slots) } else { None };
-        if std::env::var_os("D3_PROF").is_some() {
-            eprintln!("[d3] zero-copy MoE: {}, голова: {}", if zc.is_some() { format!("{zc_slots} слотов на слой") } else { "нет".into() }, if head_sliced { "4097 строк" } else { "полная" });
-        }
+        };
+        let zc = lm.model.attach_zc(zc_slots);
         let mut head_ids = vec![EOS];
         head_ids.extend(SEMANTIC_BEGIN..=SEMANTIC_END);
         Ok(Self { lm, tower, codec, codec_src, _zc: zc, head_ids, head_sliced, prefix_cache: Mutex::new(Vec::new()), device })

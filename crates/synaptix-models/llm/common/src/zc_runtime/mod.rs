@@ -12,11 +12,23 @@ pub struct ZeroCopyMirror {
     _host_mirror: Option<OffloadPinCacheGuard>,
     zc_pool: Option<Arc<ZcPool>>,
     placement: Option<PlacementProbe>,
+    mirror_budget: Option<u64>,
     tag: &'static str,
     device: Device,
 }
 
 impl ZeroCopyMirror {
+    pub fn empty(device: Device, tag: &'static str) -> Self {
+        Self {
+            _host_mirror: None,
+            zc_pool: None,
+            placement: None,
+            mirror_budget: None,
+            tag,
+            device,
+        }
+    }
+
     pub fn open<S: em::BundleStacks + 'static>(
         stacks: S,
         device: Device,
@@ -25,8 +37,33 @@ impl ZeroCopyMirror {
         num_experts: usize,
         min_slots: usize,
     ) -> (Self, Arc<dyn ExpertSource>) {
-        let stacks = Arc::new(stacks);
-        let ranges = em::mirror_ranges_natural(&*stacks, device);
+        Self::open_arc(
+            Arc::new(stacks),
+            device,
+            tag,
+            n_moe_layers,
+            num_experts,
+            min_slots,
+            true,
+            true,
+        )
+    }
+
+    pub fn open_arc<S: em::BundleStacks + 'static>(
+        stacks: Arc<S>,
+        device: Device,
+        tag: &'static str,
+        n_moe_layers: usize,
+        num_experts: usize,
+        min_slots: usize,
+        natural_layout: bool,
+        enable_zc: bool,
+    ) -> (Self, Arc<dyn ExpertSource>) {
+        let ranges = if natural_layout {
+            em::mirror_ranges_natural(&*stacks, device)
+        } else {
+            em::mirror_ranges(&*stacks, device)
+        };
         let experts_bytes: u64 = ranges.iter().map(|r| r.bytes.len() as u64).sum();
         let (host_mirror, mirror_budget) = if device.is_cuda() {
             match em::host_mirror(&ranges, tag) {
@@ -37,7 +74,7 @@ impl ZeroCopyMirror {
             (None, None)
         };
         let expert_source: Arc<dyn ExpertSource> = Arc::new(em::BundleExperts::new(stacks));
-        let zc_pool = (device.is_cuda() && host_mirror.is_some()).then(|| {
+        let zc_pool = (enable_zc && device.is_cuda() && host_mirror.is_some()).then(|| {
             let pool = ZcPool::new(device);
             pool.set_min_slots(min_slots);
             pool
@@ -56,11 +93,41 @@ impl ZeroCopyMirror {
                 _host_mirror: host_mirror,
                 zc_pool,
                 placement,
+                mirror_budget,
                 tag,
                 device,
             },
             expert_source,
         )
+    }
+
+    pub fn open_mirror_only<S: em::BundleStacks>(
+        stacks: &S,
+        device: Device,
+        tag: &'static str,
+        natural_layout: bool,
+    ) -> Self {
+        let ranges = if natural_layout {
+            em::mirror_ranges_natural(stacks, device)
+        } else {
+            em::mirror_ranges(stacks, device)
+        };
+        let (host_mirror, mirror_budget) = if device.is_cuda() {
+            match em::host_mirror(&ranges, tag) {
+                Some((g, b)) => (Some(g), Some(b as u64)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            _host_mirror: host_mirror,
+            zc_pool: None,
+            placement: None,
+            mirror_budget,
+            tag,
+            device,
+        }
     }
 
     pub fn configure_vram_slots(
@@ -117,6 +184,14 @@ impl ZeroCopyMirror {
 
     pub fn guard(&self) -> Option<&OffloadPinCacheGuard> {
         self._host_mirror.as_ref()
+    }
+
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self._host_mirror.as_ref().map(|m| m.progress())
+    }
+
+    pub fn mirror_budget(&self) -> Option<u64> {
+        self.mirror_budget
     }
 
     pub fn has_mirror(&self) -> bool {
