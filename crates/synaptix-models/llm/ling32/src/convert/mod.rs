@@ -110,9 +110,9 @@ fn scale_for_nvfp4(w: &[f32], headroom: f32) -> (Vec<f32>, f32) {
     (scaled, g)
 }
 
-fn dense_quant_target(name: &str, cfg: &Ling32Config) -> Option<DenseFormat> {
+fn dense_quant_target(name: &str, cfg: &Ling32Config, keep_attn_mxfp8: bool) -> Option<DenseFormat> {
     if name == "lm_head.weight" {
-        return Some(DenseFormat::Mxfp6);
+        return Some(if keep_attn_mxfp8 { DenseFormat::Mxfp8 } else { DenseFormat::Mxfp6 });
     }
     if !name.starts_with("model.layers.") || !name.ends_with(".weight") {
         return None;
@@ -140,6 +140,9 @@ fn dense_quant_target(name: &str, cfg: &Ling32Config) -> Option<DenseFormat> {
     }
     if !(tail.starts_with("attention.") || tail.starts_with("mlp.")) {
         return None;
+    }
+    if keep_attn_mxfp8 && tail.starts_with("attention.") {
+        return Some(DenseFormat::Mxfp8);
     }
     if l < cfg.text.first_k_dense_replace
         || l == n_layers - 1
@@ -170,6 +173,7 @@ impl Ling32Stream {
         cfg: &Ling32Config,
         device: Device,
         calib_table: Option<BTreeMap<String, Vec<f32>>>,
+        keep_attn_mxfp8: bool,
         manifest: &mut QuantManifest,
     ) -> Result<Self, String> {
         let shards = scan_shards(dir).map_err(|e| e.to_string())?;
@@ -216,7 +220,7 @@ impl Ling32Stream {
                     }
                 }
             }
-            if let Some(fmt) = dense_quant_target(name, cfg) {
+            if let Some(fmt) = dense_quant_target(name, cfg, keep_attn_mxfp8) {
                 if shape.len() == 2 && shape[1] % 32 == 0 {
                     let (n, k) = (shape[0], shape[1]);
                     let packed_name = format!("{name}{PACKED_SUFFIX}");
@@ -475,6 +479,16 @@ pub fn convert_hf_to_syn_with_calib(
     calib_path: Option<&Path>,
     device: Device,
 ) -> Result<(), String> {
+    convert_hf_to_syn_with_options(hf_dir, out_path, calib_path, false, device)
+}
+
+pub fn convert_hf_to_syn_with_options(
+    hf_dir: &Path,
+    out_path: &Path,
+    calib_path: Option<&Path>,
+    keep_attn_mxfp8: bool,
+    device: Device,
+) -> Result<(), String> {
     let cfg_bytes = std::fs::read(hf_dir.join("config.json"))
         .map_err(|e| format!("config.json: {e}"))?;
     let cfg = Ling32Config::from_bytes(&cfg_bytes)?;
@@ -487,7 +501,7 @@ pub fn convert_hf_to_syn_with_calib(
         None => None,
     };
     let mut manifest = QuantManifest::default();
-    let stream = Ling32Stream::new(hf_dir, &cfg, device, calib_table, &mut manifest)?;
+    let stream = Ling32Stream::new(hf_dir, &cfg, device, calib_table, keep_attn_mxfp8, &mut manifest)?;
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let mut b = BundleBuilder::new("ling-3.2-air", "1.0.0")
