@@ -226,17 +226,20 @@ impl QsaAttention {
         let selected =
             stage("qsa:indexer", || self.indexer.forward(h, idx, past, s, rope, pos))?;
 
-        let qg = self.q_proj.forward(h)?;
+        let mut qkv = QLinear::forward_many(h, &[&self.q_proj, &self.k_proj, &self.v_proj])?;
+        let v_raw = qkv.pop().unwrap();
+        let k_raw = qkv.pop().unwrap();
+        let qg = qkv.pop().unwrap();
         let qg = coerr(qg.reshape(vec![1, s, nh, 2 * hd]))?;
         let q = coerr(coerr(qg.narrow(3, 0, hd))?.contiguous())?;
         let gate = coerr(coerr(qg.narrow(3, hd, hd))?.contiguous())?;
         let q = rms(&q, &self.q_norm, self.eps)?;
         let q = coerr(coerr(q.permute(vec![0, 2, 1, 3]))?.contiguous())?;
 
-        let k = coerr(self.k_proj.forward(h)?.reshape(vec![1, s, nkv, hd]))?;
+        let k = coerr(k_raw.reshape(vec![1, s, nkv, hd]))?;
         let k = rms(&k, &self.k_norm, self.eps)?;
         let k = coerr(coerr(k.permute(vec![0, 2, 1, 3]))?.contiguous())?;
-        let v = coerr(coerr(coerr(self.v_proj.forward(h)?.reshape(vec![1, s, nkv, hd]))?
+        let v = coerr(coerr(coerr(v_raw.reshape(vec![1, s, nkv, hd]))?
             .permute(vec![0, 2, 1, 3]))?
             .contiguous())?;
 

@@ -4706,7 +4706,21 @@ impl FullAttn {
         };
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
 
-        let qg = add_bias(prof(device, "attn_qproj", || self.q_proj.forward(h))?, &self.q_bias)?;
+        let (qg_raw, k_raw, v_raw) = if self.kv_shared {
+            (prof(device, "attn_qproj", || self.q_proj.forward(h))?, None, None)
+        } else if let Some(vp) = &self.v_proj {
+            let mut projs = prof(device, "attn_qkv", || QLinear::forward_many(h, &[&self.q_proj, &self.k_proj, vp]))?;
+            let v_r = projs.pop().unwrap();
+            let k_r = projs.pop().unwrap();
+            let q_r = projs.pop().unwrap();
+            (q_r, Some(k_r), Some(v_r))
+        } else {
+            let mut projs = prof(device, "attn_qkv", || QLinear::forward_many(h, &[&self.q_proj, &self.k_proj]))?;
+            let k_r = projs.pop().unwrap();
+            let q_r = projs.pop().unwrap();
+            (q_r, Some(k_r), None)
+        };
+        let qg = add_bias(qg_raw, &self.q_bias)?;
         let (q, gate) = if self.attn_output_gate {
             let qg = qg.reshape(vec![batch, s, nh, 2 * hd]).coerr()?;
             let q = qg.narrow(3, 0, hd).coerr()?.contiguous().coerr()?;
@@ -4718,21 +4732,22 @@ impl FullAttn {
         let q = q.permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
         let q = prof(device, "attn_qknorm", || apply_opt_head_norm(&q, self.q_norm.as_ref(), self.rms_eps))?;
         let q = prof(device, "attn_rope", || partial_rope(&q, rope, past, s, self.rotary_dim, hd, rope_pos).coerr())?;
-        let kv_new = if self.kv_shared {
-            None
-        } else {
-            let k = add_bias(prof(device, "attn_kproj", || self.k_proj.forward(h))?, &self.k_bias)?.reshape(vec![batch, s, nkv, hd]).coerr()?
-                .permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
-            let v = match &self.v_proj {
-                Some(vp) => add_bias(prof(device, "attn_vproj", || vp.forward(h))?, &self.v_bias)?
-                    .reshape(vec![batch, s, nkv, hd]).coerr()?
-                    .permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?,
-                None => k.clone(),
-            };
-            let k = prof(device, "attn_qknorm", || apply_opt_head_norm(&k, self.k_norm.as_ref(), self.rms_eps))?;
-            let v = prof(device, "attn_vnorm", || apply_opt_head_norm(&v, self.v_norm.as_ref(), self.rms_eps))?;
-            let k = prof(device, "attn_rope", || partial_rope(&k, rope, past, s, self.rotary_dim, hd, rope_pos).coerr())?;
-            Some((k, v))
+        let kv_new = match k_raw {
+            None => None,
+            Some(kr) => {
+                let k = add_bias(kr, &self.k_bias)?.reshape(vec![batch, s, nkv, hd]).coerr()?
+                    .permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?;
+                let v = match v_raw {
+                    Some(vr) => add_bias(vr, &self.v_bias)?
+                        .reshape(vec![batch, s, nkv, hd]).coerr()?
+                        .permute(vec![0, 2, 1, 3]).coerr()?.contiguous().coerr()?,
+                    None => k.clone(),
+                };
+                let k = prof(device, "attn_qknorm", || apply_opt_head_norm(&k, self.k_norm.as_ref(), self.rms_eps))?;
+                let v = prof(device, "attn_vnorm", || apply_opt_head_norm(&v, self.v_norm.as_ref(), self.rms_eps))?;
+                let k = prof(device, "attn_rope", || partial_rope(&k, rope, past, s, self.rotary_dim, hd, rope_pos).coerr())?;
+                Some((k, v))
+            }
         };
 
         let new_len = past + s;

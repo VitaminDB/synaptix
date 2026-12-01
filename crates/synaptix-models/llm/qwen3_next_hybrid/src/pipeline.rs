@@ -73,17 +73,7 @@ pub const DEFAULT_PREFILL_CHUNK: usize = 4096;
 pub const GDN_CHUNK: usize = 64;
 
 pub fn effective_prefill_chunk(requested: usize) -> usize {
-    // `SYN_PREFILL_CHUNK` перебивает и запрос вызывающего — knob для замеров
-    // «пик VRAM / скорость» без пересборки хоста.
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        std::env::var("SYN_PREFILL_CHUNK").ok().and_then(|v| v.trim().parse().ok())
-    });
-    let c = match (env, requested) {
-        (Some(e), _) if e > 0 => e,
-        (_, 0) => DEFAULT_PREFILL_CHUNK,
-        (_, r) => r,
-    };
+    let c = if requested == 0 { DEFAULT_PREFILL_CHUNK } else { requested };
     (c.max(64) / 64) * 64
 }
 

@@ -827,17 +827,7 @@ impl Qwen4ExpPipeline {
         cfg
     }
 
-    /// Малая карта: если на старте хода доступно (свободно плюс то, что
-    /// держит кэш экспертов) меньше 3,5 ГБ, чанк префилла — 256 токенов.
-    /// Учёт активаций здесь грубый (арена экспертов растёт slab'ами по
-    /// 256 МБ), поэтому порог — по замерам: на карте 7 ГБ после загрузки
-    /// свободно 2,9 ГБ — чанк 512 падает OOM в групповом GEMM экспертов, 256
-    /// проходит; при 9 ГБ (4,2 ГБ свободно) проходит и чанк по умолчанию.
-    /// `SYN_QWEN4EXP_PREFILL_CHUNK` сильнее.
     fn small_card_chunk(&self) -> Option<usize> {
-        if std::env::var("SYN_QWEN4EXP_PREFILL_CHUNK").is_ok() {
-            return None;
-        }
         let Device::Cuda(ord) = self.model.device else { return None };
         let free = synaptix_core::device::cuda::mem_info(ord).ok()?.0;
         let held = self.model.expert_cache().map(|c| c.used_bytes()).unwrap_or(0);
@@ -1559,11 +1549,7 @@ fn mrope_on() -> bool {
 }
 
 fn prefill_chunk() -> usize {
-    std::env::var("SYN_QWEN4EXP_PREFILL_CHUNK")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_PREFILL_CHUNK)
+    DEFAULT_PREFILL_CHUNK
 }
 
 /// Сколько VRAM уйдёт под KV и ключи индексатора при полном окне.

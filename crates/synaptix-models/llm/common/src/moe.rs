@@ -1994,23 +1994,18 @@ impl MoeFfn {
         let rows_all: Vec<u32> = order.iter().map(|p| *p / k as u32).collect();
         let xc = if x.is_contiguous() { x.clone() } else { x.contiguous().map_err(ferr)? };
         let fp8 = !moe_fp8_off();
-        // Группами по половине слотов: группа целиком влезает в слоты (часы
-        // вытесняют прошлые группы — их GEMM уже в очереди раньше).
-        let group = (layer.slots() / 2).max(1);
         let mut parts: Vec<Tensor> = Vec::new();
-        for g in segs.chunks(group) {
-            let ids: Vec<u32> = g.iter().map(|s| s.0).collect();
-            let idx_g = Tensor::from_vec::<_, u32>(ids, vec![g.len()], self.device).map_err(ferr)?;
-            let (gu_t, dn_t, _) = layer.stage(pool, &idx_g)?;
-            let (r0, r1) = (g[0].1, g[g.len() - 1].2);
-            let segments: Vec<(u32, u32, u32)> =
-                g.iter().enumerate().map(|(u, s)| (u as u32, (s.1 - r0) as u32, (s.2 - r0) as u32)).collect();
-            let row_idx = Tensor::from_vec::<_, u32>(rows_all[r0..r1].to_vec(), vec![r1 - r0], self.device).map_err(ferr)?;
-            let gu = stage("moe:gg_gate_up", || gu_t.gemm_grouped_dense_rows(&xc, Some(&row_idx), &segments, fp8)).map_err(ferr)?;
+        let mut reordered: Vec<u32> = Vec::with_capacity(order.len());
+        layer.prefill_pipelined(pool, &segs, &rows_all, |g, gu_t, dn_t, row_idx, segments| {
+            for s in g {
+                reordered.extend_from_slice(&order[s.1..s.2]);
+            }
+            let gu = stage("moe:gg_gate_up", || gu_t.gemm_grouped_dense_rows(&xc, Some(row_idx), segments, fp8)).map_err(ferr)?;
             let h = self.swiglu(&gu)?;
             let h = if h.is_contiguous() { h } else { h.contiguous().map_err(ferr)? };
-            parts.push(stage("moe:gg_down", || dn_t.gemm_grouped_dense_rows(&h, None, &segments, fp8)).map_err(ferr)?);
-        }
+            parts.push(stage("moe:gg_down", || dn_t.gemm_grouped_dense_rows(&h, None, segments, fp8)).map_err(ferr)?);
+            Ok(())
+        })?;
         drop(guard);
         let parts = if parts.len() == 1 {
             parts.pop().expect("одна группа")
@@ -2019,7 +2014,7 @@ impl MoeFfn {
             Tensor::cat(&refs, 0).map_err(ferr)?
         };
         let parts = if parts.dtype() == self.compute { parts } else { self.to_compute(parts)? };
-        self.mix_back(parts, &order, weights, t, x).map(Some)
+        self.mix_back(parts, &reordered, weights, t, x).map(Some)
     }
 
     /// Шаг MoE на 1–4 токена целиком на карте: роутер, top-k, softmax,

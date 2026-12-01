@@ -218,9 +218,8 @@ impl Inkling2Session {
     }
 }
 
-/// Длина чанка префилла: внимание считается по всему контексту чанка.
 fn prefill_chunk() -> usize {
-    std::env::var("SYN_INKLING2_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
+    4096
 }
 
 impl Inkling2Pipeline {

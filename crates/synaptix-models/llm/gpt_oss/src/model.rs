@@ -561,9 +561,9 @@ impl GptOssModel {
         for (l, layer) in self.layers.iter().enumerate() {
             // 1. Attention block (без транспонирования весов и без лишних копий RoPE!)
             let hn = rms_norm(&x, &layer.input_norm, self.config.rms_norm_eps).map_err(fe)?;
-            let q = layer.attn.q_proj.forward(&hn)?; // [T, NH*64]
-            let k = layer.attn.k_proj.forward(&hn)?; // [T, NKV*64]
-            let v = layer.attn.v_proj.forward(&hn)?; // [T, NKV*64]
+            let q = layer.attn.q_proj.forward(&hn)?;
+            let k = layer.attn.k_proj.forward(&hn)?;
+            let v = layer.attn.v_proj.forward(&hn)?;
 
             let q_tnh = q.reshape(vec![t, nh, hd]).map_err(fe)?;
             let k_tnh = k.reshape(vec![t, nkv, hd]).map_err(fe)?;

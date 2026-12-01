@@ -109,16 +109,29 @@ pub static ZC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 pub struct ZcPool {
     pub device: Device,
-    /// Слотов на слой; 0 — размер ещё не назначен (слои не собираются).
     slots_per_layer: std::sync::atomic::AtomicUsize,
-    /// Меньше стольких слотов слой не собирается (по умолчанию 64).
     min_slots: std::sync::atomic::AtomicUsize,
     iota: Mutex<Vec<Option<Tensor>>>,
+    prefill_staging: Mutex<Option<Tensor>>,
 }
 
 impl ZcPool {
     pub fn new(device: Device) -> Arc<Self> {
-        Arc::new(Self { device, slots_per_layer: Default::default(), min_slots: 64.into(), iota: Mutex::new(Vec::new()) })
+        Arc::new(Self {
+            device,
+            slots_per_layer: Default::default(),
+            min_slots: 64.into(),
+            iota: Mutex::new(Vec::new()),
+            prefill_staging: Mutex::new(None),
+        })
+    }
+
+    pub fn prefill_staging(&self, bytes: usize) -> Result<Tensor, ModelError> {
+        let mut g = self.prefill_staging.lock().map_err(|_| zerr("буфер префилла отравлен"))?;
+        if g.as_ref().is_none_or(|b| b.numel() < bytes) {
+            *g = Some(Tensor::empty_uninit(vec![bytes], DType::U8, self.device).map_err(zerr)?);
+        }
+        Ok(g.as_ref().unwrap().clone())
     }
 
     /// Порог слотов на слой, ниже которого слой не собирается (по умолчанию
@@ -696,10 +709,148 @@ impl ZcLayer {
         self.ord
     }
 
-    /// Какие эксперты сейчас в слотах (синхронное чтение `owner`, −1 — слот
-    /// пуст). Для префилла: группы с попаданиями ставятся вперёд, чтобы
-    /// подкачка промахов не вытесняла ещё не посчитанных резидентов.
     pub fn slot_owners(&self) -> Result<Vec<i32>, ModelError> {
         self.owner.to_device(Device::Cpu).and_then(|t| t.to_vec1::<i32>()).map_err(zerr)
+    }
+
+    pub fn prefill_pipelined<F>(
+        &self,
+        pool: &ZcPool,
+        segs: &[(u32, usize, usize)],
+        rows_all: &[u32],
+        mut on_group: F,
+    ) -> Result<(), ModelError>
+    where
+        F: FnMut(&[(u32, usize, usize)], &ExpertTable, &ExpertTable, &Tensor, &[(u32, u32, u32)]) -> Result<(), ModelError>,
+    {
+        if segs.is_empty() {
+            return Ok(());
+        }
+        self.resolve_pending()?;
+        let dev = pool.device;
+        let ord = self.ord;
+        let split = self.split_scales();
+        let gu_b = self.gu_bytes;
+        let gu_sb = self.gu_s_bytes;
+        let dn_b = self.dn_bytes;
+        let dn_sb = self.dn_s_bytes;
+        let dn_off = gu_b + gu_sb;
+        let slot_b = dn_off + dn_b + dn_sb;
+        let slot_base = self.slot_base;
+
+        let owners = self.slot_owners()?;
+        let mut slot_of = vec![-1i32; self.experts];
+        for (s, &o) in owners.iter().enumerate() {
+            if o >= 0 && (o as usize) < self.experts {
+                slot_of[o as usize] = s as i32;
+            }
+        }
+
+        let mut hits: Vec<(u32, usize, usize)> = Vec::new();
+        let mut misses: Vec<(u32, usize, usize)> = Vec::new();
+        for &s in segs {
+            if slot_of[s.0 as usize] >= 0 {
+                hits.push(s);
+            } else {
+                misses.push(s);
+            }
+        }
+
+        let make_table = |addrs: &[i64], s_addrs: &[i64], shape: (usize, usize)| -> Result<ExpertTable, ModelError> {
+            let a = Tensor::from_vec::<_, i64>(addrs.to_vec(), vec![addrs.len()], dev).map_err(zerr)?;
+            let tbl = if split {
+                let sa = Tensor::from_vec::<_, i64>(s_addrs.to_vec(), vec![s_addrs.len()], dev).map_err(zerr)?;
+                if self.shuffled {
+                    ExpertTable::from_tensors_nvfp4(shape.0, shape.1, a, sa)
+                } else {
+                    ExpertTable::from_tensors_dense(shape.0, shape.1, self.dtype, a, sa)
+                }
+            } else {
+                ExpertTable::from_tensor_dense(shape.0, shape.1, self.dtype, a)
+            };
+            tbl.ok_or_else(|| zerr("таблица prefill_pipelined"))
+        };
+
+        let mut run_group = |g: &[(u32, usize, usize)], bases: &[u64]| -> Result<(), ModelError> {
+            let mut gu_a = Vec::with_capacity(g.len());
+            let mut gu_sa = Vec::with_capacity(if split { g.len() } else { 0 });
+            let mut dn_a = Vec::with_capacity(g.len());
+            let mut dn_sa = Vec::with_capacity(if split { g.len() } else { 0 });
+            let total_rows: usize = g.iter().map(|s| s.2 - s.1).sum();
+            let mut group_rows = Vec::with_capacity(total_rows);
+            let mut rel_segs = Vec::with_capacity(g.len());
+            let mut cur = 0u32;
+            for (u, (&s, &b)) in g.iter().zip(bases.iter()).enumerate() {
+                gu_a.push(b as i64);
+                dn_a.push((b + dn_off as u64) as i64);
+                if split {
+                    gu_sa.push((b + gu_b as u64) as i64);
+                    dn_sa.push((b + (dn_off + dn_b) as u64) as i64);
+                }
+                let len = (s.2 - s.1) as u32;
+                group_rows.extend_from_slice(&rows_all[s.1..s.2]);
+                rel_segs.push((u as u32, cur, cur + len));
+                cur += len;
+            }
+            let gu_t = make_table(&gu_a, &gu_sa, self.gu_shape)?;
+            let dn_t = make_table(&dn_a, &dn_sa, self.dn_shape)?;
+            let row_idx = Tensor::from_vec::<_, u32>(group_rows, vec![total_rows], dev).map_err(zerr)?;
+            on_group(g, &gu_t, &dn_t, &row_idx, &rel_segs)
+        };
+
+        if misses.is_empty() {
+            for g in hits.chunks(32) {
+                let bases: Vec<u64> = g.iter().map(|s| slot_base + (slot_of[s.0 as usize] as usize * slot_b) as u64).collect();
+                run_group(g, &bases)?;
+            }
+            return Ok(());
+        }
+
+        const BATCH: usize = 16;
+        let staging = pool.prefill_staging(2 * BATCH * slot_b)?;
+        let stg_base = addr(&staging)?;
+        let half_bytes = (BATCH * slot_b) as u64;
+        let blobs = &self.host_blobs;
+
+        let copy_batch = |batch: &[(u32, usize, usize)], buf_idx: usize| -> Result<LoaderDone, ModelError> {
+            let base = stg_base + (buf_idx as u64) * half_bytes;
+            for (j, s) in batch.iter().enumerate() {
+                let b = &blobs[s.0 as usize];
+                let dst = base + (j * slot_b) as u64;
+                synaptix_core::device::cuda::loader_copy_from_pinned(ord, dst, b.gu, gu_b).map_err(zerr)?;
+                synaptix_core::device::cuda::loader_copy_from_pinned(ord, dst + dn_off as u64, b.dn, dn_b).map_err(zerr)?;
+                if split {
+                    synaptix_core::device::cuda::loader_copy_from_pinned(ord, dst + gu_b as u64, b.gu_s, gu_sb).map_err(zerr)?;
+                    synaptix_core::device::cuda::loader_copy_from_pinned(ord, dst + (dn_off + dn_b) as u64, b.dn_s, dn_sb).map_err(zerr)?;
+                }
+            }
+            LoaderDone::record(ord).map_err(zerr)
+        };
+
+        let batches: Vec<&[(u32, usize, usize)]> = misses.chunks(BATCH).collect();
+        synaptix_core::device::cuda::loader_wait_default(ord).map_err(zerr)?;
+        let mut pending = Some((copy_batch(batches[0], 0)?, 0usize));
+
+        for g in hits.chunks(32) {
+            let bases: Vec<u64> = g.iter().map(|s| slot_base + (slot_of[s.0 as usize] as usize * slot_b) as u64).collect();
+            run_group(g, &bases)?;
+        }
+
+        for bi in 0..batches.len() {
+            let (done, buf_idx) = pending.take().expect("batch pending");
+            done.wait_default().map_err(zerr)?;
+            let next_bi = bi + 1;
+            let next_buf = 1 - buf_idx;
+            if next_bi < batches.len() {
+                if bi >= 1 {
+                    synaptix_core::device::cuda::loader_wait_default(ord).map_err(zerr)?;
+                }
+                pending = Some((copy_batch(batches[next_bi], next_buf)?, next_buf));
+            }
+            let base = stg_base + (buf_idx as u64) * half_bytes;
+            let bases: Vec<u64> = (0..batches[bi].len()).map(|j| base + (j * slot_b) as u64).collect();
+            run_group(batches[bi], &bases)?;
+        }
+        Ok(())
     }
 }

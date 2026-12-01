@@ -501,7 +501,6 @@ pub struct Ling32Model {
     expert_source: Arc<dyn ExpertSource>,
     zc_pool: Option<Arc<ZcPool>>,
     zc_slots: usize,
-    prefill_staging: Mutex<Option<Tensor>>,
 }
 
 impl Ling32Model {
@@ -629,7 +628,6 @@ impl Ling32Model {
             expert_source,
             zc_pool,
             zc_slots,
-            prefill_staging: Mutex::new(None),
             zc,
         })
     }
@@ -1076,27 +1074,9 @@ impl Ling32Model {
         acc: &Tensor,
         cal: bool,
     ) -> R<()> {
-        use synaptix_core::device::cuda::{loader_copy_from_pinned, loader_wait_default, LoaderDone};
-        use synaptix_core::tensor::quant::ExpertTable;
-        const BATCH: usize = 16;
-
         let t = hn.dims()[0];
         let k = self.config.text.num_experts_per_tok;
         let dev = self.device;
-        let ord = zc.ord();
-        let slot_bytes = zc.slot_bytes();
-        let gu_bytes = zc.gu_bytes();
-        let gu_s_bytes = zc.gu_s_bytes();
-        let dn_bytes = zc.dn_bytes();
-        let dn_s_bytes = zc.dn_s_bytes();
-        let dn_off = gu_bytes + gu_s_bytes;
-        let split = zc.split_scales();
-        let dt = zc.dtype();
-        let gu_shape = zc.gu_shape();
-        let dn_shape = zc.dn_shape();
-        let slot_base = zc.slot_base();
-        let blobs = zc.host_blobs();
-
         let mut order: Vec<u32> = (0..(t * k) as u32).collect();
         order.sort_unstable_by_key(|p| (idx_host[*p as usize], *p));
         let mut raw_segs: Vec<(u32, usize, usize)> = Vec::new();
@@ -1114,7 +1094,7 @@ impl Ling32Model {
             return Ok(());
         }
 
-        let mut owners = zc.slot_owners()?;
+        let owners = zc.slot_owners()?;
         let empty_slots = owners.iter().filter(|&&o| o < 0).count();
         if empty_slots > 0 {
             let mut present = vec![false; zc.experts()];
@@ -1133,18 +1113,8 @@ impl Ling32Model {
                 let fill_ids: Vec<u32> = miss_freq.into_iter().take(empty_slots).map(|(e, _)| e).collect();
                 let idx_fill = Tensor::from_slice(&fill_ids, &[fill_ids.len()], dev).map_err(fe)?;
                 let _ = zc.stage(pool, &idx_fill)?;
-                owners = zc.slot_owners()?;
             }
         }
-
-        let mut slot_of = vec![-1i32; zc.experts()];
-        for (s, &o) in owners.iter().enumerate() {
-            if o >= 0 && (o as usize) < slot_of.len() {
-                slot_of[o as usize] = s as i32;
-            }
-        }
-
-        raw_segs.sort_unstable_by_key(|s| (slot_of[s.0 as usize] < 0, s.0));
 
         let mut rows_sorted: Vec<u32> = Vec::with_capacity(t * k);
         let mut exp_sorted: Vec<u32> = Vec::with_capacity(t * k);
@@ -1161,129 +1131,32 @@ impl Ling32Model {
             segs.push((e, s0, rows_sorted.len()));
         }
 
-        let n_hits = segs.iter().take_while(|s| slot_of[s.0 as usize] >= 0).count();
         let xc = kern::contig(hn)?;
-
-        let make_table = |addrs: &[(u64, u64, u64, u64)]| -> R<(ExpertTable, ExpertTable)> {
-            let n = addrs.len();
-            let gu_v: Vec<i64> = addrs.iter().map(|a| a.0 as i64).collect();
-            let dn_v: Vec<i64> = addrs.iter().map(|a| a.2 as i64).collect();
-            let t_gu = Tensor::from_vec(gu_v, vec![n], dev).map_err(fe)?;
-            let t_dn = Tensor::from_vec(dn_v, vec![n], dev).map_err(fe)?;
-            if split {
-                let gs_v: Vec<i64> = addrs.iter().map(|a| a.1 as i64).collect();
-                let ds_v: Vec<i64> = addrs.iter().map(|a| a.3 as i64).collect();
-                let t_gs = Tensor::from_vec(gs_v, vec![n], dev).map_err(fe)?;
-                let t_ds = Tensor::from_vec(ds_v, vec![n], dev).map_err(fe)?;
-                let gu = ExpertTable::from_tensors_dense(gu_shape.0, gu_shape.1, dt, t_gu, t_gs)
-                    .ok_or_else(|| ModelError::Forward("ling32 zc prefill: gu table".into()))?;
-                let dn = ExpertTable::from_tensors_dense(dn_shape.0, dn_shape.1, dt, t_dn, t_ds)
-                    .ok_or_else(|| ModelError::Forward("ling32 zc prefill: dn table".into()))?;
-                Ok((gu, dn))
-            } else {
-                let gu = ExpertTable::from_tensor_dense(gu_shape.0, gu_shape.1, dt, t_gu)
-                    .ok_or_else(|| ModelError::Forward("ling32 zc prefill: gu table".into()))?;
-                let dn = ExpertTable::from_tensor_dense(dn_shape.0, dn_shape.1, dt, t_dn)
-                    .ok_or_else(|| ModelError::Forward("ling32 zc prefill: dn table".into()))?;
-                Ok((gu, dn))
+        zc.prefill_pipelined(pool, &segs, &rows_sorted, |g, gu_t, dn_t, row_idx, segments| {
+            let total_rows: usize = g.iter().map(|s| s.2 - s.1).sum();
+            let mut exp_g = Vec::with_capacity(total_rows);
+            let mut w_g = Vec::with_capacity(total_rows);
+            for s in g {
+                exp_g.extend_from_slice(&exp_sorted[s.1..s.2]);
+                w_g.extend_from_slice(&w_alpha_sorted[s.1..s.2]);
             }
-        };
-
-        let run_group = |gu_t: &ExpertTable, dn_t: &ExpertTable, g: &[(u32, usize, usize)]| -> R<()> {
-            let (r0, r1) = (g[0].1, g[g.len() - 1].2);
-            let segments: Vec<(u32, u32, u32)> = g
-                .iter()
-                .enumerate()
-                .map(|(u, s)| (u as u32, (s.1 - r0) as u32, (s.2 - r0) as u32))
-                .collect();
-            let row_idx = Tensor::from_slice(&rows_sorted[r0..r1], &[r1 - r0], dev).map_err(fe)?;
-            let gu = gu_t.gemm_grouped_dense_rows(&xc, Some(&row_idx), &segments, true).map_err(fe)?;
-            let exp_ids_g = Tensor::from_slice(&exp_sorted[r0..r1], &[r1 - r0], dev).map_err(fe)?;
+            let gu = gu_t.gemm_grouped_dense_rows(&xc, Some(row_idx), segments, true).map_err(fe)?;
+            let exp_ids_g = Tensor::from_slice(&exp_g, &[total_rows], dev).map_err(fe)?;
             let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&exp_ids_g), moe.expert_limit)?;
             if cal {
-                let x_g = xc.index_select(0, &row_idx).map_err(fe)?;
-                for &(e, s0, s1) in g {
-                    let off = s0 - r0;
-                    let len = s1 - s0;
-                    let x_e = x_g.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
-                    let a_e = act.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                let x_g = xc.index_select(0, row_idx).map_err(fe)?;
+                for (u, &(e, _, _)) in g.iter().enumerate() {
+                    let (_, s0, s1) = segments[u];
+                    let len = (s1 - s0) as usize;
+                    let x_e = x_g.narrow(0, s0 as usize, len).map_err(fe)?.contiguous().map_err(fe)?;
+                    let a_e = act.narrow(0, s0 as usize, len).map_err(fe)?.contiguous().map_err(fe)?;
                     synaptix_core::quant::calib::record(&format!("model.layers.{}.mlp.experts.gate_up_proj#{e}", moe.layer_idx), &x_e).map_err(fe)?;
                     synaptix_core::quant::calib::record(&format!("model.layers.{}.mlp.experts.down_proj#{e}", moe.layer_idx), &a_e).map_err(fe)?;
                 }
             }
-            let dn = dn_t.gemm_grouped_dense_rows(&act, None, &segments, true).map_err(fe)?;
-            let w_t = Tensor::from_slice(&w_alpha_sorted[r0..r1], &[r1 - r0], dev).map_err(fe)?;
-            kern::scatter_add_bf16_w(acc, &dn, &w_t, &row_idx)
-        };
-
-        let slot_addr = |s: usize| -> (u64, u64, u64, u64) {
-            let base = slot_base + (s * slot_bytes) as u64;
-            (base, base + gu_bytes as u64, base + dn_off as u64, base + (dn_off + dn_bytes) as u64)
-        };
-
-        let miss_slice = &segs[n_hits..];
-        if miss_slice.is_empty() {
-            for g in segs.chunks(32) {
-                let addrs: Vec<_> = g.iter().map(|s| slot_addr(slot_of[s.0 as usize] as usize)).collect();
-                let (gu_t, dn_t) = make_table(&addrs)?;
-                run_group(&gu_t, &dn_t, g)?;
-            }
-            return Ok(());
-        }
-
-        let need_bytes = 2 * BATCH * slot_bytes;
-        let stg_base = {
-            let mut g = self.prefill_staging.lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref().is_none_or(|t| t.numel() < need_bytes) {
-                *g = Some(Tensor::empty_uninit(vec![need_bytes], DType::U8, dev).map_err(fe)?);
-            }
-            g.as_ref().unwrap().cuda_region().map(|(a, _)| a).map_err(fe)?
-        };
-
-        let copy_batch = |half: usize, batch: &[(u32, usize, usize)]| -> R<(LoaderDone, Vec<(u64, u64, u64, u64)>)> {
-            let half_base = stg_base + (half * BATCH * slot_bytes) as u64;
-            let mut addrs = Vec::with_capacity(batch.len());
-            for (u, seg) in batch.iter().enumerate() {
-                let dst = half_base + (u * slot_bytes) as u64;
-                let b = &blobs[seg.0 as usize];
-                loader_copy_from_pinned(ord, dst, b.gu, gu_bytes).map_err(fe)?;
-                loader_copy_from_pinned(ord, dst + dn_off as u64, b.dn, dn_bytes).map_err(fe)?;
-                if split {
-                    loader_copy_from_pinned(ord, dst + gu_bytes as u64, b.gu_s, gu_s_bytes).map_err(fe)?;
-                    loader_copy_from_pinned(ord, dst + (dn_off + dn_bytes) as u64, b.dn_s, dn_s_bytes).map_err(fe)?;
-                }
-                addrs.push((dst, dst + gu_bytes as u64, dst + dn_off as u64, dst + (dn_off + dn_bytes) as u64));
-            }
-            let done = LoaderDone::record(ord).map_err(fe)?;
-            Ok((done, addrs))
-        };
-
-        let miss_batches: Vec<&[(u32, usize, usize)]> = miss_slice.chunks(BATCH).collect();
-        loader_wait_default(ord).map_err(fe)?;
-        let mut inflight: Vec<Option<(LoaderDone, Vec<(u64, u64, u64, u64)>)>> = (0..miss_batches.len()).map(|_| None).collect();
-        inflight[0] = Some(copy_batch(0, miss_batches[0])?);
-        if miss_batches.len() > 1 {
-            inflight[1] = Some(copy_batch(1, miss_batches[1])?);
-        }
-
-        if n_hits > 0 {
-            for g in segs[..n_hits].chunks(32) {
-                let addrs: Vec<_> = g.iter().map(|s| slot_addr(slot_of[s.0 as usize] as usize)).collect();
-                let (gu_t, dn_t) = make_table(&addrs)?;
-                run_group(&gu_t, &dn_t, g)?;
-            }
-        }
-
-        for bi in 0..miss_batches.len() {
-            let (done, addrs) = inflight[bi].take().expect("dma inflight");
-            done.wait_default().map_err(fe)?;
-            let (gu_t, dn_t) = make_table(&addrs)?;
-            run_group(&gu_t, &dn_t, miss_batches[bi])?;
-            if bi + 2 < miss_batches.len() {
-                loader_wait_default(ord).map_err(fe)?;
-                inflight[bi + 2] = Some(copy_batch(bi % 2, miss_batches[bi + 2])?);
-            }
-        }
-        Ok(())
+            let dn = dn_t.gemm_grouped_dense_rows(&act, None, segments, true).map_err(fe)?;
+            let w_t = Tensor::from_slice(&w_g, &[total_rows], dev).map_err(fe)?;
+            kern::scatter_add_bf16_w(acc, &dn, &w_t, row_idx)
+        })
     }
 }
