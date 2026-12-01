@@ -2,6 +2,8 @@
 
 [![Licence: GPL-3.0 or commercial](https://img.shields.io/badge/licence-GPL--3.0%20%7C%20commercial-blue)](#license)
 [![CUDA: NVRTC JIT](https://img.shields.io/badge/CUDA-NVRTC%20JIT-76b900?logo=nvidia&logoColor=white)](#building)
+[![Support via Stripe](https://img.shields.io/badge/support-Stripe-635BFF?logo=stripe&logoColor=white)](https://buy.stripe.com/fZu6oJaecban4FKcvT33W00)
+[![Donate via PayPal](https://img.shields.io/badge/donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/vitamindbnfkz)
 
 A native Rust engine for running and training neural networks — hand-written CUDA kernels
 compiled at runtime via NVRTC, with no PyTorch, no libtorch, and no Python runtime.
