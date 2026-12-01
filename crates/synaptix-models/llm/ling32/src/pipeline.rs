@@ -131,7 +131,18 @@ impl MoeZeroCopyModel for Ling32Pipeline {
 
 impl Ling32Pipeline {
     pub fn load(path: impl AsRef<Path>, device: Device, max_seq_override: Option<usize>) -> Result<Self, PipelineError> {
-        let w = Ling32Weights::open(path).map_err(|e: LoadError| PipelineError::Load(e.to_string()))?;
+        let p = path.as_ref();
+        Self::load_mixed(p, p, device, max_seq_override)
+    }
+
+    pub fn load_mixed(
+        dense_path: impl AsRef<Path>,
+        exp_path: impl AsRef<Path>,
+        device: Device,
+        max_seq_override: Option<usize>,
+    ) -> Result<Self, PipelineError> {
+        let w = Ling32Weights::open(dense_path).map_err(|e: LoadError| PipelineError::Load(e.to_string()))?;
+        let w_exp = Ling32Weights::open(exp_path).map_err(|e: LoadError| PipelineError::Load(e.to_string()))?;
         let max_seq = max_seq_override
             .unwrap_or(w.config.text.max_position_embeddings)
             .min(w.config.text.max_position_embeddings);
@@ -142,7 +153,7 @@ impl Ling32Pipeline {
 
         let n_moe = w.config.text.num_hidden_layers.saturating_sub(w.config.text.first_k_dense_replace);
         let (zc, expert_source) = ZeroCopyMirror::open(
-            w.stacks(),
+            w_exp.stacks(),
             device,
             "ling32",
             n_moe,
@@ -150,7 +161,7 @@ impl Ling32Pipeline {
             8,
         );
         let placement = zc.placement();
-        let model = Ling32Model::load(&w, device, max_seq, 0, expert_source, zc)?;
+        let model = Ling32Model::load_mixed(&w, &w_exp, device, max_seq, 0, expert_source, zc)?;
 
         let kv_est: usize = 7 * max_seq * (w.config.text.kv_lora_rank + w.config.text.qk_rope_head_dim) * 2;
         let inter = w.config.text.moe_intermediate_size;

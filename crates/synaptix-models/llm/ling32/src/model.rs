@@ -422,10 +422,8 @@ struct DenseMlp {
 
 impl DenseMlp {
     fn forward(&self, x: &Tensor) -> R<Tensor> {
-        let g = self.gate_proj.forward(x).map_err(fe)?;
-        let u = self.up_proj.forward(x).map_err(fe)?;
-        let gu = Tensor::cat(&[&g, &u], 1).map_err(fe)?;
-        let act = kern::swiglu_alpha_limit(&gu, None, None, self.limit)?;
+        let outs = QLinear::forward_many(x, &[&self.gate_proj, &self.up_proj])?;
+        let act = kern::swiglu_pair_limit(&outs[0], &outs[1], self.limit)?;
         self.down_proj.forward(&act).map_err(fe)
     }
 }
@@ -517,6 +515,18 @@ impl Ling32Model {
         expert_source: Arc<dyn ExpertSource>,
         zc: ZeroCopyMirror,
     ) -> R<Self> {
+        Self::load_mixed(w, w, device, max_seq, zc_slots, expert_source, zc)
+    }
+
+    pub fn load_mixed(
+        w: &Ling32Weights,
+        w_exp: &Ling32Weights,
+        device: Device,
+        max_seq: usize,
+        zc_slots: usize,
+        expert_source: Arc<dyn ExpertSource>,
+        zc: ZeroCopyMirror,
+    ) -> R<Self> {
         let zc_pool = zc.pool();
         let cfg = w.config.clone();
         let t = &cfg.text;
@@ -574,8 +584,8 @@ impl Ling32Model {
             let mlp = if cfg.is_moe(l) {
                 let router_w = w.tensor(&format!("{p}.mlp.gate.weight"), device, DType::F32)?;
                 let expert_bias = w.tensor(&format!("{p}.mlp.gate.expert_bias"), device, DType::F32)?;
-                let alpha_gu_dev = w.tensor(&format!("{p}.mlp.experts.gate_up_proj_alpha"), device, DType::F32)?;
-                let alpha_dn_dev = w.tensor(&format!("{p}.mlp.experts.down_proj_alpha"), device, DType::F32)?;
+                let alpha_gu_dev = w_exp.tensor(&format!("{p}.mlp.experts.gate_up_proj_alpha"), device, DType::F32)?;
+                let alpha_dn_dev = w_exp.tensor(&format!("{p}.mlp.experts.down_proj_alpha"), device, DType::F32)?;
                 let alpha_dn: Vec<f32> = alpha_dn_dev.to_vec1::<f32>().map_err(fe)?;
                 let shared = DenseMlp {
                     gate_proj: w.linear(&format!("{p}.mlp.shared_experts.gate_proj.weight"), device, ACT)?,
@@ -680,8 +690,15 @@ impl Ling32Model {
         (self.zc_active_layers() as u64) << 16 | (slots as u64)
     }
 
-    /// Прогон `ids` (префилл `T > 1` или декод `T = 1` через CUDA-граф). Возвращает логиты `[1, V]` F32.
     pub fn forward(&self, ids: &[u32], cache: &mut ModelCache) -> R<Tensor> {
+        self.forward_impl(ids, cache, false)
+    }
+
+    pub fn forward_all_logits(&self, ids: &[u32], cache: &mut ModelCache) -> R<Tensor> {
+        self.forward_impl(ids, cache, true)
+    }
+
+    fn forward_impl(&self, ids: &[u32], cache: &mut ModelCache, all_logits: bool) -> R<Tensor> {
         let t = ids.len();
         let pos0 = cache.seq_len();
         if pos0 + t > cache.max_seq {
@@ -691,14 +708,14 @@ impl Ling32Model {
             )));
         }
         let delta = cache.mrope_delta;
-        let logits = if t == 1 && self.device.is_cuda() && !cache.graph_failed {
+        let logits = if t == 1 && !all_logits && self.device.is_cuda() && !cache.graph_failed {
             if let Some(lg) = self.forward_decode_graphed(ids[0], pos0 as i32, pos0 as i32 + delta, cache)? {
                 lg
             } else {
                 let ids_t = Tensor::from_slice(ids, &[1], self.device).map_err(fe)?;
                 let pos_t = Tensor::from_slice(&[pos0 as i32], &[1], self.device).map_err(fe)?;
                 let rope_t = Tensor::from_slice(&[pos0 as i32 + delta], &[1], self.device).map_err(fe)?;
-                self.forward_core(&ids_t, &pos_t, &rope_t, false, None, 1, cache)?
+                self.forward_core(&ids_t, &pos_t, &rope_t, false, None, 1, all_logits, cache)?
             }
         } else {
             let ids_t = Tensor::from_slice(ids, &[t], self.device).map_err(fe)?;
@@ -706,7 +723,7 @@ impl Ling32Model {
             let rope_v: Vec<i32> = (pos0..pos0 + t).map(|p| p as i32 + delta).collect();
             let pos_t = Tensor::from_slice(&pos_v, &[t], self.device).map_err(fe)?;
             let rope_t = Tensor::from_slice(&rope_v, &[t], self.device).map_err(fe)?;
-            self.forward_core(&ids_t, &pos_t, &rope_t, false, None, t, cache)?
+            self.forward_core(&ids_t, &pos_t, &rope_t, false, None, t, all_logits, cache)?
         };
         cache.ids.extend_from_slice(ids);
         Ok(logits)
@@ -740,7 +757,7 @@ impl Ling32Model {
         let pos_v: Vec<i32> = (pos0..pos0 + t).map(|p| p as i32).collect();
         let pos_t = Tensor::from_slice(&pos_v, &[t], self.device).map_err(fe)?;
         let pos3_t = Tensor::from_slice(pos3, &[3, t], self.device).map_err(fe)?;
-        let logits = self.forward_core(&ids_t, &pos_t, &pos3_t, true, vis_splice, t, cache)?;
+        let logits = self.forward_core(&ids_t, &pos_t, &pos3_t, true, vis_splice, t, false, cache)?;
         cache.ids.extend_from_slice(ids);
         Ok(logits)
     }
@@ -787,7 +804,7 @@ impl Ling32Model {
         let mut cap = synaptix_infer::graph_capture::GraphCapturer::new(0);
         let cap_res = cap.capture_with(&stream, |_| {
             let out = self
-                .forward_core(&tok_buf, &pos_buf, &rope_pos_buf, false, None, 1, cache)
+                .forward_core(&tok_buf, &pos_buf, &rope_pos_buf, false, None, 1, false, cache)
                 .and_then(|lg| copy_d2d(&logits_buf, &lg));
             if let Err(e) = out {
                 let msg = e.to_string();
@@ -832,6 +849,7 @@ impl Ling32Model {
         mrope: bool,
         vis_splice: Option<(&Tensor, &Tensor)>,
         t: usize,
+        all_logits: bool,
         cache: &ModelCache,
     ) -> R<Tensor> {
         let mut x = kern::gather_u16(&self.embed, ids_t)?; // [T, H] BF16
@@ -853,29 +871,30 @@ impl Ling32Model {
             let hn = rms_norm(&x, &layer.input_norm, eps).map_err(fe)?;
             let attn_out = match (&layer.attn, &cache.layers[l]) {
                 (AttnBlock::Kda(kda), LayerState::Kda { conv_q, conv_k, conv_v, kda_state }) => {
-                    let q_raw = kda.q_proj.forward(&hn).map_err(fe)?;
-                    let k_raw = kda.k_proj.forward(&hn).map_err(fe)?;
-                    let v_raw = kda.v_proj.forward(&hn).map_err(fe)?;
-                    let q = kern::conv1d_silu(&q_raw, &kda.q_conv, conv_q)?
+                    let projs = QLinear::forward_many(&hn, &[
+                        &kda.q_proj,
+                        &kda.k_proj,
+                        &kda.v_proj,
+                        &kda.f_proj,
+                        &kda.g_proj,
+                    ])?;
+                    let q = kern::conv1d_silu(&projs[0], &kda.q_conv, conv_q)?
                         .reshape(vec![t, nh, hd]).map_err(fe)?;
-                    let k = kern::conv1d_silu(&k_raw, &kda.k_conv, conv_k)?
+                    let k = kern::conv1d_silu(&projs[1], &kda.k_conv, conv_k)?
                         .reshape(vec![t, nh, hd]).map_err(fe)?;
-                    let v = kern::conv1d_silu(&v_raw, &kda.v_conv, conv_v)?
+                    let v = kern::conv1d_silu(&projs[2], &kda.v_conv, conv_v)?
                         .reshape(vec![t, nh, hd]).map_err(fe)?;
-                    let g_in = kda.f_proj.forward(&hn).map_err(fe)?
-                        .reshape(vec![t, nh, hd]).map_err(fe)?;
+                    let g_in = projs[3].reshape(vec![t, nh, hd]).map_err(fe)?;
                     let beta_in = hn.linear(&kda.b_proj).map_err(fe)?;
                     let o = kern::kda_step(&q, &k, &v, &g_in, &beta_in, &kda.a_log, &kda.dt_bias, kda_state, kda_lb, kda_scale)?;
-                    let gate = kda.g_proj.forward(&hn).map_err(fe)?
-                        .reshape(vec![t, nh, hd]).map_err(fe)?;
+                    let gate = projs[4].reshape(vec![t, nh, hd]).map_err(fe)?;
                     let o_norm = kern::rmsnorm_gated_sigmoid(&o, &gate, &kda.o_norm, eps)?;
                     let o_flat = o_norm.reshape(vec![t, nh * hd]).map_err(fe)?;
                     kda.o_proj.forward(&o_flat).map_err(fe)?
                 }
                 (AttnBlock::Mla(mla), LayerState::Mla { kv }) => {
-                    let q_raw = mla.q_proj.forward(&hn).map_err(fe)?
-                        .reshape(vec![t, nh, qk_hd]).map_err(fe)?;
-                    // In-place pair-interleaved RoPE / 3D M-RoPE на q_rot ([.., 128..192])
+                    let mla_in = QLinear::forward_many(&hn, &[&mla.q_proj, &mla.kv_a_proj])?;
+                    let q_raw = mla_in[0].reshape(vec![t, nh, qk_hd]).map_err(fe)?;
                     if mrope {
                         let hw = self.config.mrope_hw_dim();
                         kern::mla_mrope_interleave(&q_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, nh, qk_hd, nope, hw)?;
@@ -883,7 +902,7 @@ impl Ling32Model {
                         kern::mla_rope_interleave(&q_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, nh, qk_hd, nope)?;
                     }
 
-                    let ckv_raw = mla.kv_a_proj.forward(&hn).map_err(fe)?; // [T, 576]
+                    let ckv_raw = &mla_in[1];
                     // In-place pair-interleaved RoPE / 3D M-RoPE на k_rot ([.., 512..576])
                     if mrope {
                         let hw = self.config.mrope_hw_dim();
@@ -947,7 +966,7 @@ impl Ling32Model {
             }
         }
 
-        let h_last = if t == 1 {
+        let h_last = if t == 1 || all_logits {
             x
         } else {
             x.narrow(0, t - 1, 1).map_err(fe)?.contiguous().map_err(fe)?
@@ -958,10 +977,15 @@ impl Ling32Model {
     }
 
     fn forward_moe(&self, moe: &MoeBlock, hn: &Tensor) -> R<Tensor> {
+        use synaptix_core::quant::calib;
         let t = hn.dims()[0];
         let cfg = &self.config.text;
         let h = cfg.hidden_size;
         let k = cfg.num_experts_per_tok;
+        let cal = calib::active();
+        if cal {
+            calib::record_gram(&format!("model.layers.{}.mlp.experts.gate_up_proj", moe.layer_idx), hn).map_err(fe)?;
+        }
 
         let hn_f32 = kern::to(hn, DType::F32)?;
         let logits = hn_f32.linear(&moe.router_w).map_err(fe)?;
@@ -976,8 +1000,7 @@ impl Ling32Model {
 
         let shared_out = moe.shared.forward(hn)?;
 
-        // Zero-copy декод (T <= 4): 0 D2H-синхронизаций, BF16 без переполнения F16 до умножения на alpha!
-        if t <= 4 && self.ensure_zc(moe)? {
+        if !cal && t <= 4 && self.ensure_zc(moe)? {
             let pool = self.zc_pool.as_ref().unwrap();
             let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
             let zc = guard.as_ref().unwrap();
@@ -996,7 +1019,6 @@ impl Ling32Model {
             return routed.add(&shared_out).map_err(fe);
         }
 
-        // Префилл: забираем индексы/веса на хост и обновляем статистику экспертов
         let idx_host: Vec<u32> = idx_gpu.to_vec1::<u32>().map_err(fe)?;
         let w_host: Vec<f32> = w_gpu.to_vec1::<f32>().map_err(fe)?;
         {
@@ -1011,8 +1033,6 @@ impl Ling32Model {
         let dev = self.device;
         let acc = kern::zeros(vec![t, h], DType::F32, dev)?;
 
-        // Быстрый групповой zero-copy префилл через VRAM-слоты + gemm_grouped_dense_rows (FP8 MMA):
-        // вместо 512 отдельных fetch + nvfp4_w_repack — ~8–9 групп по половине слотов VRAM.
         if self.ensure_zc(moe)? {
             let pool = self.zc_pool.as_ref().unwrap();
             let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1055,6 +1075,17 @@ impl Ling32Model {
                     let gu = gu_t.gemm_grouped_dense_rows(&xc, Some(&row_idx), &segments, true).map_err(fe)?;
                     let exp_ids_g = Tensor::from_slice(&exp_all[r0..r1], &[r1 - r0], dev).map_err(fe)?;
                     let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&exp_ids_g), moe.expert_limit)?;
+                    if cal {
+                        let x_g = xc.index_select(0, &row_idx).map_err(fe)?;
+                        for &(e, s0, s1) in g {
+                            let off = s0 - r0;
+                            let len = s1 - s0;
+                            let x_e = x_g.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                            let a_e = act.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                            calib::record(&format!("model.layers.{}.mlp.experts.gate_up_proj#{e}", moe.layer_idx), &x_e).map_err(fe)?;
+                            calib::record(&format!("model.layers.{}.mlp.experts.down_proj#{e}", moe.layer_idx), &a_e).map_err(fe)?;
+                        }
+                    }
                     let dn = dn_t.gemm_grouped_dense_rows(&act, None, &segments, true).map_err(fe)?;
                     let w_t = Tensor::from_slice(&w_alpha_all[r0..r1], &[r1 - r0], dev).map_err(fe)?;
                     kern::scatter_add_bf16_w(&acc, &dn, &w_t, &row_idx)?;
@@ -1065,7 +1096,6 @@ impl Ling32Model {
             }
         }
 
-        // Фолбэк по бакетам экспертов (пока зеркало в RAM ещё докопируется)
         let e_n = cfg.num_experts;
         let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e_n];
         for tok in 0..t {
@@ -1090,6 +1120,10 @@ impl Ling32Model {
             let gu = gu_w.forward(&x_e).map_err(fe)?;
             let e_ids = Tensor::from_slice(&vec![e as u32; n], &[n], dev).map_err(fe)?;
             let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&e_ids), moe.expert_limit)?;
+            if cal {
+                calib::record(&format!("model.layers.{}.mlp.experts.gate_up_proj#{e}", moe.layer_idx), &x_e).map_err(fe)?;
+                calib::record(&format!("model.layers.{}.mlp.experts.down_proj#{e}", moe.layer_idx), &act).map_err(fe)?;
+            }
             let dn = dn_w.forward(&act).map_err(fe)?;
             let dn_f32 = kern::to(&dn, DType::F32)?;
             let w_t = Tensor::from_slice(&wts, &[n, 1], dev).map_err(fe)?;

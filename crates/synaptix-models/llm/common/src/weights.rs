@@ -150,11 +150,34 @@ impl QLinear {
         out_dt: DType,
     ) -> Result<Tensor, ModelError> {
         match self {
-            QLinear::Quant(w) if matches!(w.dtype(), DType::NVFP4 | DType::MXFP8) => packed
+            QLinear::Quant(w) if matches!(w.dtype(), DType::NVFP4 | DType::MXFP8 | DType::MXFP6) => packed
                 .linear_quant_prequant(scales, w, m, out_dt)
                 .map_err(|e| ModelError::Forward(e.to_string())),
-            _ => Err(ModelError::Forward("forward_prequant: вес не NVFP4/MXFP8".into())),
+            _ => Err(ModelError::Forward("forward_prequant: unsupported weight dtype".into())),
         }
+    }
+
+    pub fn forward_many(x: &Tensor, ls: &[&QLinear]) -> Result<Vec<Tensor>, ModelError> {
+        let dt = x.dtype();
+        let k = *x.dims().last().unwrap_or(&0);
+        let m = if k > 0 { x.numel() / k } else { 0 };
+        let all_mx = ls.len() > 1
+            && m > 4
+            && dt == DType::BF16
+            && ls.iter().all(|l| matches!(l.quant_dtype(), Some(DType::MXFP8 | DType::MXFP6)) && !l.has_lora());
+        if all_mx {
+            if let Ok((p, s)) = x.mxfp8_quantize_act() {
+                let mut out = Vec::with_capacity(ls.len());
+                for l in ls {
+                    match l.forward_prequant(&p, &s, m, dt) {
+                        Ok(y) => out.push(y),
+                        Err(_) => out.push(l.forward(x)?),
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        ls.iter().map(|l| l.forward(x)).collect()
     }
 
     /// Параметры поворота Адамара, если проекция в повёрнутом базисе (PrismML Bonsai).

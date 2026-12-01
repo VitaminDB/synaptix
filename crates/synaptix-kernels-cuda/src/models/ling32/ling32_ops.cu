@@ -471,6 +471,23 @@ extern "C" __global__ void ling32_weighted_sum_alpha(Hy4Args args) {
     ((__nv_bfloat16*)args.a[4])[(size_t)t * H + d] = __float2bfloat16(acc);
 }
 
+extern "C" __global__ void ling32_swiglu_pair_limit(Hy4Args args) {
+    const unsigned p = blockIdx.x;
+    const unsigned d = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned I = args.u[1];
+    if (d >= I) return;
+    const float limit = args.f[0];
+    const size_t idx = (size_t)p * (size_t)I + d;
+    float g = __bfloat162float(((const __nv_bfloat16*)args.a[0])[idx]);
+    float u = __bfloat162float(((const __nv_bfloat16*)args.a[1])[idx]);
+    g = g / (1.0f + expf(-g));
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fmaxf(-limit, fminf(limit, u));
+    }
+    ((__nv_bfloat16*)args.a[2])[idx] = __float2bfloat16(g * u);
+}
+
 extern "C" __global__ void ling32_scatter_add_bf16_w(Hy4Args args) {
     const unsigned n = blockIdx.x;
     const unsigned d = blockIdx.y * blockDim.x + threadIdx.x;

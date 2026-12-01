@@ -110,7 +110,7 @@ impl QuantLinear {
                 DType::NVFP4 if prescale_enabled() && !nvfp4_weight_only() => {
                     x.nvfp4_prescale_quant(F16_TARGET).ok().map(|(p, s, sc)| (p, s, Some(sc)))
                 }
-                DType::MXFP8 | DType::MXFP6 => x.mxfp8_quantize_act().ok().map(|(p, s)| (p, s, None)),
+                DType::MXFP8 | DType::MXFP6 if m > 4 => x.mxfp8_quantize_act().ok().map(|(p, s)| (p, s, None)),
                 _ => None,
             };
             if let Some((p, s, scale)) = shared {

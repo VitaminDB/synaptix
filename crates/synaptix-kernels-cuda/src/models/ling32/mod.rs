@@ -29,6 +29,7 @@ const NAMES: &[&str] = &[
     "ling32_mla_bmm_bf16",
     "ling32_router_group_topk",
     "ling32_swiglu_alpha_limit",
+    "ling32_swiglu_pair_limit",
     "ling32_weighted_sum_alpha",
     "ling32_scatter_add_bf16_w",
 ];

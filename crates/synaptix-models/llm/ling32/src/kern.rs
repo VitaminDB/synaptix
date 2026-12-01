@@ -426,6 +426,22 @@ pub fn swiglu_alpha_limit(
     Ok(out)
 }
 
+pub fn swiglu_pair_limit(g: &Tensor, u: &Tensor, limit: f32) -> R<Tensor> {
+    let pairs = g.dims()[0];
+    let inter = g.dims()[1];
+    let dev = g.device();
+    let out = empty(vec![pairs, inter], DType::BF16, dev)?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(g)?;
+    a.a[1] = addr(u)?;
+    a.a[2] = addr(&out)?;
+    a.u[0] = pairs as u32;
+    a.u[1] = inter as u32;
+    a.f[0] = limit;
+    launch(dev, "ling32_swiglu_pair_limit", &a, (pairs as u32, (inter as u32).div_ceil(256), 1), 256)?;
+    Ok(out)
+}
+
 /// Взвешенная сумма `dn [T*K, H]` (F16 или BF16) × `w[p] * alpha_dn[idx[p]]` → `[T, H]` BF16.
 pub fn weighted_sum_alpha(
     dn: &Tensor,
