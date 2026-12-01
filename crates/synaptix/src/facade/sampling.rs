@@ -131,10 +131,7 @@ const fn preset(
     }
 }
 
-/// Qwen3.5 / 3.6 / 3.8 и Qwen3.8-Flash-Next (карточки моделей): размышления —
-/// температура 1.0; без них — 0.7 / 0.8 и `presence_penalty` 1.5 против
-/// повторов.
-const QWEN35_THINKING: SamplingPreset = preset("thinking", Some(true), 1.0, 0.95, 20, 0.0);
+const QWEN35_THINKING: SamplingPreset = preset("thinking", Some(true), 1.0, 0.95, 20, 1.5);
 /// Qwen3.5 / 3.6: размышления на точных задачах кода (WebDev).
 const QWEN35_THINKING_CODING: SamplingPreset =
     preset("thinking_coding", Some(true), 0.6, 0.95, 20, 0.0);
@@ -582,7 +579,7 @@ mod tests {
         assert_eq!(ids, ["thinking", "instruct"]);
         let t = p.preset("thinking").unwrap();
         assert_eq!((t.temperature, t.top_p, t.top_k, t.min_p), (1.0, 0.95, 20, 0.0));
-        assert_eq!((t.presence_penalty, t.repetition_penalty), (0.0, 1.0));
+        assert_eq!((t.presence_penalty, t.repetition_penalty), (1.5, 1.0));
         let i = p.preset("instruct").unwrap();
         assert_eq!((i.temperature, i.top_p, i.top_k, i.min_p), (0.7, 0.8, 20, 0.0));
         assert_eq!((i.presence_penalty, i.repetition_penalty), (1.5, 1.0));
