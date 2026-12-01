@@ -17,6 +17,9 @@ const NAMES: &[&str] = &[
     "ling32_conv1d_silu_prefill",
     "ling32_conv1d_state_put",
     "ling32_kda_step",
+    "ling32_kda_chunk_prep",
+    "ling32_kda_chunk_wy",
+    "ling32_kda_chunk_state",
     "ling32_rmsnorm_gated_sigmoid",
     "ling32_mla_rope_interleave",
     "ling32_mla_mrope_interleave",
@@ -38,6 +41,8 @@ const SRC: &str = concat!(
     include_str!("../hy4/common.cuh"),
     "\n",
     include_str!("ling32_ops.cu"),
+    "\n",
+    include_str!("ling32_kda.cu"),
     "\n",
     include_str!("ling32_mla.cu"),
 );

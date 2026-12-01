@@ -188,3 +188,77 @@ fn router_group_topk_and_mla_splitk_match_cpu() {
     eprintln!("mla_prefill vs mla_decode_splitk max_diff={diff:.6}");
     assert!(diff < 1e-2, "mla diff={diff}");
 }
+
+#[test]
+fn kda_chunk_matches_cpu_t75() {
+    let Some(dev) = cuda() else { return };
+    let (t, h, d) = (75usize, 2usize, 128usize);
+    let q_v: Vec<f32> = (0..t * h * d).map(|i| ((i * 5 + 2) % 17) as f32 * 0.05 - 0.4).collect();
+    let k_v: Vec<f32> = (0..t * h * d).map(|i| ((i * 3 + 7) % 19) as f32 * 0.05 - 0.45).collect();
+    let v_v: Vec<f32> = (0..t * h * d).map(|i| ((i * 13 + 1) % 23) as f32 * 0.04 - 0.4).collect();
+    let g_v: Vec<f32> = (0..t * h * d).map(|i| ((i * 9 + 4) % 11) as f32 * 0.1 - 0.5).collect();
+    let b_v: Vec<f32> = (0..t * h).map(|i| ((i * 7) % 13) as f32 * 0.15 - 0.8).collect();
+    let a_log_v = vec![0.3f32, -0.2f32];
+    let dt_bias_v: Vec<f32> = (0..h * d).map(|i| (i % 7) as f32 * 0.05 - 0.15).collect();
+
+    let qt = Tensor::from_slice(&q_v, &[t, h, d], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let kt = Tensor::from_slice(&k_v, &[t, h, d], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let vt = Tensor::from_slice(&v_v, &[t, h, d], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let gt = Tensor::from_slice(&g_v, &[t, h, d], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let bt = Tensor::from_slice(&b_v, &[t, h], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let a_log = Tensor::from_slice(&a_log_v, &[h], dev).unwrap();
+    let dt_bias = Tensor::from_slice(&dt_bias_v, &[h * d], dev).unwrap();
+    let state = kern::zeros(vec![h, d, d], DType::F32, dev).unwrap();
+    let lb = -5.0f32;
+    let q_scale = 1.0f32 / (d as f32).sqrt();
+
+    let kda_out = kern::kda_step(&qt, &kt, &vt, &gt, &bt, &a_log, &dt_bias, &state, lb, q_scale).unwrap();
+    let got_kda: Vec<f32> = kda_out.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let got_st: Vec<f32> = state.flatten_all().unwrap().to_vec1().unwrap();
+
+    let qb: Vec<f32> = qt.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let kb: Vec<f32> = kt.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let vb: Vec<f32> = vt.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let gb: Vec<f32> = gt.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let bb: Vec<f32> = bt.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+
+    let mut max_out = 0.0f32;
+    let mut max_st = 0.0f32;
+    for hi in 0..h {
+        let mut s = vec![0.0f32; d * d];
+        let a_exp = a_log_v[hi].exp();
+        for ti in 0..t {
+            let base = (ti * h + hi) * d;
+            let qn: f32 = qb[base..base + d].iter().map(|x| x * x).sum::<f32>();
+            let kn: f32 = kb[base..base + d].iter().map(|x| x * x).sum::<f32>();
+            let q_inv = q_scale / (qn + 1e-6).sqrt();
+            let k_inv = 1.0 / (kn + 1e-6).sqrt();
+            let beta = sigmoid(bb[ti * h + hi]);
+            for i in 0..d {
+                let dec = (lb * sigmoid(a_exp * (gb[base + i] + dt_bias_v[hi * d + i]))).exp();
+                for j in 0..d {
+                    s[i * d + j] *= dec;
+                }
+            }
+            for j in 0..d {
+                let mut v_hat = 0.0f32;
+                for i in 0..d {
+                    v_hat += (kb[base + i] * k_inv) * s[i * d + j];
+                }
+                let delta = beta * (vb[base + j] - v_hat);
+                let mut oj = 0.0f32;
+                for i in 0..d {
+                    s[i * d + j] += (kb[base + i] * k_inv) * delta;
+                    oj += (qb[base + i] * q_inv) * s[i * d + j];
+                }
+                max_out = max_out.max((oj - got_kda[base + j]).abs());
+            }
+        }
+        for idx in 0..d * d {
+            max_st = max_st.max((s[idx] - got_st[hi * d * d + idx]).abs());
+        }
+    }
+    eprintln!("kda_chunk T=75: max_out={max_out:.6}, max_st={max_st:.6}");
+    assert!(max_out < 2e-2, "kda_chunk max_out={max_out}");
+    assert!(max_st < 2e-2, "kda_chunk max_st={max_st}");
+}

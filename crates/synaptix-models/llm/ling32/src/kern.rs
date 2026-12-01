@@ -122,7 +122,6 @@ pub fn conv1d_silu(x: &Tensor, w: &Tensor, state: &Tensor) -> R<Tensor> {
     Ok(out)
 }
 
-/// KDA рекуррентный шаг для `T >= 1` (`q,k,v,g_in: [T, H, 128]` BF16, `beta_in: [T, H]` BF16, `state: [H, 128, 128]` F32).
 #[allow(clippy::too_many_arguments)]
 pub fn kda_step(
     q: &Tensor,
@@ -140,6 +139,88 @@ pub fn kda_step(
     let h = q.dims()[1];
     let dev = q.device();
     let out = empty(vec![t, h, 128], DType::BF16, dev)?;
+    if t >= 32 {
+        const SUB: usize = 4096;
+        if t > SUB {
+            let mut parts = Vec::with_capacity(t.div_ceil(SUB));
+            let mut off = 0usize;
+            while off < t {
+                let len = (t - off).min(SUB);
+                let qs = q.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                let ks = k.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                let vs = v.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                let gs = g_in.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                let bs = beta_in.narrow(0, off, len).map_err(fe)?.contiguous().map_err(fe)?;
+                parts.push(kda_step(&qs, &ks, &vs, &gs, &bs, a_log, dt_bias, state, lower_bound, q_scale)?);
+                off += len;
+            }
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            return Tensor::cat(&refs, 0).map_err(fe);
+        }
+        let n_chunks = t.div_ceil(32);
+        let qn = empty(vec![h, t, 128], DType::F32, dev)?;
+        let kn = empty(vec![h, t, 128], DType::F32, dev)?;
+        let gc = empty(vec![h, t, 128], DType::F32, dev)?;
+        let bt = empty(vec![h, t], DType::F32, dev)?;
+        let mut p = Ink2Launch::default();
+        p.a[0] = addr(q)?;
+        p.a[1] = addr(k)?;
+        p.a[2] = addr(g_in)?;
+        p.a[3] = addr(beta_in)?;
+        p.a[4] = addr(a_log)?;
+        p.a[5] = addr(dt_bias)?;
+        p.a[6] = addr(&qn)?;
+        p.a[7] = addr(&kn)?;
+        p.a[8] = addr(&gc)?;
+        p.a[9] = addr(&bt)?;
+        p.u[0] = t as u32;
+        p.u[1] = h as u32;
+        p.f[0] = lower_bound;
+        p.f[1] = q_scale;
+        launch(dev, "ling32_kda_chunk_prep", &p, (n_chunks as u32, h as u32, 1), 128)?;
+
+        let w_buf = empty(vec![h, t, 128], DType::BF16, dev)?;
+        let u_buf = empty(vec![h, t, 128], DType::BF16, dev)?;
+        let qd_buf = empty(vec![h, t, 128], DType::BF16, dev)?;
+        let ke_buf = empty(vec![h, t, 128], DType::BF16, dev)?;
+        let qk_buf = empty(vec![h, n_chunks, 32, 32], DType::BF16, dev)?;
+        let ge_buf = empty(vec![h, n_chunks, 128], DType::F32, dev)?;
+        let mut w = Ink2Launch::default();
+        w.a[0] = addr(&qn)?;
+        w.a[1] = addr(&kn)?;
+        w.a[2] = addr(&gc)?;
+        w.a[3] = addr(&bt)?;
+        w.a[4] = addr(v)?;
+        w.a[5] = addr(&w_buf)?;
+        w.a[6] = addr(&u_buf)?;
+        w.a[7] = addr(&qd_buf)?;
+        w.a[8] = addr(&ke_buf)?;
+        w.a[9] = addr(&qk_buf)?;
+        w.a[10] = addr(&ge_buf)?;
+        w.u[0] = t as u32;
+        w.u[1] = h as u32;
+        w.u[2] = n_chunks as u32;
+        launch(dev, "ling32_kda_chunk_wy", &w, (n_chunks as u32, h as u32, 1), 128)?;
+        drop(qn);
+        drop(kn);
+        drop(gc);
+        drop(bt);
+
+        let mut s = Ink2Launch::default();
+        s.a[0] = addr(&w_buf)?;
+        s.a[1] = addr(&u_buf)?;
+        s.a[2] = addr(&qd_buf)?;
+        s.a[3] = addr(&ke_buf)?;
+        s.a[4] = addr(&qk_buf)?;
+        s.a[5] = addr(&ge_buf)?;
+        s.a[6] = addr(state)?;
+        s.a[7] = addr(&out)?;
+        s.u[0] = t as u32;
+        s.u[1] = h as u32;
+        s.u[2] = n_chunks as u32;
+        launch(dev, "ling32_kda_chunk_state", &s, (4, h as u32, 1), 128)?;
+        return Ok(out);
+    }
     let mut a = Ink2Launch::default();
     a.a[0] = addr(q)?;
     a.a[1] = addr(k)?;
