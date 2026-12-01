@@ -340,30 +340,75 @@ pub fn mla_kv_put(c_kv_norm: &Tensor, compressed_kv: &Tensor, kv_cache: &Tensor,
     launch(dev, "ling32_mla_kv_put", &a, (t as u32, 1, 1), 256)
 }
 
-/// Absorbed MLA внимание для префилла (`T > 1`): `q_abs [T, NH, 512]`, `q_raw [T, NH, 192]`, `kv_cache [CAP, 576]` → `out_lat [T, NH, 512]`.
+#[allow(clippy::too_many_arguments)]
 pub fn mla_prefill(
-    q_abs: &Tensor,
     q_raw: &Tensor,
+    w_uk: &Tensor,
+    w_uv: &Tensor,
     kv_cache: &Tensor,
     pos: &Tensor,
+    kv_total: usize,
     nh: usize,
     scale: f32,
 ) -> R<Tensor> {
-    let t = q_abs.dims()[0];
+    let t = q_raw.dims()[0];
     let cap = kv_cache.dims()[0];
-    let dev = q_abs.device();
-    let out = empty(vec![t, nh, 512], DType::BF16, dev)?;
-    let mut a = Ink2Launch::default();
-    a.a[0] = addr(q_abs)?;
-    a.a[1] = addr(q_raw)?;
-    a.a[2] = addr(kv_cache)?;
-    a.a[3] = addr(pos)?;
-    a.a[4] = addr(&out)?;
-    a.u[0] = t as u32;
-    a.u[1] = nh as u32;
-    a.u[2] = cap as u32;
-    a.f[0] = scale;
-    launch(dev, "ling32_mla_prefill", &a, (t as u32, (nh as u32).div_ceil(32), 1), 256)?;
+    let dev = q_raw.device();
+    let out = empty(vec![t, nh, 128], DType::BF16, dev)?;
+    let w_uk_2d = w_uk.reshape(vec![nh * 128, 512]).map_err(fe)?;
+    let w_uv_2d = w_uv.reshape(vec![nh * 128, 512]).map_err(fe)?;
+
+    const KV_TILE: usize = 4096;
+    let total = kv_total.min(cap);
+    let n_tiles = total.div_ceil(KV_TILE).max(1);
+    let (o_acc, m_acc, l_acc) = if n_tiles > 1 {
+        (
+            Some(empty(vec![t, nh, 128], DType::F32, dev)?),
+            Some(empty(vec![t, nh], DType::F32, dev)?),
+            Some(empty(vec![t, nh], DType::F32, dev)?),
+        )
+    } else {
+        (None, None, None)
+    };
+    let o_acc_ptr = match &o_acc { Some(x) => addr(x)?, None => addr(&out)? };
+    let m_acc_ptr = match &m_acc { Some(x) => addr(x)?, None => addr(&out)? };
+    let l_acc_ptr = match &l_acc { Some(x) => addr(x)?, None => addr(&out)? };
+
+    let mut jb = 0usize;
+    let mut tile_idx = 0usize;
+    while jb < total {
+        let len = (total - jb).min(KV_TILE);
+        let c_kv = kv_cache
+            .narrow(0, jb, len)
+            .map_err(fe)?
+            .narrow(1, 0, 512)
+            .map_err(fe)?
+            .contiguous()
+            .map_err(fe)?;
+        let k_nope = c_kv.linear(&w_uk_2d).map_err(fe)?;
+        let v = c_kv.linear(&w_uv_2d).map_err(fe)?;
+        let mut a = Ink2Launch::default();
+        a.a[0] = addr(q_raw)?;
+        a.a[1] = addr(&k_nope)?;
+        a.a[2] = addr(&v)?;
+        a.a[3] = addr(kv_cache)?;
+        a.a[4] = addr(pos)?;
+        a.a[5] = o_acc_ptr;
+        a.a[6] = m_acc_ptr;
+        a.a[7] = l_acc_ptr;
+        a.a[8] = addr(&out)?;
+        a.u[0] = t as u32;
+        a.u[1] = nh as u32;
+        a.u[2] = len as u32;
+        a.u[3] = cap as u32;
+        a.u[4] = jb as u32;
+        a.u[5] = u32::from(tile_idx == 0);
+        a.u[6] = u32::from(tile_idx + 1 == n_tiles);
+        a.f[0] = scale;
+        launch(dev, "ling32_mla_prefill", &a, ((t as u32).div_ceil(64), nh as u32, 1), 128)?;
+        jb += len;
+        tile_idx += 1;
+    }
     Ok(out)
 }
 

@@ -397,15 +397,14 @@ struct KdaAttn {
 }
 
 struct MlaAttn {
-    q_proj: QLinear,         // [32*192, 2560] MXFP8
-    kv_a_proj: QLinear,      // [576, 2560] MXFP8
-    kv_a_norm: Tensor,       // [512] BF16
-    w_uk: Tensor,            // [32, 128, 512] BF16 (для префилла matmul)
-    w_uk_t: Tensor,          // [32, 512, 128] BF16 (для слитого BMM декода)
-    w_uv: Tensor,            // [32, 128, 512] BF16 (для слитого BMM декода)
-    w_uv_t: Tensor,          // [32, 512, 128] BF16 (для префилла matmul)
-    g_proj: Option<Tensor>,  // [32, 2560] BF16 (head-wise gate)
-    dense: QLinear,          // [2560, 4096] MXFP8
+    q_proj: QLinear,
+    kv_a_proj: QLinear,
+    kv_a_norm: Tensor,
+    w_uk: Tensor,
+    w_uk_t: Tensor,
+    w_uv: Tensor,
+    g_proj: Option<Tensor>,
+    dense: QLinear,
 }
 
 enum AttnBlock {
@@ -474,7 +473,7 @@ fn build_rope_tables(max_seq: usize, rope_dim: usize, theta: f64, dev: Device) -
     Ok((cos_t, sin_t))
 }
 
-fn load_kv_b_absorbed(w: &Ling32Weights, layer: usize, nh: usize, nope: usize, vhd: usize, lora: usize, dev: Device) -> R<(Tensor, Tensor, Tensor, Tensor)> {
+fn load_kv_b_absorbed(w: &Ling32Weights, layer: usize, nh: usize, nope: usize, vhd: usize, lora: usize, dev: Device) -> R<(Tensor, Tensor, Tensor)> {
     let name = format!("model.layers.{layer}.attention.kv_b_proj.weight");
     let full = if let Some(res) = w.bundle.load_quant(&name, dev) {
         let qw = res.map_err(|e| ModelError::Load(format!("{name}: {e}")))?;
@@ -482,13 +481,11 @@ fn load_kv_b_absorbed(w: &Ling32Weights, layer: usize, nh: usize, nope: usize, v
     } else {
         w.tensor(&name, dev, ACT)?
     };
-    // full: [nh * (nope + vhd), lora] → [nh, nope + vhd, lora]
     let full3 = full.reshape(vec![nh, nope + vhd, lora]).map_err(fe)?;
     let w_uk = full3.narrow(1, 0, nope).map_err(fe)?.contiguous().map_err(fe)?;
     let w_uk_t = w_uk.transpose(1, 2).map_err(fe)?.contiguous().map_err(fe)?;
     let w_uv = full3.narrow(1, nope, vhd).map_err(fe)?.contiguous().map_err(fe)?;
-    let w_uv_t = w_uv.transpose(1, 2).map_err(fe)?.contiguous().map_err(fe)?;
-    Ok((w_uk, w_uk_t, w_uv, w_uv_t))
+    Ok((w_uk, w_uk_t, w_uv))
 }
 
 pub struct Ling32Model {
@@ -550,14 +547,14 @@ impl Ling32Model {
                 let q_proj = w.linear(&format!("{p}.attention.q_proj.weight"), device, ACT)?;
                 let kv_a_proj = w.linear(&format!("{p}.attention.kv_a_proj_with_mqa.weight"), device, ACT)?;
                 let kv_a_norm = w.tensor(&format!("{p}.attention.kv_a_layernorm.weight"), device, ACT)?;
-                let (w_uk, w_uk_t, w_uv, w_uv_t) = load_kv_b_absorbed(w, l, nh, nope, vhd, lora, device)?;
+                let (w_uk, w_uk_t, w_uv) = load_kv_b_absorbed(w, l, nh, nope, vhd, lora, device)?;
                 let g_proj = if t.gated_attention_proj_granularity_type.is_some() {
                     Some(w.tensor(&format!("{p}.attention.g_proj.weight"), device, ACT)?)
                 } else {
                     None
                 };
                 let dense = w.linear(&format!("{p}.attention.dense.weight"), device, ACT)?;
-                AttnBlock::Mla(MlaAttn { q_proj, kv_a_proj, kv_a_norm, w_uk, w_uk_t, w_uv, w_uv_t, g_proj, dense })
+                AttnBlock::Mla(MlaAttn { q_proj, kv_a_proj, kv_a_norm, w_uk, w_uk_t, w_uv, g_proj, dense })
             } else {
                 let q_proj = w.linear(&format!("{p}.attention.q_proj.weight"), device, ACT)?;
                 let k_proj = w.linear(&format!("{p}.attention.k_proj.weight"), device, ACT)?;
@@ -905,7 +902,6 @@ impl Ling32Model {
                     }
 
                     let ckv_raw = &mla_in[1];
-                    // In-place pair-interleaved RoPE / 3D M-RoPE на k_rot ([.., 512..576])
                     if mrope {
                         let hw = self.config.mrope_hw_dim();
                         kern::mla_mrope_interleave(&ckv_raw, &self.cos_table, &self.sin_table, rope_pos_t, t, 1, lora + cfg.qk_rope_head_dim, lora, hw)?;
@@ -916,37 +912,21 @@ impl Ling32Model {
                     let c_kv_norm = rms_norm(&c_kv, &mla.kv_a_norm, eps).map_err(fe)?;
                     kern::mla_kv_put(&c_kv_norm, &ckv_raw, kv, pos_t)?;
 
-                    // Absorbed MLA: q_abs = q_nope @ W_uk → [T, NH, 512]
-                    let q_abs = if t <= 8 {
-                        kern::mla_bmm_bf16(&q_raw, &mla.w_uk_t, t, nh, lora, nope, qk_hd)?
-                    } else {
-                        let q_nope = q_raw.narrow(2, 0, nope).map_err(fe)?;
-                        let q_nope_ht = q_nope.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?;
-                        let q_abs_ht = q_nope_ht.matmul(&mla.w_uk).map_err(fe)?;
-                        q_abs_ht.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?
-                    };
-
-                    let o_lat = if t == 1 {
-                        kern::mla_decode_splitk(
+                    let o = if t == 1 {
+                        let q_abs = kern::mla_bmm_bf16(&q_raw, &mla.w_uk_t, t, nh, lora, nope, qk_hd)?;
+                        let o_lat = kern::mla_decode_splitk(
                             &q_abs, &q_raw, kv, pos_t,
                             &cache.split_m, &cache.split_l, &cache.split_o,
                             nh, mla_scale,
-                        )?
-                    } else {
-                        kern::mla_prefill(&q_abs, &q_raw, kv, pos_t, nh, mla_scale)?
-                    };
-
-                    // o = o_lat @ W_uv^T → [T, NH, 128]
-                    let o = if t <= 8 {
+                        )?;
                         kern::mla_bmm_bf16(&o_lat, &mla.w_uv, t, nh, cfg.v_head_dim, lora, lora)?
                     } else {
-                        let o_lat_ht = o_lat.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?;
-                        let o_ht = o_lat_ht.matmul(&mla.w_uv_t).map_err(fe)?;
-                        o_ht.transpose(0, 1).map_err(fe)?.contiguous().map_err(fe)?
+                        let kv_total = cache.ids.len() + t;
+                        kern::mla_prefill(&q_raw, &mla.w_uk, &mla.w_uv, kv, pos_t, kv_total, nh, mla_scale)?
                     };
 
                     if let Some(gp) = &mla.g_proj {
-                        let gate = hn.linear(gp).map_err(fe)?; // [T, NH]
+                        let gate = hn.linear(gp).map_err(fe)?;
                         kern::mla_head_gate(&o, &gate)?;
                     }
                     let o_flat = o.reshape(vec![t, nh * cfg.v_head_dim]).map_err(fe)?;
@@ -1243,9 +1223,12 @@ impl Ling32Model {
 
         let miss_slice = &segs[n_hits..];
         if miss_slice.is_empty() {
-            let addrs: Vec<_> = segs.iter().map(|s| slot_addr(slot_of[s.0 as usize] as usize)).collect();
-            let (gu_t, dn_t) = make_table(&addrs)?;
-            return run_group(&gu_t, &dn_t, &segs);
+            for g in segs.chunks(32) {
+                let addrs: Vec<_> = g.iter().map(|s| slot_addr(slot_of[s.0 as usize] as usize)).collect();
+                let (gu_t, dn_t) = make_table(&addrs)?;
+                run_group(&gu_t, &dn_t, g)?;
+            }
+            return Ok(());
         }
 
         let need_bytes = 2 * BATCH * slot_bytes;
@@ -1284,10 +1267,11 @@ impl Ling32Model {
         }
 
         if n_hits > 0 {
-            let g = &segs[..n_hits];
-            let addrs: Vec<_> = g.iter().map(|s| slot_addr(slot_of[s.0 as usize] as usize)).collect();
-            let (gu_t, dn_t) = make_table(&addrs)?;
-            run_group(&gu_t, &dn_t, g)?;
+            for g in segs[..n_hits].chunks(32) {
+                let addrs: Vec<_> = g.iter().map(|s| slot_addr(slot_of[s.0 as usize] as usize)).collect();
+                let (gu_t, dn_t) = make_table(&addrs)?;
+                run_group(&gu_t, &dn_t, g)?;
+            }
         }
 
         for bi in 0..miss_batches.len() {

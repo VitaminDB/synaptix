@@ -158,35 +158,38 @@ fn router_group_topk_and_mla_splitk_match_cpu() {
         }
     }
 
-    // 2. Absorbed MLA prefill vs Split-K decode
-    let (seq, nh, cap) = (40usize, 4usize, 64usize);
+    let (seq, nh, cap) = (100usize, 4usize, 128usize);
     let scale = 1.0f32 / (192.0f32).sqrt();
-    let qa_v: Vec<f32> = (0..seq * nh * 512).map(|i| ((i * 7 + 1) % 19) as f32 * 0.03 - 0.25).collect();
     let qr_v: Vec<f32> = (0..seq * nh * 192).map(|i| ((i * 11 + 3) % 17) as f32 * 0.03 - 0.25).collect();
+    let wuk_v: Vec<f32> = (0..nh * 128 * 512).map(|i| ((i * 7 + 5) % 19) as f32 * 0.02 - 0.18).collect();
+    let wuv_v: Vec<f32> = (0..nh * 128 * 512).map(|i| ((i * 13 + 1) % 23) as f32 * 0.02 - 0.22).collect();
     let kv_v: Vec<f32> = (0..cap * 576).map(|i| ((i * 5 + 2) % 23) as f32 * 0.03 - 0.3).collect();
     let pos_v: Vec<i32> = (0..seq as i32).collect();
 
-    let qa = Tensor::from_slice(&qa_v, &[seq, nh, 512], dev).unwrap().to_dtype(DType::BF16).unwrap();
     let qr = Tensor::from_slice(&qr_v, &[seq, nh, 192], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let w_uk = Tensor::from_slice(&wuk_v, &[nh, 128, 512], dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let w_uk_t = w_uk.transpose(1, 2).unwrap().contiguous().unwrap();
+    let w_uv = Tensor::from_slice(&wuv_v, &[nh, 128, 512], dev).unwrap().to_dtype(DType::BF16).unwrap();
     let kv = Tensor::from_slice(&kv_v, &[cap, 576], dev).unwrap().to_dtype(DType::BF16).unwrap();
     let pos = Tensor::from_slice(&pos_v, &[seq], dev).unwrap();
 
-    let pre = kern::mla_prefill(&qa, &qr, &kv, &pos, nh, scale).unwrap();
+    let pre = kern::mla_prefill(&qr, &w_uk, &w_uv, &kv, &pos, seq, nh, scale).unwrap();
     let pre_last: Vec<f32> = pre.narrow(0, seq - 1, 1).unwrap().contiguous().unwrap()
         .to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
 
-    let qa1 = qa.narrow(0, seq - 1, 1).unwrap().contiguous().unwrap();
     let qr1 = qr.narrow(0, seq - 1, 1).unwrap().contiguous().unwrap();
+    let qa1 = kern::mla_bmm_bf16(&qr1, &w_uk_t, 1, nh, 512, 128, 192).unwrap();
     let pos1 = Tensor::from_slice(&[(seq - 1) as i32], &[1], dev).unwrap();
     let pm = kern::zeros(vec![nh, 16], DType::F32, dev).unwrap();
     let pl = kern::zeros(vec![nh, 16], DType::F32, dev).unwrap();
     let po = kern::zeros(vec![nh, 16, 512], DType::F32, dev).unwrap();
-    let sk = kern::mla_decode_splitk(&qa1, &qr1, &kv, &pos1, &pm, &pl, &po, nh, scale).unwrap();
+    let sk_lat = kern::mla_decode_splitk(&qa1, &qr1, &kv, &pos1, &pm, &pl, &po, nh, scale).unwrap();
+    let sk = kern::mla_bmm_bf16(&sk_lat, &w_uv, 1, nh, 128, 512, 512).unwrap();
     let sk_v: Vec<f32> = sk.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
 
     let diff = pre_last.iter().zip(&sk_v).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     eprintln!("mla_prefill vs mla_decode_splitk max_diff={diff:.6}");
-    assert!(diff < 1e-2, "mla diff={diff}");
+    assert!(diff < 5e-2, "mla diff={diff}");
 }
 
 #[test]

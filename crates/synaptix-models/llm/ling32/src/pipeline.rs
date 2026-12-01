@@ -26,8 +26,8 @@ use crate::vision::{
     Ling32Vision,
 };
 
-const PREFILL_CHUNK: usize = 8192;
-const VRAM_RESERVE_BYTES: usize = 3200 << 20;
+const PREFILL_CHUNK: usize = 16384;
+const VRAM_RESERVE_BYTES: usize = 3500 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
