@@ -799,9 +799,19 @@ impl HybridPipeline {
         max_total_tokens: Option<usize>,
         bundle: Option<&Path>,
     ) -> Result<(synaptix_core::tensor::Tensor, VideoPromptInfo, Option<synaptix_core::tensor::Tensor>), PipelineError> {
+        self.encode_video_with_config(path, None, None, max_total_tokens, bundle)
+    }
+
+    pub fn encode_video_with_config(
+        &self,
+        path: impl AsRef<Path>,
+        target_fps: Option<f32>,
+        max_frames: Option<usize>,
+        max_total_tokens: Option<usize>,
+        bundle: Option<&Path>,
+    ) -> Result<(synaptix_core::tensor::Tensor, VideoPromptInfo, Option<synaptix_core::tensor::Tensor>), PipelineError> {
         use synaptix_core::grad::no_grad;
         let path = path.as_ref();
-        // Звук — до башни зрения: аудио-башня временная, ей нужна VRAM.
         let audio_cfg = bundle.filter(|_| self.config.audio_token_id.is_some()).and_then(|b| Self::bundle_audio_config(b).map(|c| (b, c)));
         let audio = match &audio_cfg {
             Some((b, cfg)) => crate::wemm_audio::encode_video_track(b, cfg, path, self.model.device)?.map(|(e, d)| (e, d, cfg.second_per_window)),
@@ -809,13 +819,17 @@ impl HybridPipeline {
         };
         let mut limits = synaptix_vlm_qwen3::VideoLimits::default();
         if self.config.wemm {
-            // Политика WeMM-Video: 2 fps, 4…128 кадров, ≤768 токенов на
-            // группу при общем бюджете total_pixels (64 группы × 384).
             limits.max_frames = 128;
             limits.max_total_tokens = WEMM_VIDEO_TOKENS;
             limits.pixel_policy = Some(synaptix_vlm_qwen3::VideoPixelPolicy::WEMM);
         }
-        if let Some(cap) = max_total_tokens {
+        if let Some(fps) = target_fps.filter(|v| *v > 0.0) {
+            limits.target_fps = fps;
+        }
+        if let Some(mf) = max_frames.filter(|v| *v > 0) {
+            limits.max_frames = mf;
+        }
+        if let Some(cap) = max_total_tokens.filter(|v| *v > 0) {
             limits.max_total_tokens = cap.max(limits.min_group_tokens);
         }
         let tower = self

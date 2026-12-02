@@ -599,6 +599,26 @@ impl Qwen4ExpPipeline {
         self.encode_video_limited(path, synaptix_vlm_qwen3::VideoLimits::default())
     }
 
+    pub fn encode_video_with_config(
+        &self,
+        path: impl AsRef<Path>,
+        target_fps: Option<f32>,
+        max_frames: Option<usize>,
+        max_total_tokens: Option<usize>,
+    ) -> Result<(Tensor, VideoPromptInfo), PipelineError> {
+        let mut limits = synaptix_vlm_qwen3::VideoLimits::default();
+        if let Some(fps) = target_fps.filter(|v| *v > 0.0) {
+            limits.target_fps = fps;
+        }
+        if let Some(mf) = max_frames.filter(|v| *v > 0) {
+            limits.max_frames = mf;
+        }
+        if let Some(cap) = max_total_tokens.filter(|v| *v > 0) {
+            limits.max_total_tokens = cap.max(limits.min_group_tokens);
+        }
+        self.encode_video_limited(path, limits)
+    }
+
     /// Кадры группируются по `temporal_patch_size`: группа кадров даёт один
     /// набор патчей и один блок заполнителей в промпте.
     pub fn encode_video_limited(

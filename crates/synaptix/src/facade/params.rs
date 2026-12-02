@@ -435,6 +435,36 @@ fn llm(path: Option<&Path>) -> Vec<ParamSpec> {
             i(1),
         ));
     }
+    if path.is_some_and(llm_has_vision) {
+        out.push(spec(
+            "max_image_tokens",
+            "Зрение: токены на картинку",
+            "Потолок vision-токенов на одно изображение; 0 — без предела",
+            int(0, 16384, 128),
+            i(1024),
+        ));
+        out.push(spec(
+            "video_fps",
+            "Видео: кадров/с (FPS)",
+            "Целевая частота выборки кадров: для часового видео 0.2–0.5, для роликов и анимации 2–8",
+            float(0.1, 16.0, 0.1, 1),
+            f(2.0),
+        ));
+        out.push(spec(
+            "video_max_frames",
+            "Видео: макс. кадров",
+            "Потолок кадров на видео; длинное видео равномерно режется по всей длительности (до 1024)",
+            int(4, 1024, 8),
+            i(128),
+        ));
+        out.push(spec(
+            "video_max_tokens",
+            "Видео: бюджет токенов",
+            "Общий потолок vision-токенов на видео (определяет разрешение кадров); при нехватке VRAM ужимается автоматически",
+            int(512, 131072, 512),
+            i(16384),
+        ));
+    }
     out.push(seed());
     out
 }
@@ -457,12 +487,25 @@ pub fn thinking_budget(explicit: i64, reasoning: Option<&str>, max_tokens: usize
     by_level.min(cap)
 }
 
-/// У модели есть встроенная MTP-голова (`mtp_num_hidden_layers` в конфиге).
 pub fn llm_has_mtp(path: &Path) -> bool {
     let Some(bytes) = super::arch::read_model_file(path, "config.json") else { return false };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
     let n = |v: &serde_json::Value| v.get("mtp_num_hidden_layers").and_then(|x| x.as_u64()).unwrap_or(0);
     n(&v) > 0 || v.get("text_config").is_some_and(|t| n(t) > 0)
+}
+
+pub fn llm_has_vision(path: &Path) -> bool {
+    if let Some(bytes) = super::arch::read_model_file(path, "config.json") {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if v.get("vision_config").is_some()
+                || v.get("visual").is_some()
+                || v.get("mm_projector_type").is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

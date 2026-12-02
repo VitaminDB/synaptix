@@ -2405,6 +2405,25 @@ pub enum MediaKind {
 /// `<|image_start|>` + `tokens` штук `<|patch|>` + `<|image_end|>`, у видео —
 /// блок с таймкодами кадровых групп. Число заполнителей обязано совпасть с
 /// числом строк в `embeds`, иначе генерация вернёт ошибку.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoEncodeOptions {
+    pub target_fps: Option<f32>,
+    pub max_frames: Option<usize>,
+    pub max_total_tokens: Option<usize>,
+    pub with_audio: bool,
+}
+
+impl Default for VideoEncodeOptions {
+    fn default() -> Self {
+        Self {
+            target_fps: None,
+            max_frames: None,
+            max_total_tokens: None,
+            with_audio: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MediaEmbedding {
     pub kind: MediaKind,
@@ -2667,16 +2686,15 @@ impl Llm {
         Ok(MediaEmbedding { kind: MediaKind::Image, embeds, tokens, prompt_block, grid_hw, blocks: 1, layout: None, audio: None, deepstack: Vec::new() })
     }
 
-    /// Кодирует видео: сэмплинг кадров (ffmpeg) → vision-башня. Блок промпта
-    /// несёт таймкоды кадровых групп, поэтому модель видит временну́ю шкалу.
     pub fn encode_video(&self, path: &Path) -> Result<MediaEmbedding, LlmError> {
-        self.encode_video_opts(path, true)
+        self.encode_video_with(path, VideoEncodeOptions::default())
     }
 
-    /// [`Self::encode_video`]; `with_audio` — у моделей с аудио-башней
-    /// (WeMM-Video) звуковая дорожка идёт в тот же блок, как
-    /// `use_audio_in_video` оригинала (нет дорожки — только кадры).
     pub fn encode_video_opts(&self, path: &Path, with_audio: bool) -> Result<MediaEmbedding, LlmError> {
+        self.encode_video_with(path, VideoEncodeOptions { with_audio, ..Default::default() })
+    }
+
+    pub fn encode_video_with(&self, path: &Path, opts: VideoEncodeOptions) -> Result<MediaEmbedding, LlmError> {
         let guard = self
             .pipeline
             .lock()
@@ -2689,15 +2707,11 @@ impl Llm {
                     .map_err(|e| LlmError(format!("video encode: {e}")))?;
                 (embeds, info.prompt_block(), (0, 0), info.groups)
             }
-            // Как у картинок: 35B-A3B занимает почти всю карту, и башне на
-            // крупном клипе может не хватить VRAM — тогда тот же клип с вдвое
-            // меньшим бюджетом токенов (кадры те же, разрешение ниже), пока
-            // не влезет.
             LlmPipeline::Hybrid(h) => {
-                let mut cap: Option<usize> = None;
-                let bundle = with_audio.then_some(self.model_path.as_path());
+                let mut cap: Option<usize> = opts.max_total_tokens.filter(|v| *v > 0);
+                let bundle = opts.with_audio.then_some(self.model_path.as_path());
                 let (embeds, info) = loop {
-                    match h.encode_video_with_audio(path, cap, bundle) {
+                    match h.encode_video_with_config(path, opts.target_fps, opts.max_frames, cap, bundle) {
                         Ok((v, info, a)) => {
                             audio = a;
                             break (v, info);
@@ -2720,9 +2734,25 @@ impl Llm {
                 (embeds, info.prompt_block() + h.media_separator(), info.grid_hw, info.groups)
             }
             LlmPipeline::Qwen4Exp(q) => {
-                let (embeds, info) = q
-                    .encode_video_with_info(path)
-                    .map_err(|e| LlmError(format!("video encode: {e}")))?;
+                let mut cap: Option<usize> = opts.max_total_tokens.filter(|v| *v > 0);
+                let (embeds, info) = loop {
+                    match q.encode_video_with_config(path, opts.target_fps, opts.max_frames, cap) {
+                        Ok(res) => break res,
+                        Err(e) if is_oom(&e.to_string()) => {
+                            let used = cap.unwrap_or(4096);
+                            if used <= MIN_VIDEO_TOKENS_ON_OOM {
+                                return Err(LlmError(format!("video encode: {e}")));
+                            }
+                            let next = (used / 2).max(MIN_VIDEO_TOKENS_ON_OOM);
+                            eprintln!("[synaptix] видео {used} токенов не влезло в VRAM — повтор с {next}");
+                            if let Device::Cuda(o) = self.device {
+                                let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(o);
+                            }
+                            cap = Some(next);
+                        }
+                        Err(e) => return Err(LlmError(format!("video encode: {e}"))),
+                    }
+                };
                 (embeds, info.prompt_block(), info.grid_hw, info.groups)
             }
             LlmPipeline::Ling32(p) => {
