@@ -1026,6 +1026,38 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("weighted_rows_sum не поддержан этим backend"))
     }
 
+    /// Внимание с разложенной относительной позицией (SAM/ViTDet) без
+    /// матрицы оценок: `q, k, v, out` — `[g, n, 64]`, `rel_h, rel_w` — F32
+    /// `[g, n, s]`, ключи сеткой `s×s`. Default Unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_relpos(
+        &self,
+        _q: &Storage,
+        _k: &Storage,
+        _v: &Storage,
+        _rel_h: &Storage,
+        _rel_w: &Storage,
+        _out: &mut Storage,
+        _dtype: DType,
+        _gns: (usize, usize, usize),
+        _scale: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("attention_relpos не поддержан этим backend"))
+    }
+
+    /// argmax по строкам `[rows, cols]` → U32 `[rows]` с правилом жадного
+    /// сэмплера: NaN пропускается, порядок `total_cmp`, при равенстве —
+    /// больший индекс; строка без чисел — `u32::MAX`. Default Unsupported.
+    fn argmax_rows(
+        &self,
+        _src: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("argmax_rows не поддержан этим backend"))
+    }
+
     /// Top-k по строкам матрицы: `values`/`indices` формы `[rows, k]`. Нужен
     /// роутеру MoE — иначе на хост уезжает вся матрица логитов. Default
     /// Unsupported → caller считает на процессоре.

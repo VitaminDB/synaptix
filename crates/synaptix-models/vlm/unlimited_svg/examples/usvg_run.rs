@@ -36,17 +36,28 @@ fn main() {
         }
         true
     };
-    let (ids, stats) = m.generate(&pix, &cfg, &mut sink).unwrap();
+    let prof = std::env::var("USVG_PROF").is_ok();
+    synaptix_llm_common::model::set_decode_prof(prof);
+    let te = std::time::Instant::now();
+    let img = synaptix_core::grad::no_grad(|| m.encoder.encode(&pix)).unwrap();
+    let _ = synaptix_core::device::cuda::synchronize_all(0);
+    let enc_ms = te.elapsed().as_millis();
+    let (ids, stats) = m.generate_from_image(&img, &cfg, &mut sink).unwrap();
     let total = t0.elapsed().as_secs_f32();
     let text = m.decode(&ids).unwrap();
     eprintln!(
-        "\n{} ток за {total:.1} с: префилл {} мс, декод {} мс ({:.0} ток/с)",
+        "\n{} ток за {total:.1} с: энкодер {enc_ms} мс, префилл {} мс, декод {} мс ({:.0} ток/с)",
         stats.new_tokens,
         stats.prefill_ms,
         stats.decode_ms,
         stats.new_tokens as f64 * 1000.0 / stats.decode_ms.max(1) as f64
     );
+    if prof {
+        eprintln!("{}", synaptix_llm_common::model::decode_prof_report_and_clear());
+    }
     std::fs::write(out.with_extension("txt"), &text).unwrap();
+    let raw: Vec<u8> = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+    std::fs::write(out.with_extension("ids"), raw).unwrap();
     match extract_svg(&text) {
         Some(svg) => {
             std::fs::write(&out, svg).unwrap();

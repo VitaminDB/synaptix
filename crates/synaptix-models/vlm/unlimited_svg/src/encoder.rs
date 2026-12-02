@@ -217,6 +217,12 @@ struct SamBlock {
     rw_t: Tensor,
 }
 
+/// `SYN_USVG_FUSED_RELPOS=0` — внимание SAM матрицами оценок (прежний путь).
+fn fused_relpos_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SYN_USVG_FUSED_RELPOS").as_deref() != Ok("0"))
+}
+
 /// Сколько байт оценок `[G, chunk, n]` в f32 держать за раз.
 const SCORE_BUDGET: usize = 1 << 28;
 
@@ -232,9 +238,12 @@ impl SamBlock {
         let take = |i: usize| -> Result<Tensor, UsvgError> {
             let t = fwd(qkv.narrow(2, i, 1).and_then(|t| t.contiguous()))?;
             let t = fwd(t.reshape(vec![b, n, nh, hd]).and_then(|t| t.permute(vec![0, 2, 1, 3])).and_then(|t| t.contiguous()))?;
-            fwd(t.reshape(vec![g, n, hd]).and_then(|t| t.to_dtype(DType::F32)))
+            fwd(t.reshape(vec![g, n, hd]))
         };
-        let (q, k, v) = (take(0)?, take(1)?, take(2)?);
+        let (q_c, k_c, v_c) = (take(0)?, take(1)?, take(2)?);
+        // Слитое ядро (BF16 на карте): матрица оценок не строится.
+        let fused = x.dtype() == DType::BF16 && x.device().is_cuda() && hd == 64 && fused_relpos_on();
+        let q = fwd(q_c.to_dtype(DType::F32))?;
 
         // rel_h[g, h, w, kh] = Σ_c q[g, h, w, c] · Rh[h, kh, c]
         let rq = fwd(q.reshape(vec![g, s, s, hd]))?;
@@ -260,8 +269,22 @@ impl SamBlock {
                 .and_then(|t| t.reshape(vec![g, n, 1, s])),
         )?;
 
-        let kt = fwd(k.transpose(1, 2).and_then(|t| t.contiguous()))?;
         let scale = 1.0 / (hd as f32).sqrt();
+        if fused {
+            let rh = fwd(rel_h.reshape(vec![g, n, s]))?;
+            let rw = fwd(rel_w.reshape(vec![g, n, s]))?;
+            let o = fwd(q_c.attention_relpos(&k_c, &v_c, &rh, &rw, scale))?;
+            let o = fwd(
+                o.reshape(vec![b, nh, n, hd])
+                    .and_then(|t| t.permute(vec![0, 2, 1, 3]))
+                    .and_then(|t| t.contiguous())
+                    .and_then(|t| t.reshape(vec![b * n, c])),
+            )?;
+            return self.proj.forward(&o);
+        }
+        let k = fwd(k_c.to_dtype(DType::F32))?;
+        let v = fwd(v_c.to_dtype(DType::F32))?;
+        let kt = fwd(k.transpose(1, 2).and_then(|t| t.contiguous()))?;
         let chunk = (SCORE_BUDGET / (g * n * 4)).clamp(1, n);
         let mut parts = Vec::with_capacity(n.div_ceil(chunk));
         let mut off = 0;

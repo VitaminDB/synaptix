@@ -389,6 +389,28 @@ impl CudaBackend {
         if idx_lo.dtype() != DType::U32 {
             return Err(SynaptixError::Unsupported("quant_gemv_indexed: idx должен быть U32"));
         }
+        // Плотные BF16/F16-эксперты (таблица `ExpertTable::build_plain`).
+        if matches!(dtype, DType::BF16 | DType::F16) {
+            if out_lo.dtype() != dtype {
+                return Err(SynaptixError::Unsupported("plain_gemv_indexed: тип выхода ≠ тип весов"));
+            }
+            let (ctx, stream) = super::ctx_stream_of(w_table, "plain_gemv_indexed")?;
+            let kern = crate::ops::moe::plain_gemv::PlainGemvKernels::for_context(&ctx)?;
+            return crate::ops::moe::plain_gemv::plain_gemv_indexed(
+                &kern,
+                &stream,
+                dtype == DType::BF16,
+                super::dptr(w_table, 0, "plain_gemv_indexed: таблица")?,
+                super::dptr(idx_st, idx_lo.byte_offset(), "plain_gemv_indexed: idx")?,
+                super::dptr(x, 0, "plain_gemv_indexed: x")?,
+                super::dptr(out_st, out_lo.byte_offset(), "plain_gemv_indexed: out")?,
+                experts as u32,
+                pairs as u32,
+                n as u32,
+                k as u32,
+                rows_per_pair,
+            );
+        }
         let bf16 = match out_lo.dtype() {
             DType::F16 => false,
             DType::BF16 => true,
@@ -605,6 +627,27 @@ impl CudaBackend {
             _ => return Err(SynaptixError::Unsupported("quant_gemv_indexed_acc: x только F16/BF16")),
         };
         let (ctx, stream) = ctx_stream_of(w_table, "quant_gemv_indexed_acc")?;
+        if matches!(dtype, DType::BF16 | DType::F16) {
+            if x.1 != dtype {
+                return Err(SynaptixError::Unsupported("plain_gemv_indexed_acc: тип активации ≠ тип весов"));
+            }
+            let kern = crate::ops::moe::plain_gemv::PlainGemvKernels::for_context(&ctx)?;
+            return crate::ops::moe::plain_gemv::plain_gemv_indexed_acc(
+                &kern,
+                &stream,
+                bf16,
+                dptr(w_table, 0, "plain_gemv_indexed_acc: таблица")?,
+                dptr(idx, 0, "plain_gemv_indexed_acc: idx")?,
+                dptr(pw, 0, "plain_gemv_indexed_acc: веса пар")?,
+                dptr(x.0, 0, "plain_gemv_indexed_acc: x")?,
+                dptr(acc, 0, "plain_gemv_indexed_acc: acc")?,
+                experts as u32,
+                pairs as u32,
+                n as u32,
+                k as u32,
+                rows_per_pair,
+            );
+        }
         let kernels = if bf16 {
             bq::BlockqGemvKernels::for_context_bf16(&ctx)?
         } else {

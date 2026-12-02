@@ -108,7 +108,9 @@ impl UnlimitedSvg {
         let max_seq = (ids.len() + cfg.max_new_tokens).min(self.config.language.max_position_embeddings);
         cfg.max_new_tokens = cfg.max_new_tokens.min(max_seq - ids.len());
         let mut kv = self.model.make_kv_cache(1, max_seq).map_err(|e| UsvgError::Forward(e.to_string()))?;
+        let t_pre = std::time::Instant::now();
         self.prefill_image(&mut kv, &ids, image)?;
+        let pre_ms = t_pre.elapsed().as_millis();
         // `SYN_USVG_GRAPH=0` — шаг декода без CUDA-графа (сверка путей).
         let graph_off = std::env::var("SYN_USVG_GRAPH").as_deref() == Ok("0");
         let run = if !graph_off && self.model.graph_decode_supported() {
@@ -116,7 +118,10 @@ impl UnlimitedSvg {
         } else {
             synaptix_llm_common::generate::generate_streaming_resume
         };
-        run(&self.model, &mut kv, &ids, &cfg, sink).map_err(|e| UsvgError::Forward(e.to_string()))
+        let (out, mut stats) = run(&self.model, &mut kv, &ids, &cfg, sink).map_err(|e| UsvgError::Forward(e.to_string()))?;
+        // Префилл картинки идёт до общего генератора — в замер входит весь.
+        stats.prefill_ms += pre_ms;
+        Ok((out, stats))
     }
 
     /// Префилл всего промпта, кроме последнего токена (его досчитывает

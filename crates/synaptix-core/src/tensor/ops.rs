@@ -3086,6 +3086,52 @@ impl Tensor {
 
     /// Top-k по строкам `[rows, cols]`: возвращает `(значения, индексы)` формы
     /// `[rows, k]`, отсортированные по убыванию.
+    /// Внимание с разложенной относительной позицией (SAM/ViTDet):
+    /// `softmax(scale·Q·Kᵀ + rel_h[q, k/s] + rel_w[q, k%s])·V` без матрицы
+    /// оценок. `self` = Q, Q/K/V — `[g, n, 64]` одного типа (BF16 на CUDA),
+    /// `rel_h`, `rel_w` — F32 `[g, n, s]`, `n = s·s`. Выход — `[g, n, 64]`.
+    pub fn attention_relpos(&self, k: &Tensor, v: &Tensor, rel_h: &Tensor, rel_w: &Tensor, scale: f32) -> Result<Self> {
+        let d = self.dims();
+        if d.len() != 3 || d[2] != 64 || k.dims() != d || v.dims() != d {
+            return Err(SynaptixError::Unsupported("attention_relpos: q/k/v [g, n, 64]"));
+        }
+        let (g, n) = (d[0], d[1]);
+        let s = rel_h.dims().last().copied().unwrap_or(0);
+        if s * s != n || rel_h.dims() != [g, n, s] || rel_w.dims() != [g, n, s] {
+            return Err(SynaptixError::Unsupported("attention_relpos: rel [g, n, s], n = s·s"));
+        }
+        if rel_h.dtype() != DType::F32 || rel_w.dtype() != DType::F32 || k.dtype() != self.dtype() || v.dtype() != self.dtype() {
+            return Err(SynaptixError::Unsupported("attention_relpos: типы"));
+        }
+        let c = |t: &Tensor| -> Result<Tensor> { if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous() } };
+        let (q, k, v, rh, rw) = (c(self)?, c(k)?, c(v)?, c(rel_h)?, c(rel_w)?);
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let layout = Layout::contiguous(Shape::new(vec![g, n, 64]), self.dtype());
+        let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(g * n * 64), self.device())?;
+        backend.attention_relpos(&q.storage, &k.storage, &v.storage, &rh.storage, &rw.storage, &mut out, self.dtype(), (g, n, s), scale, &stream)?;
+        Ok(Tensor::from_parts(Arc::new(out), layout))
+    }
+
+    /// argmax строк `[rows, cols]` → U32 `[rows]` на устройстве с правилом
+    /// жадного сэмплера (NaN пропускается, `total_cmp`, при равенстве —
+    /// больший индекс). Выход пишется в готовый `out` (U32, `rows` элементов) —
+    /// годится под захват CUDA-графа.
+    pub fn argmax_rows_into(&self, out: &mut Tensor) -> Result<()> {
+        if self.rank() != 2 {
+            return Err(SynaptixError::Unsupported("argmax_rows: ждём [rows, cols]"));
+        }
+        if out.dtype() != DType::U32 || out.numel() != self.dims()[0] || !out.is_contiguous() {
+            return Err(SynaptixError::Unsupported("argmax_rows: out U32[rows] подряд"));
+        }
+        let src = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let out_layout = out.layout.clone();
+        let st = Arc::get_mut(&mut out.storage).ok_or(SynaptixError::Unsupported("argmax_rows: out разделён"))?;
+        backend.argmax_rows((&src.storage, &src.layout), (st, &out_layout), &stream)
+    }
+
     pub fn topk_rows(&self, k: usize) -> Result<(Self, Self)> {
         if self.rank() != 2 {
             return Err(SynaptixError::Unsupported("topk_rows: ждём [rows, cols]"));

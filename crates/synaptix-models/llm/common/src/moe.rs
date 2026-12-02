@@ -1550,6 +1550,31 @@ impl MoeFfn {
         let gate_up: Vec<&QuantWeight> = all.iter().filter_map(|e| e.gate_up.quant_weight()).collect();
         let down: Vec<&QuantWeight> = all.iter().filter_map(|e| e.down.quant_weight()).collect();
         if gate_up.len() != all.len() || down.len() != all.len() {
+            // Плотные BF16/F16-эксперты: таблица адресов их матриц — шаг
+            // декода MoE тогда целиком на карте (индексный GEMV по таблице)
+            // и захватывается CUDA-графом.
+            let dense = |f: fn(&Expert) -> &QLinear| -> Option<Vec<Tensor>> {
+                all.iter()
+                    .map(|e| match f(e) {
+                        QLinear::Dense(l) => Some(l.weight()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if !self.device.is_cuda() || plain_tables_off() {
+                return;
+            }
+            let (Some(g), Some(d)) = (dense(|e| &e.gate_up), dense(|e| &e.down)) else { return };
+            let gr: Vec<&Tensor> = g.iter().collect();
+            let dr: Vec<&Tensor> = d.iter().collect();
+            if let Some(t) = ExpertTable::build_plain(&gr).zip(ExpertTable::build_plain(&dr)) {
+                self.dev_tables = Some(t);
+                self.per_expert_scale_dev = self
+                    .cfg
+                    .per_expert_scale
+                    .as_ref()
+                    .and_then(|v| Tensor::from_vec(v.clone(), vec![v.len(), 1usize], self.device).ok());
+            }
             return;
         }
         // NVFP4 по перемешанным копиям — только с FP4 MMA (Blackwell). Иначе
@@ -1736,8 +1761,18 @@ impl MoeFfn {
         }
 
         // Эксперты: два пакетных GEMV с выбором веса по device-индексу.
+        // Плотные эксперты читают активацию в своём типе (тип счёта модели).
+        let act = |t: &Tensor, plain: bool| -> Result<Tensor, ModelError> {
+            if plain {
+                if t.dtype() == self.compute { Ok(t.clone()) } else { t.to_dtype(self.compute).map_err(ferr) }
+            } else if matches!(t.dtype(), DType::F16 | DType::BF16) {
+                Ok(t.clone())
+            } else {
+                to_f16(t)
+            }
+        };
         let gu = if gate_up.is_dense() {
-            let xa = if matches!(x.dtype(), DType::F16 | DType::BF16) { x.clone() } else { to_f16(x)? };
+            let xa = act(x, gate_up.is_plain())?;
             gate_up.gemv_indexed_dense(&idx_flat, &xa, false).map_err(ferr)?
         } else {
             let (px, sx) = x.nvfp4_quantize_act().map_err(ferr)?;
@@ -1745,7 +1780,7 @@ impl MoeFfn {
         };
         let h = self.swiglu(&gu)?;
         let parts = if down.is_dense() {
-            let h = if matches!(h.dtype(), DType::F16 | DType::BF16) { h } else { to_f16(&h)? };
+            let h = act(&h, down.is_plain())?;
             down.gemv_indexed_dense(&idx_flat, &h, true).map_err(ferr)?
         } else {
             let h = if h.dtype() == DType::F16 { h } else { to_f16(&h)? };
@@ -2701,6 +2736,8 @@ impl MoeFfn {
         let Some((gate_up, down)) = &self.dev_tables else { return Ok(None) };
         if !gate_up.is_dense()
             || !down.is_dense()
+            || gate_up.is_plain()
+            || down.is_plain()
             || self.cfg.skip_below > 0.0
             || !matches!(x.dtype(), DType::F16 | DType::BF16)
             || moe_grouped_dense_off()
@@ -3951,6 +3988,12 @@ mod tests {
 /// `SYN_MOE_SEGMENTED=0` — читается один раз (проверка на каждом MoE-слое).
 /// `SYN_MOE_GROUPED_DENSE=0` — префилл портируемой таблицы прежним циклом
 /// по экспертам (A/B и отладка).
+/// `SYN_MOE_PLAIN_TABLES=0` — без таблиц плотных экспертов (прежний хост-путь декода).
+fn plain_tables_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SYN_MOE_PLAIN_TABLES").as_deref() == Ok("0"))
+}
+
 fn moe_grouped_dense_off() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SYN_MOE_GROUPED_DENSE").as_deref() == Ok("0"))

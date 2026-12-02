@@ -931,6 +931,42 @@ impl ExpertTable {
         Some(Self { w_table, s_table, n, k, count, device, dense: Some(dtype), _keep: keep })
     }
 
+    /// Таблица плотных (неквантованных) экспертов: матрицы `[N, K]` в BF16
+    /// или F16, у каждой своё хранилище со смещением 0. Индексный GEMV по
+    /// ней — `gemv_indexed_dense(_acc)` (активация того же типа, что веса);
+    /// группового GEMM у неё нет. `None` — формы/типы разные, не на карте,
+    /// `K` не кратно 8 или вес — вид со смещением.
+    pub fn build_plain(weights: &[&Tensor]) -> Option<Self> {
+        let first = weights.first()?;
+        let dtype = first.dtype();
+        if !matches!(dtype, DType::BF16 | DType::F16) || !first.device().is_cuda() || first.rank() != 2 {
+            return None;
+        }
+        let (n, k, device) = (first.dims()[0], first.dims()[1], first.device());
+        if k % 8 != 0 {
+            return None;
+        }
+        let mut w = Vec::with_capacity(weights.len());
+        let mut keep = Vec::with_capacity(weights.len());
+        for t in weights {
+            if t.dtype() != dtype || t.dims() != [n, k] || t.device() != device || !t.is_contiguous() {
+                return None;
+            }
+            let st = t.storage_arc();
+            w.push(storage_addr(&st)? as i64);
+            keep.push(st);
+        }
+        let count = weights.len();
+        let w_table = Tensor::from_vec::<_, i64>(w.clone(), vec![count], device).ok()?;
+        let s_table = Tensor::from_vec::<_, i64>(w, vec![count], device).ok()?;
+        Some(Self { w_table, s_table, n, k, count, device, dense: Some(dtype), _keep: keep })
+    }
+
+    /// Таблица плотных BF16/F16-экспертов ([`Self::build_plain`]).
+    pub fn is_plain(&self) -> bool {
+        matches!(self.dense, Some(DType::BF16 | DType::F16))
+    }
+
     /// Групповой GEMM портируемой таблицы (префилл MoE): `x` — `[R, K]`
     /// F16/BF16, строки отсортированы по экспертам, `segments` — `(эксперт,
     /// начало, конец)`. Выход `[R, N]` в dtype `x`; строки вне сегментов не
@@ -958,6 +994,9 @@ impl ExpertTable {
         let Some(dtype) = self.dense else {
             return Err(SynaptixError::Unsupported("gemm_grouped_dense: таблица NVFP4"));
         };
+        if self.is_plain() {
+            return Err(SynaptixError::Unsupported("gemm_grouped_dense: таблица плотных экспертов"));
+        }
         if !matches!(x.dtype(), DType::F16 | DType::BF16) || x.rank() != 2 || x.dims()[1] != self.k {
             return Err(SynaptixError::Unsupported("gemm_grouped_dense: активация [R, K] F16/BF16"));
         }

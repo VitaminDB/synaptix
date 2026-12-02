@@ -29,6 +29,9 @@ pub struct FlashDecodeKernels {
     pub(crate) split_f32_dev: CudaFunction,
     pub(crate) split_f16_dev: CudaFunction,
     pub(crate) split_bf16_dev: CudaFunction,
+    /// Один запрос, D ∈ {32, 64, 128, 256}: варп на ключ (`flash_decode_split_warp_*`).
+    pub(crate) split_warp_f16_dev: CudaFunction,
+    pub(crate) split_warp_bf16_dev: CudaFunction,
     pub(crate) merge_f32: CudaFunction,
     pub(crate) merge_f16: CudaFunction,
     pub(crate) merge_bf16: CudaFunction,
@@ -63,6 +66,8 @@ impl FlashDecodeKernels {
             split_f32_dev: load_fn(&module, "flash_decode_split_f32_dev")?,
             split_f16_dev: load_fn(&module, "flash_decode_split_f16_dev")?,
             split_bf16_dev: load_fn(&module, "flash_decode_split_bf16_dev")?,
+            split_warp_f16_dev: load_fn(&module, "flash_decode_split_warp_f16_dev")?,
+            split_warp_bf16_dev: load_fn(&module, "flash_decode_split_warp_bf16_dev")?,
             merge_f32: load_fn(&module, "flash_decode_merge_f32")?,
             merge_f16: load_fn(&module, "flash_decode_merge_f16")?,
             merge_bf16: load_fn(&module, "flash_decode_merge_bf16")?,
@@ -375,6 +380,8 @@ pub fn flash_decode_u8_dev(
         ));
     }
     validate(nh, nkv, d, split_k)?;
+    // Один запрос (декод) с головой 32/64/128/256: ядро «варп на ключ».
+    let warp_ok = t_q == 1 && matches!(d, 32 | 64 | 128 | 256) && warp_decode_on();
     let esz = (dtype.size_in_bits() / 8) as usize;
     let t_stride_eff = t_stride as usize;
     let q_n = (b as usize) * (nh as usize) * (t_q as usize) * (d as usize);
@@ -403,7 +410,8 @@ pub fn flash_decode_u8_dev(
     let smem = (2 * d + 128) * 4;
     let split_cfg = LaunchConfig {
         grid_dim: (rows, split_k, 1),
-        block_dim: (BLOCK, 1, 1),
+        // «Варп на ключ» — 8 варпов на часть (FDW_MAX_WARPS).
+        block_dim: (if warp_ok { 256 } else { BLOCK }, 1, 1),
         shared_mem_bytes: smem,
     };
     let merge_cfg = LaunchConfig {
@@ -480,9 +488,17 @@ pub fn flash_decode_u8_dev(
 
     match dtype {
         DType::F32 => run!(f32, &kernels.split_f32_dev, &kernels.merge_f32),
+        DType::F16 if warp_ok => run!(f16, &kernels.split_warp_f16_dev, &kernels.merge_f16),
+        DType::BF16 if warp_ok => run!(bf16, &kernels.split_warp_bf16_dev, &kernels.merge_bf16),
         DType::F16 => run!(f16, &kernels.split_f16_dev, &kernels.merge_f16),
         DType::BF16 => run!(bf16, &kernels.split_bf16_dev, &kernels.merge_bf16),
         _ => return Err(SynaptixError::Unsupported("flash_decode_u8_dev: dtype")),
     }
     Ok(())
+}
+
+/// `SYN_FLASH_DECODE_WARP=0` — прежнее ядро разбиения (сверка).
+pub(crate) fn warp_decode_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SYN_FLASH_DECODE_WARP").as_deref() != Ok("0"))
 }

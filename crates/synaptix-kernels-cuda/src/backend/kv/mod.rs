@@ -356,7 +356,11 @@ impl CudaBackend {
         let rows = (b * nh * t_q) as u32;
         let split_k = {
             let occ = (128 / rows.max(1)).max(1);
-            let long = t_stride.div_ceil(2048);
+            // Ядро «варп на ключ» (один запрос, голова ≤ 256): короткие части
+            // по ёмкости кэша — пустые выходят сразу, занятые грузят карту.
+            let warp = t_q == 1 && matches!(d, 32 | 64 | 128 | 256) && crate::ops::attention::decode::dense::dense::warp_decode_on();
+            let chunk = if warp { 512 } else { 2048 };
+            let long = t_stride.div_ceil(chunk);
             occ.max(long).clamp(1, 32)
         };
         let ctx = q_st

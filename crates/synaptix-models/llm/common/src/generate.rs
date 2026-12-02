@@ -565,10 +565,22 @@ pub fn generate_graph_streaming_resume(
     // уходят уже device-резидентные позиция и длина кольца.
     let start0 = model.ring_prepare_decode(kv, prompt_len)?;
     let key = model.graph_weights_key();
+    // Жадный выбор без штрафов и грамматики: argmax считает карта внутри
+    // графа, хост читает 4 байта вместо всей строки логитов (приведение к
+    // F32, копия ~0,5 МБ и проход по словарю на CPU стоили до полумиллисекунды
+    // на токен). Правило то же, что у `GreedySampler`.
+    let mut tok_dev = if greedy_on_device(cfg) { Tensor::zeros(vec![1usize], DType::U32, device).ok() } else { None };
+    let argmax_into = |logits: &Tensor, out: &mut Tensor| -> Result<(), ModelError> {
+        logits
+            .reshape(vec![1usize, logits.numel()])
+            .and_then(|l| l.argmax_rows_into(out))
+            .map_err(|e| ModelError::Forward(format!("argmax на карте: {e}")))
+    };
     // Граф прошлого хода над этим же кэшем и теми же весами — только реплей:
     // прогрев и захват стоят 0.1–0.4 с на ход, на коротких ответах агента
-    // дороже самого декода.
-    let (graph, mut state) = match kv.decode_graph.take_valid(key) {
+    // дороже самого декода. С argmax на карте граф свой — кэш не берём.
+    let cached = if tok_dev.is_some() { None } else { kv.decode_graph.take_valid(key) };
+    let (graph, mut state) = match cached {
         Some(c) => {
             let mut state = c.state;
             state.update_ring(tok0, prompt_len as u32, start0 as u32)?;
@@ -583,16 +595,27 @@ pub fn generate_graph_streaming_resume(
         None => {
             let mut state = model.make_decode_state()?;
             state.update_ring(tok0, prompt_len as u32, start0 as u32)?;
+            // Argmax на карте — только если backend его умеет (проба до захвата).
+            if let Some(t) = tok_dev.as_mut() {
+                if argmax_into(&state.logits, t).is_err() {
+                    tok_dev = None;
+                }
+            }
             // Прогрев (3 прогона) и захват идемпотентны: все пишут слот L тем же tok0.
             let mut capturer = GraphCapturer::new(3);
             let graph = {
                 let state_ref = &mut state;
                 let kv_ref = &mut *kv;
+                let tok_ref = &mut tok_dev;
                 no_grad(|| {
                     capturer.capture_with(&stream, |_s| {
                         model
                             .forward_decode_dev(state_ref, kv_ref)
-                            .map_err(|e| InferError::Other(e.to_string()))
+                            .map_err(|e| InferError::Other(e.to_string()))?;
+                        if let Some(t) = tok_ref.as_mut() {
+                            argmax_into(&state_ref.logits, t).map_err(|e| InferError::Other(e.to_string()))?;
+                        }
+                        Ok(())
                     })
                 })
             }
@@ -602,7 +625,25 @@ pub fn generate_graph_streaming_resume(
         }
     };
 
-    let tok1 = sampler.sample(&state.logits)?;
+    let next = |state: &DecodeState, sampler: &mut TokenSampler| -> Result<u32, ModelError> {
+        match &tok_dev {
+            Some(t) => {
+                let v = t
+                    .to_device(Device::Cpu)
+                    .and_then(|h| h.to_vec1::<u32>())
+                    .map_err(|e| ModelError::Forward(format!("argmax на карте: {e}")))?;
+                match v.first().copied() {
+                    Some(tok) if tok != u32::MAX => {
+                        sampler.commit(tok);
+                        Ok(tok)
+                    }
+                    _ => sampler.sample(&state.logits),
+                }
+            }
+            None => sampler.sample(&state.logits),
+        }
+    };
+    let tok1 = next(&state, &mut sampler)?;
     out.push(tok1);
     cancelled = !sink.on_token(tok1);
     while !cancelled && out.len() < cfg.max_new_tokens {
@@ -624,12 +665,14 @@ pub fn generate_graph_streaming_resume(
         stream
             .synchronize()
             .map_err(|e| ModelError::Forward(format!("sync post-launch: {e:?}")))?;
-        let tok = sampler.sample(&state.logits)?;
+        let tok = next(&state, &mut sampler)?;
         out.push(tok);
         cancelled = !sink.on_token(tok);
     }
     let stats = finish(&out, kv, dec_t0.elapsed().as_millis());
-    kv.decode_graph.put(crate::model::CachedDecodeGraph { graph, state, weights_key: key });
+    if tok_dev.is_none() {
+        kv.decode_graph.put(crate::model::CachedDecodeGraph { graph, state, weights_key: key });
+    }
     Ok((out, stats))
 }
 
@@ -643,6 +686,18 @@ pub fn generate_graph_streaming(
     let kv_max = cfg.max_seq.unwrap_or(prompt_ids.len() + cfg.max_new_tokens);
     let mut kv = model.make_kv_cache(1, kv_max)?;
     generate_graph_streaming_resume(model, &mut kv, prompt_ids, cfg, sink)
+}
+
+/// Жадный выбор, который можно отдать карте: температура 0, без штрафов и
+/// грамматики. `SYN_DEVICE_ARGMAX=0` — прежний выбор на хосте.
+fn greedy_on_device(cfg: &GenerationConfig) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("SYN_DEVICE_ARGMAX").as_deref() == Ok("0"));
+    !off && cfg.temperature <= 0.0
+        && cfg.repetition_penalty == 1.0
+        && cfg.presence_penalty == 0.0
+        && cfg.frequency_penalty == 0.0
+        && cfg.constraint.is_none()
 }
 
 fn build_logit_pipeline(cfg: &GenerationConfig) -> LogitPipeline {

@@ -680,6 +680,58 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.weighted_rows_sum_impl(parts, w, out, t, kk, h, _stream)
     }
+    fn attention_relpos(
+        &self,
+        q: &Storage,
+        k: &Storage,
+        v: &Storage,
+        rel_h: &Storage,
+        rel_w: &Storage,
+        out: &mut Storage,
+        dtype: DType,
+        gns: (usize, usize, usize),
+        scale: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        if dtype != DType::BF16 {
+            return Err(SynaptixError::Unsupported("attention_relpos: только BF16"));
+        }
+        let (ctx, stream) = ctx_stream_of(q, "attention_relpos")?;
+        let kern = crate::ops::attention::relpos::AttnRelposKernels::for_context(&ctx)?;
+        crate::ops::attention::relpos::attn_relpos_bf16(
+            &kern,
+            &stream,
+            dptr(q, 0, "attention_relpos: q")?,
+            dptr(k, 0, "attention_relpos: k")?,
+            dptr(v, 0, "attention_relpos: v")?,
+            dptr(rel_h, 0, "attention_relpos: rel_h")?,
+            dptr(rel_w, 0, "attention_relpos: rel_w")?,
+            dptr(out, 0, "attention_relpos: out")?,
+            gns.0 as u32,
+            gns.1 as u32,
+            gns.2 as u32,
+            scale,
+        )
+    }
+    fn argmax_rows(&self, src: (&Storage, &Layout), out: (&mut Storage, &Layout), _stream: &Stream) -> Result<()> {
+        let (st, lo) = src;
+        if lo.dims().len() != 2 || !lo.is_contiguous() {
+            return Err(SynaptixError::Unsupported("argmax_rows: ждём contiguous [rows, cols]"));
+        }
+        let (rows, cols) = (lo.dims()[0], lo.dims()[1]);
+        let esz = lo.dtype().size_in_bits() / 8;
+        let (ctx, stream) = ctx_stream_of(st, "argmax_rows")?;
+        let k = crate::ops::reduction::argmax::ArgmaxRowsKernels::for_context(&ctx)?;
+        crate::ops::reduction::argmax::argmax_rows(
+            &k,
+            &stream,
+            lo.dtype(),
+            dptr(st, lo.offset() * esz, "argmax_rows: src")?,
+            dptr(out.0, out.1.byte_offset(), "argmax_rows: out")?,
+            rows as u32,
+            cols as u32,
+        )
+    }
     fn topk_rows(
         &self,
         scores: (&Storage, &Layout),
