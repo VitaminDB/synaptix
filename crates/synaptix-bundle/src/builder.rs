@@ -398,17 +398,36 @@ impl BundleBuilder {
         Ok(self)
     }
 
-    /// Serialise the bundle to `out`. Writes via `out.tmp` then atomically renames.
+    /// Serialise the bundle to `out`. Writes via a unique `out.syn.<pid>-<n>.tmp`
+    /// then atomically renames.
     ///
     /// При установленных `with_progress` / `with_delete_sources_after_pack`
     /// эмитит события и удаляет исходные файлы после успешной записи каждого
     /// чанка. Удаление выполняется **до** финального rename — если процесс
-    /// упадёт между удалением исходников и rename, в `out.syn.tmp` уже лежит
+    /// упадёт между удалением исходников и rename, в `out.syn.<pid>-<n>.tmp` уже лежит
     /// валидный bundle, но `out` ещё не создан; пользователь должен будет
-    /// сам переименовать `out.syn.tmp` → `out`.
+    /// сам переименовать этот tmp → `out`.
     pub fn write(mut self, out: impl AsRef<Path>) -> Result<()> {
         let out = out.as_ref();
-        let tmp = out.with_extension("syn.tmp");
+        // Уникальное имя: два одновременных `write` в один `out` (автосохранение
+        // и явное сохранение) не должны писать в общий tmp и перемешивать байты.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = out.with_extension(format!("syn.{}-{seq}.tmp", std::process::id()));
+        // При ошибке убрать недописанный tmp (кроме режима удаления исходников:
+        // там tmp может оказаться единственной копией данных).
+        struct TmpGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for TmpGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut guard = TmpGuard { path: tmp.clone(), armed: !self.delete_sources };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -687,6 +706,7 @@ impl BundleBuilder {
         drop(f);
 
         std::fs::rename(&tmp, out)?;
+        guard.armed = false;
         if let Some(dir) = out.parent() {
             if let Ok(d) = File::open(dir) {
                 let _ = d.sync_all();
@@ -1404,5 +1424,41 @@ mod expert_stack_tests {
         assert_eq!(ds, vec![e, h, i]);
         assert_eq!(dv[(2 * h + 3) * i + 1], val(2, 2, 3, 1));
         assert_eq!(read("mtp.fc.weight").1, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+}
+
+#[cfg(test)]
+mod concurrent_write_tests {
+    use super::*;
+
+    /// Параллельные записи одного файла не портят его и не оставляют tmp.
+    #[test]
+    fn parallel_writes_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("p.syn");
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let out = out.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let body = vec![(t * 31 + i) as u8; 64 * 1024 + t * 997];
+                        BundleBuilder::new("p", "1")
+                            .purpose("test")
+                            .add_file_bytes("doc.json", body, crate::FileTag::Doc)
+                            .unwrap()
+                            .write(&out)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let b = crate::Bundle::open(&out).unwrap();
+        let data = b.read_file("doc.json").unwrap();
+        assert!(data.iter().all(|&x| x == data[0]), "содержимое перемешано");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "остались временные файлы: {left:?}");
     }
 }
