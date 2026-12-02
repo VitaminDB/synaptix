@@ -43,6 +43,30 @@ extern "C" __global__ void NAME(                                                
         v0 *= signs[col_base + t];                                                              \
         v1 *= signs[col_base + t + half_b];                                                     \
     }                                                                                           \
+    if (block_size == 1024) {                                                                   \
+        const int warp = t >> 5;                                                                \
+        const int lane = t & 31;                                                                \
+        v0 = warp_fwht32(v0, lane);                                                             \
+        v1 = warp_fwht32(v1, lane);                                                             \
+        smem[lane * 33 + warp] = v0;                                                            \
+        smem[lane * 33 + warp + 16] = v1;                                                       \
+        __syncthreads();                                                                        \
+        float u0 = warp_fwht32(smem[warp * 33 + lane], lane);                                   \
+        float u1 = warp_fwht32(smem[(warp + 16) * 33 + lane], lane);                            \
+        smem[warp * 33 + lane] = u0;                                                            \
+        smem[(warp + 16) * 33 + lane] = u1;                                                     \
+        __syncthreads();                                                                        \
+        const float inv_sqrt = 0.03125f;                                                        \
+        float o0 = smem[lane * 33 + warp] * inv_sqrt;                                           \
+        float o1 = smem[lane * 33 + warp + 16] * inv_sqrt;                                      \
+        if (signs != nullptr && inverse) {                                                      \
+            o0 *= signs[col_base + t];                                                          \
+            o1 *= signs[col_base + t + half_b];                                                 \
+        }                                                                                       \
+        STORE(out, row_base + t, o0);                                                           \
+        STORE(out, row_base + t + half_b, o1);                                                  \
+        return;                                                                                 \
+    }                                                                                           \
     if (block_size >= 64) {                                                                     \
         int lane = t & 31;                                                                      \
         v0 = warp_fwht32(v0, lane);                                                             \

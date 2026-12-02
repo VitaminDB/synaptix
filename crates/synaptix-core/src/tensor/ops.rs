@@ -496,6 +496,43 @@ pub(crate) fn run_linear_quant_bias(x: &Tensor, w: &QuantWeight, bias: Option<&T
     }
 }
 
+pub(crate) fn run_linear_quant_swiglu(x: &Tensor, w_gate: &QuantWeight, w_up: &QuantWeight) -> Result<Tensor> {
+    if x.device() != w_gate.device() || x.device() != w_up.device() {
+        return Err(SynaptixError::device_mismatch(x.device(), w_gate.device()));
+    }
+    if !matches!(x.dtype(), DType::F16 | DType::BF16) {
+        return Err(SynaptixError::Unsupported("linear_quant_swiglu: x must be F16 or BF16"));
+    }
+    let x_dims = x.dims();
+    if x_dims.len() < 2 {
+        return Err(SynaptixError::RankMismatch { expected: 2, got: x_dims.len() });
+    }
+    let k = x_dims[x_dims.len() - 1];
+    if k != w_gate.k() || k != w_up.k() || w_gate.n() != w_up.n() {
+        return Err(SynaptixError::ShapeMismatch {
+            expected: vec![w_gate.n(), k],
+            got: vec![w_up.n(), w_up.k()],
+        });
+    }
+    let mut out_dims = x_dims.to_vec();
+    let last = out_dims.len() - 1;
+    out_dims[last] = w_gate.n();
+    let x_contig = x.contiguous_view()?;
+    let backend = registry::backend_for(x.device())?;
+    let out_layout = Layout::contiguous(Shape::new(out_dims), x.dtype());
+    let out_bytes = x.dtype().bytes_for_numel(out_layout.numel());
+    let mut storage = backend.alloc_uninit(out_bytes, x.device())?;
+    let stream = Stream::default_for(x.device())?;
+    backend.linear_quant_swiglu(
+        (&x_contig.storage, &x_contig.layout),
+        w_gate,
+        w_up,
+        (&mut storage, &out_layout),
+        &stream,
+    )?;
+    Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+}
+
 /// Квантует плотный вес `w[N,K]` (F16) в [`QuantWeight`] NVFP4 на загрузке
 /// (one-time). Backend выделяет packed/scales и заполняет их; здесь — обёртка
 /// в `QuantWeight`. K должно быть кратно 64, N — 16 (требование GEMM-ядер).

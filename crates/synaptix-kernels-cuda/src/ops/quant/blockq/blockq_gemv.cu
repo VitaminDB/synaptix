@@ -591,6 +591,160 @@ PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m6, 6)
 PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m7, 7)
 PTQ1_DP4A_ENTRY(gemv_ptq1_0_dp4a_m8, 8)
 
+__device__ __forceinline__ float ptq_dp4a_block_m1_smem(
+    const uint8_t *__restrict__ blk,
+    const int *__restrict__ s_q8,
+    unsigned nblk,
+    unsigned b
+) {
+    const uint32_t *u = reinterpret_cast<const uint32_t *>(blk);
+    const uint32_t qs0 = __ldg(u + 0);
+    const uint32_t qs1 = __ldg(u + 1);
+    const uint32_t qs2 = __ldg(u + 2);
+    const uint32_t qs3 = __ldg(u + 3);
+    const uint32_t qs4 = __ldg(u + 4);
+    const uint32_t qs5 = __ldg(u + 5);
+    const uint32_t tail = __ldg(u + 6);
+    const float d_w = __half2float(__ushort_as_half((uint16_t)(tail >> 16)));
+
+    int sumi0 = 0, sumi1 = 0, sumi2 = 0, sumi3 = 0;
+
+    const uint32_t g16[4] = {qs0, qs1, qs2, qs3};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t v_lo = __byte_perm(g16[g], 0u, 0x4140u);
+        uint32_t v_hi = __byte_perm(g16[g], 0u, 0x4342u);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            uint32_t w_lo = v_lo * 3u;
+            uint32_t w_hi = v_hi * 3u;
+            v_lo = w_lo & 0x00FF00FFu;
+            v_hi = w_hi & 0x00FF00FFu;
+            int q = (int)__byte_perm(w_lo, w_hi, 0x7531u);
+            const int e = t * 16 + 4 * g;
+            const int xv = s_q8[(e >> 2) * nblk + b];
+            const int sb = e >> 5;
+            if (sb == 0) sumi0 = __dp4a(q, xv, sumi0);
+            else if (sb == 1) sumi1 = __dp4a(q, xv, sumi1);
+            else sumi2 = __dp4a(q, xv, sumi2);
+        }
+    }
+
+    const uint32_t g8[2] = {qs4, qs5};
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t v_lo = __byte_perm(g8[g], 0u, 0x4140u);
+        uint32_t v_hi = __byte_perm(g8[g], 0u, 0x4342u);
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            uint32_t w_lo = v_lo * 3u;
+            uint32_t w_hi = v_hi * 3u;
+            v_lo = w_lo & 0x00FF00FFu;
+            v_hi = w_hi & 0x00FF00FFu;
+            int q = (int)__byte_perm(w_lo, w_hi, 0x7531u);
+            const int e = 80 + t * 8 + 4 * g;
+            const int xv = s_q8[(e >> 2) * nblk + b];
+            if ((e >> 5) == 2) sumi2 = __dp4a(q, xv, sumi2);
+            else sumi3 = __dp4a(q, xv, sumi3);
+        }
+    }
+
+    uint32_t vh = (tail & 0xFFu) | ((tail & 0xFF00u) << 8);
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        uint32_t w0 = vh * 3u;
+        vh = w0 & 0x00FF00FFu;
+        uint32_t w1 = vh * 3u;
+        vh = w1 & 0x00FF00FFu;
+        int q = (int)__byte_perm(w0, w1, 0x7531u);
+        const int xv = s_q8[(30 + t) * nblk + b];
+        sumi3 = __dp4a(q, xv, sumi3);
+    }
+
+    const float *sf = reinterpret_cast<const float *>(s_q8);
+    float s = fmaf(sf[32 * nblk + b], (float)sumi0, -sf[36 * nblk + b]);
+    s += fmaf(sf[33 * nblk + b], (float)sumi1, -sf[37 * nblk + b]);
+    s += fmaf(sf[34 * nblk + b], (float)sumi2, -sf[38 * nblk + b]);
+    s += fmaf(sf[35 * nblk + b], (float)sumi3, -sf[39 * nblk + b]);
+    return d_w * s;
+}
+
+extern "C" __global__ void gemv_ptq1_0_dp4a_m1_smem(
+    const uint8_t *__restrict__ w,
+    const int *__restrict__ q8_i,
+    act_t *__restrict__ out,
+    unsigned N,
+    unsigned K,
+    unsigned row_bytes,
+    unsigned lpr
+) {
+    extern __shared__ int s_q8[];
+    const unsigned nblk = K >> 7;
+    const unsigned q8_ints = nblk * 40;
+    for (unsigned i = threadIdx.x; i < q8_ints; i += GEMV_WARPS * 32) {
+        s_q8[i] = __ldg(q8_i + i);
+    }
+    __syncthreads();
+
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    const unsigned sub = threadIdx.x & (lpr - 1);
+    float acc = 0.f;
+    if (row_ok) {
+        const uint8_t *wrow = w + (size_t)row * row_bytes;
+        for (unsigned b = sub; b < nblk; b += lpr) {
+            acc += ptq_dp4a_block_m1_smem(wrow + (size_t)b * 28, s_q8, nblk, b);
+        }
+    }
+    for (unsigned o = lpr >> 1; o > 0; o >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, o, lpr);
+    }
+    if (row_ok && sub == 0) {
+        out[row] = to_act(acc);
+    }
+}
+
+extern "C" __global__ void gemv_ptq1_0_dp4a_m1_swiglu(
+    const uint8_t *__restrict__ wg,
+    const uint8_t *__restrict__ wu,
+    const int *__restrict__ q8_i,
+    act_t *__restrict__ out,
+    unsigned N,
+    unsigned K,
+    unsigned row_bytes,
+    unsigned lpr
+) {
+    extern __shared__ int s_q8[];
+    const unsigned nblk = K >> 7;
+    const unsigned q8_ints = nblk * 40;
+    for (unsigned i = threadIdx.x; i < q8_ints; i += GEMV_WARPS * 32) {
+        s_q8[i] = __ldg(q8_i + i);
+    }
+    __syncthreads();
+
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    const unsigned sub = threadIdx.x & (lpr - 1);
+    float acc_g = 0.f;
+    float acc_u = 0.f;
+    if (row_ok) {
+        const uint8_t *wgr = wg + (size_t)row * row_bytes;
+        const uint8_t *wur = wu + (size_t)row * row_bytes;
+        for (unsigned b = sub; b < nblk; b += lpr) {
+            acc_g += ptq_dp4a_block_m1_smem(wgr + (size_t)b * 28, s_q8, nblk, b);
+            acc_u += ptq_dp4a_block_m1_smem(wur + (size_t)b * 28, s_q8, nblk, b);
+        }
+    }
+    for (unsigned o = lpr >> 1; o > 0; o >>= 1) {
+        acc_g += __shfl_down_sync(0xffffffffu, acc_g, o, lpr);
+        acc_u += __shfl_down_sync(0xffffffffu, acc_u, o, lpr);
+    }
+    if (row_ok && sub == 0) {
+        float silu_g = acc_g / (1.f + __expf(-acc_g));
+        out[row] = to_act(silu_g * acc_u);
+    }
+}
+
 GEMV_BLOB(gemv_ptq1_0, deq_ptq1_0, 28, 4)
 
 GEMV_SYN(gemv_nvfp4_syn, deq_nvfp4_syn)

@@ -3926,7 +3926,7 @@ impl DecoderModel {
     /// внимание — с квантованными проекциями одного формата (полное внимание
     /// идёт прежним device-путём, слитыми остаются хвост и MoE).
     fn fused_hybrid_ok(&self, blk: &Block) -> bool {
-        if self.dtype != DType::F16 || fused_decode_disabled() || !self.native_fp4() {
+        if self.dtype != DType::F16 || !self.native_fp4() {
             return false;
         }
         if blk.post_attn_norm.is_some() || blk.post_mlp_norm.is_some() || blk.ple.is_some() || blk.layer_scalar.is_some_and(|a| a != 1.0) {
@@ -4178,9 +4178,6 @@ impl DecoderModel {
         if !self.native_fp4() {
             return false;
         }
-        if fused_decode_disabled() {
-            return false;
-        }
         let Mixer::Full(fa) = &blk.mixer else { return false };
         let fmt = fa.q_proj.quant_dtype();
         if !matches!(fmt, Some(DType::MXFP8) | Some(DType::NVFP4)) {
@@ -4227,7 +4224,7 @@ impl DecoderModel {
     /// GEMV — портируемые (любой квант-формат весов): групповой q|k|v и
     /// gate|up, индексные эксперты с f32-суммой.
     fn fused_block_dense_ok(&self, blk: &Block) -> bool {
-        if self.dtype != DType::BF16 || fused_decode_disabled() || self.native_fp4() {
+        if self.dtype != DType::BF16 || self.native_fp4() {
             return false;
         }
         let Mixer::Full(fa) = &blk.mixer else { return false };
@@ -4632,11 +4629,41 @@ impl Mlp {
         if calib {
             self.calib_record_input(h)?;
         }
-        // gate и up берут один и тот же `h`: prequant из эпилога нормы или общий Адамар 1×.
-        let act = pq.cloned().or_else(|| quant_act_shared(h, self.gate_proj.quant_dtype()));
-        let hdmd = hadamard_act_shared(h, &self.gate_proj);
-        let gate = proj_shared_hdmd(&self.gate_proj, h, &act, hdmd.as_ref(), dev, "mlp_gate")?;
-        let up = proj_shared_hdmd(&self.up_proj, h, &act, hdmd.as_ref(), dev, "mlp_up")?;
+        let k = *h.dims().last().unwrap_or(&0);
+        let m = if k > 0 { h.numel() / k } else { 0 };
+        let both_ptq_hdmd = self.gate_proj.hadamard_spec().is_some()
+            && self.up_proj.hadamard_spec().is_some()
+            && self.gate_proj.quant_dtype() == Some(DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0))
+            && self.up_proj.quant_dtype() == Some(DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0))
+            && !self.gate_proj.has_lora()
+            && !self.up_proj.has_lora();
+        if m == 1 && self.activation == Activation::Silu && both_ptq_hdmd {
+            if let (Some(xh), Some(wg), Some(wu)) = (
+                hadamard_act_shared(h, &self.gate_proj),
+                self.gate_proj.quant_weight(),
+                self.up_proj.quant_weight(),
+            ) {
+                if let Ok(gated) = prof(dev, "mlp_swiglu", || xh.linear_quant_swiglu(wg, wu)) {
+                    if calib {
+                        let ferr = |e: SynaptixError| ModelError::Forward(format!("calib mlp: {e}"));
+                        synaptix_core::quant::calib::record(&format!("{}.down_proj.weight", self.calib_prefix), &gated).map_err(ferr)?;
+                    }
+                    return prof(dev, "mlp_down", || self.down_proj.forward(&gated));
+                }
+            }
+        }
+        let (gate, up) = if m > 8 && both_ptq_hdmd {
+            let mut projs = prof(dev, "mlp_gate_up", || QLinear::forward_many(h, &[&self.gate_proj, &self.up_proj]))?;
+            let up = projs.pop().unwrap();
+            let gate = projs.pop().unwrap();
+            (gate, up)
+        } else {
+            let act = pq.cloned().or_else(|| quant_act_shared(h, self.gate_proj.quant_dtype()));
+            let hdmd = hadamard_act_shared(h, &self.gate_proj);
+            let gate = proj_shared_hdmd(&self.gate_proj, h, &act, hdmd.as_ref(), dev, "mlp_gate")?;
+            let up = proj_shared_hdmd(&self.up_proj, h, &act, hdmd.as_ref(), dev, "mlp_up")?;
+            (gate, up)
+        };
         let gated = prof(dev, "mlp_act", || match self.activation {
             Activation::Silu => match gate.silu_and_mul(&up) {
                 Ok(g) => Ok(g),
@@ -5458,7 +5485,11 @@ impl LinearAttn {
         if dbg { record_layer_norm(1002, "core", &core_t.reshape(vec![1, s, self.value_dim]).coerr()?, s, 0); }
         let z = self.in_proj_z.forward(h)?.reshape(vec![1, s, h_v, dv]).coerr()?;
         let normed = rms_norm(&core_t, &self.norm_weight, self.rms_eps).coerr()?;
-        let normed = normed.mul(&z.silu().coerr()?).coerr()?;
+        let normed = match z.silu_and_mul(&normed) {
+            Ok(g) => g,
+            Err(SynaptixError::Unsupported(_)) => normed.mul(&z.silu().coerr()?).coerr()?,
+            Err(e) => return Err(ModelError::Forward(e.to_string())),
+        };
         let normed = normed.reshape(vec![1, s, self.value_dim]).coerr()?;
         self.out_proj.forward(&normed)
     }
@@ -5483,7 +5514,25 @@ impl LinearAttn {
         compute: DType,
     ) -> Result<Tensor, ModelError> {
         const CS: usize = 64;
-        let qkv = prof(device, "la_inproj", || self.in_proj_qkv.forward(h))?;
+        let hdmd = hadamard_act_shared(h, &self.in_proj_qkv);
+        let ptq_preq = if s > 8
+            && self.in_proj_qkv.quant_dtype() == Some(DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0))
+            && self.in_proj_z.quant_dtype() == Some(DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0))
+            && !self.in_proj_qkv.has_lora()
+            && !self.in_proj_z.has_lora()
+        {
+            hdmd.as_ref().and_then(|xh| xh.mxfp8_quantize_act().ok())
+        } else {
+            None
+        };
+        let qkv = if let Some((p, sc)) = &ptq_preq {
+            prof(device, "la_inproj", || {
+                let y = self.in_proj_qkv.forward_prequant(p, sc, s, h.dtype())?;
+                y.reshape(vec![1, s, self.conv_dim]).coerr()
+            })?
+        } else {
+            proj_shared_hdmd(&self.in_proj_qkv, h, &None, hdmd.as_ref(), device, "la_inproj")?
+        };
         let a = prof(device, "la_in_a", || self.in_proj_a.forward(h))?;
         let b = prof(device, "la_in_b", || self.in_proj_b.forward(h))?;
         let conv_w = self.conv_w_dev.as_ref().ok_or_else(|| missing("conv_w_dev"))?;
@@ -5549,9 +5598,21 @@ impl LinearAttn {
             .coerr()?
             .to_dtype(compute)
             .coerr()?;
-        let z = self.in_proj_z.forward(h)?.reshape(vec![1, s, h_v, dv]).coerr()?;
+        let z = if let Some((p, sc)) = &ptq_preq {
+            prof(device, "la_in_z", || {
+                let y = self.in_proj_z.forward_prequant(p, sc, s, h.dtype())?;
+                y.reshape(vec![1, s, h_v, dv]).coerr()
+            })?
+        } else {
+            proj_shared_hdmd(&self.in_proj_z, h, &None, hdmd.as_ref(), device, "la_in_z")?
+                .reshape(vec![1, s, h_v, dv]).coerr()?
+        };
         let normed = rms_norm(&core_t, &self.norm_weight, self.rms_eps).coerr()?;
-        let normed = normed.mul(&z.silu().coerr()?).coerr()?;
+        let normed = match z.silu_and_mul(&normed) {
+            Ok(g) => g,
+            Err(SynaptixError::Unsupported(_)) => normed.mul(&z.silu().coerr()?).coerr()?,
+            Err(e) => return Err(ModelError::Forward(e.to_string())),
+        };
         let normed = normed.reshape(vec![1, s, self.value_dim]).coerr()?;
         self.out_proj.forward(&normed)
         })
@@ -5680,15 +5741,6 @@ impl LinearAttn {
         cache: &mut LayerCache,
         s: usize,
     ) -> Result<Tensor, ModelError> {
-        if s > 1 && !small_batch_on() {
-            let mut parts = Vec::with_capacity(s);
-            for t in 0..s {
-                let ht = h.narrow(1, t, 1).coerr()?.contiguous().coerr()?;
-                parts.push(self.forward_decode_dev(&ht, cache)?);
-            }
-            let refs: Vec<&Tensor> = parts.iter().collect();
-            return Tensor::cat(&refs, 1).coerr();
-        }
         let state = match cache {
             LayerCache::Linear(st) => st,
             LayerCache::Full(_) | LayerCache::Conv(_) => return Err(ModelError::Shape("linear layer got full cache".into())),
@@ -5740,27 +5792,10 @@ impl LinearAttn {
 
 const SMALL_CHUNK_DEV: usize = 8;
 
-/// Батчевые проекции в small-s пути linear-attn (см.
-/// `forward_small_batch_dev`). Дефолт ВКЛ; SYN_LA_SMALLBATCH=0 — старый
-/// потокенный цикл (для A/B-сравнений нумерики/скорости).
-fn small_batch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SYN_LA_SMALLBATCH").as_deref() != Ok("0"))
-}
-
-/// Слитый device-путь декода можно выключить (`SYN_FUSED_DECODE=0`) — для
-/// A/B-сравнений с прежней цепочкой ядер.
-/// Вход внимания слитого слоя: квант-пара (натив, FP4/MXFP8 MMA) или
-/// bf16-строка (портируемый путь).
 #[derive(Clone, Copy)]
 enum FusedIn<'a> {
     Pair(&'a (Tensor, Tensor)),
     Dense(&'a Tensor),
-}
-
-fn fused_decode_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("SYN_FUSED_DECODE").as_deref() == Ok("0"))
 }
 
 fn missing(what: &str) -> ModelError {

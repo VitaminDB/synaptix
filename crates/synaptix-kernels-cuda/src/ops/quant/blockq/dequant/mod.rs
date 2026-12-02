@@ -11,8 +11,8 @@ use crate::runtime::compile::{compile_module_with_opts, load_fn};
 pub struct BlockqDequantKernels {
     _module: Arc<CudaModule>,
     fns: HashMap<&'static str, CudaFunction>,
-
     gather_fns: HashMap<&'static str, CudaFunction>,
+    ptq1_0_mxfp8: CudaFunction,
 }
 
 static CACHE: OnceLock<Mutex<Vec<(usize, Arc<BlockqDequantKernels>)>>> = OnceLock::new();
@@ -136,7 +136,8 @@ impl BlockqDequantKernels {
                 gather_fns.insert(*suf, load_fn(&module, &format!("deqg_{suf}"))?);
             }
         }
-        let new = Arc::new(Self { _module: module, fns, gather_fns });
+        let ptq1_0_mxfp8 = load_fn(&module, "deq_ptq1_0_mxfp8")?;
+        let new = Arc::new(Self { _module: module, fns, gather_fns, ptq1_0_mxfp8 });
         cache.lock().unwrap().push((key, new.clone()));
         Ok(new)
     }
@@ -272,6 +273,32 @@ pub fn blockq_dequant_band_syn(
     unsafe {
         bld.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 })
             .map_err(|e| SynaptixError::Cuda(format!("launch blockq_dequant_band {dtype:?}: {e:?}")))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn blockq_dequant_ptq1_0_mxfp8(
+    kernels: &BlockqDequantKernels,
+    stream: &Arc<CudaStream>,
+    src: &CudaView<'_, u8>,
+    out_fp8: &mut CudaViewMut<'_, u8>,
+    out_scales: &mut CudaViewMut<'_, u8>,
+    rows: u32,
+    k: u32,
+) -> Result<()> {
+    if k % 128 != 0 {
+        return Err(SynaptixError::Unsupported("deq_ptq1_0_mxfp8: K must be multiple of 128"));
+    }
+    let rb = row_bytes(DType::Ggml(GgmlType::Ptq1_0), k as usize)? as u32;
+    let total = rows * (k / 128);
+    let block = 256u32;
+    let grid = total.div_ceil(block).max(1);
+    let mut bld = stream.launch_builder(&kernels.ptq1_0_mxfp8);
+    bld.arg(src).arg(&mut *out_fp8).arg(&mut *out_scales).arg(&rows).arg(&k).arg(&rb);
+    unsafe {
+        bld.launch(LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 })
+            .map_err(|e| SynaptixError::Cuda(format!("launch deq_ptq1_0_mxfp8: {e:?}")))?;
     }
     Ok(())
 }

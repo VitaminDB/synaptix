@@ -614,8 +614,70 @@ impl CudaBackend {
                 m as u32,
                 out_bf16,
             ),
-            _ => Err(SynaptixError::Unsupported("linear_quant_prequant: вес не NVFP4/MXFP8")),
+            DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0) => crate::ops::gemm::dispatch::ptq1_0_linear_prequant(
+                &ctx,
+                &stream,
+                p_buf.slice(),
+                s_buf.slice(),
+                out_buf.slice_mut(),
+                w,
+                m as u32,
+                out_bf16,
+            ),
+            _ => Err(SynaptixError::Unsupported("linear_quant_prequant: unsupported weight dtype")),
         }
+    }
+
+    pub(super) fn linear_quant_swiglu_impl(
+        &self,
+        x: (&Storage, &Layout),
+        w_gate: &QuantWeight,
+        w_up: &QuantWeight,
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (x_st, x_lo) = x;
+        let (out_st, _out_lo) = out;
+        if !x_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        let k = w_gate.k();
+        if k == 0 || k != w_up.k() || w_gate.n() != w_up.n() {
+            return Err(SynaptixError::Unsupported("linear_quant_swiglu: shape mismatch"));
+        }
+        let m = x_lo.numel() / k;
+        if m != 1
+            || w_gate.dtype() != DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0)
+            || w_up.dtype() != DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0)
+        {
+            return Err(SynaptixError::Unsupported("linear_quant_swiglu: only Ptq1_0 M=1"));
+        }
+        let x_buf = x_st.as_cuda().ok_or(SynaptixError::Unsupported("linear_quant_swiglu: x non-cuda"))?;
+        let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("linear_quant_swiglu: out non-cuda"))?;
+        let wg_arc = w_gate.packed_arc().ok_or(SynaptixError::Unsupported("linear_quant_swiglu: wg packed missing"))?;
+        let wu_arc = w_up.packed_arc().ok_or(SynaptixError::Unsupported("linear_quant_swiglu: wu packed missing"))?;
+        let wg = wg_arc.as_cuda().ok_or(SynaptixError::Unsupported("linear_quant_swiglu: wg non-cuda"))?.slice();
+        let wu = wu_arc.as_cuda().ok_or(SynaptixError::Unsupported("linear_quant_swiglu: wu non-cuda"))?.slice();
+        let ord = x_buf.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let bf16 = x_lo.dtype() == DType::BF16;
+        let gk = if bf16 {
+            crate::ops::quant::blockq::BlockqGemvKernels::for_context_bf16(&ctx)?
+        } else {
+            crate::ops::quant::blockq::BlockqGemvKernels::for_context(&ctx)?
+        };
+        let mut out_v = out_buf.slice_mut().as_view_mut();
+        crate::ops::quant::blockq::blockq_ptq1_swiglu_m1(
+            &gk,
+            &stream,
+            &wg.as_view(),
+            &wu.as_view(),
+            &x_buf.slice().as_view(),
+            &mut out_v,
+            w_gate.n() as u32,
+            k as u32,
+        )
     }
 
 }

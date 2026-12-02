@@ -13,7 +13,7 @@ use crate::runtime::compile::{compile_module_with_opts, load_fn};
 use crate::runtime::wsalloc::WsAlloc;
 
 const BLOCK: u32 = 128;
-pub const V2_SPLIT_K_MAX: u32 = 64;
+pub const V2_SPLIT_K_MAX: u32 = 128;
 
 const GROUPS: [u32; 4] = [6, 4, 2, 1];
 
@@ -128,7 +128,7 @@ pub fn v2_shape_ok(d: u32, t_q: u32, q_dtype: DType, k_off: usize, v_off: usize)
 
 fn v2_split_k(gx_blocks: u32, t_len: u32) -> u32 {
     let min_seg: u32 = 128;
-    let occ = (256 / gx_blocks.max(1)).max(1);
+    let occ = (512 / gx_blocks.max(1)).max(1);
     let cap_len = (t_len / min_seg).max(1);
     occ.min(cap_len).clamp(1, V2_SPLIT_K_MAX)
 }

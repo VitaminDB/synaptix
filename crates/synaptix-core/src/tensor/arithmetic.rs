@@ -3,8 +3,9 @@ use crate::dtype::DType;
 use crate::error::Result;
 use crate::tensor::Tensor;
 use crate::tensor::ops::{
-    run_binary, run_linear_quant, run_linear_quant_bias, run_matmul, run_quantize_mxfp6,
-    run_quantize_mxfp8, run_quantize_ggml, run_quantize_nvfp4, run_quantize_sq, run_unary,
+    run_binary, run_linear_quant, run_linear_quant_bias, run_linear_quant_swiglu, run_matmul,
+    run_quantize_mxfp6, run_quantize_mxfp8, run_quantize_ggml, run_quantize_nvfp4, run_quantize_sq,
+    run_unary,
 };
 use crate::tensor::quant::QuantWeight;
 
@@ -26,6 +27,7 @@ impl Tensor {
     pub fn linear_quant(&self, weight: &QuantWeight) -> Result<Self> { run_linear_quant(self, weight) }
     /// `linear_quant` + `bias` `[N]` (сложение в эпилоге ядра, где backend это умеет).
     pub fn linear_quant_bias(&self, weight: &QuantWeight, bias: Option<&Tensor>) -> Result<Self> { run_linear_quant_bias(self, weight, bias) }
+    pub fn linear_quant_swiglu(&self, w_gate: &QuantWeight, w_up: &QuantWeight) -> Result<Self> { run_linear_quant_swiglu(self, w_gate, w_up) }
     pub fn quantize_to_nvfp4(&self) -> Result<QuantWeight> { run_quantize_nvfp4(self) }
     pub fn quantize_to_mxfp8(&self) -> Result<QuantWeight> { run_quantize_mxfp8(self) }
     pub fn quantize_to_mxfp6(&self) -> Result<QuantWeight> { run_quantize_mxfp6(self) }

@@ -107,10 +107,15 @@ pub fn run_hadamard_block(
         }
     };
     let total_blocks = (rows * (k / block_size)) as u32;
+    let smem_bytes = if block_size == 1024 {
+        (32 * 33 * 4) as u32
+    } else {
+        (block_size * 4) as u32
+    };
     let cfg = LaunchConfig {
         grid_dim: (total_blocks, 1, 1),
         block_dim: ((block_size / 2) as u32, 1, 1),
-        shared_mem_bytes: (block_size * 4) as u32,
+        shared_mem_bytes: smem_bytes,
     };
     let k_i = k as i32;
     let b_i = block_size as i32;

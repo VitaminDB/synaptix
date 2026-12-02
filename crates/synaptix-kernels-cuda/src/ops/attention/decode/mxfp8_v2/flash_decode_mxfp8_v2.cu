@@ -4,7 +4,7 @@
 #define FD2_NEG_INF (__int_as_float(0xFF800000))
 #define FD2_TILE 128
 #define FD2_BLOCK 128
-#define FD2_SPLIT_K_MAX 64
+#define FD2_SPLIT_K_MAX 128
 
 __device__ __forceinline__ bool fd2_is_finite(float x) {
   return (__float_as_int(x) & 0x7F800000) != 0x7F800000;
@@ -24,65 +24,6 @@ __device__ __forceinline__ __half2 fd2_cvt2(unsigned short two) {
 
 __device__ __forceinline__ float fd2_e8m0(unsigned char b) {
   return fmaxf(__uint_as_float(((unsigned)b) << 23), 1e-12f);
-}
-
-__device__ __forceinline__ float fd2_reduce_max(float val, float* warp_red, int tid) {
-  unsigned int mask = 0xFFFFFFFFu;
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val = fmaxf(val, __shfl_down_sync(mask, val, off, 32));
-  int warp = tid >> 5, lane = tid & 31;
-  if (lane == 0) warp_red[warp] = val;
-  __syncthreads();
-  float r = FD2_NEG_INF;
-  if (warp == 0) {
-    r = (lane < FD2_BLOCK / 32) ? warp_red[lane] : FD2_NEG_INF;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) r = fmaxf(r, __shfl_down_sync(mask, r, off, 32));
-  }
-  return r;
-}
-
-__device__ __forceinline__ float fd2_reduce_sum(float val, float* warp_red, int tid) {
-  unsigned int mask = 0xFFFFFFFFu;
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(mask, val, off, 32);
-  int warp = tid >> 5, lane = tid & 31;
-  if (lane == 0) warp_red[warp] = val;
-  __syncthreads();
-  float r = 0.0f;
-  if (warp == 0) {
-    r = (lane < FD2_BLOCK / 32) ? warp_red[lane] : 0.0f;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(mask, r, off, 32);
-  }
-  return r;
-}
-
-__device__ __forceinline__ float fd2_dot_block(
-    const unsigned int* kw,
-    const __half2* q_pair) {
-  __half2 acc0 = __half2(__half2_raw{0, 0});
-  __half2 acc1 = acc0;
-  #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    unsigned int u = kw[i];
-    acc0 = __hfma2(fd2_cvt2((unsigned short)(u & 0xFFFFu)), q_pair[i * 2], acc0);
-    acc1 = __hfma2(fd2_cvt2((unsigned short)(u >> 16)), q_pair[i * 2 + 1], acc1);
-  }
-  float2 f0 = __half22float2(acc0);
-  float2 f1 = __half22float2(acc1);
-  float lo = (f0.x + f0.y) + (f1.x + f1.y);
-  acc0 = __half2(__half2_raw{0, 0});
-  acc1 = acc0;
-  #pragma unroll
-  for (int i = 4; i < 8; i++) {
-    unsigned int u = kw[i];
-    acc0 = __hfma2(fd2_cvt2((unsigned short)(u & 0xFFFFu)), q_pair[i * 2], acc0);
-    acc1 = __hfma2(fd2_cvt2((unsigned short)(u >> 16)), q_pair[i * 2 + 1], acc1);
-  }
-  f0 = __half22float2(acc0);
-  f1 = __half22float2(acc1);
-  return lo + (f0.x + f0.y) + (f1.x + f1.y);
 }
 
 template <typename T, int GROUP, int DHEAD>
@@ -166,55 +107,103 @@ __device__ __forceinline__ void fd2_split_impl(
     }
     __syncthreads();
 
-    float dot[GROUP];
-    #pragma unroll
-    for (int g = 0; g < GROUP; g++) dot[g] = FD2_NEG_INF;
-    if (tid < tile_count) {
-      int kv_t = tile_base + tid;
-      if (!(causal && kv_t > q_pos)) {
-        const uint4* k_row = reinterpret_cast<const uint4*>(k + (kv_head_base + kv_t) * DHEAD);
-        #pragma unroll
-        for (int g = 0; g < GROUP; g++) dot[g] = 0.0f;
-        #pragma unroll
-        for (int blk = 0; blk < NB; blk++) {
-          uint4 w0 = k_row[blk * 2];
-          uint4 w1 = k_row[blk * 2 + 1];
-          unsigned int kw[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-          float sv = ksc_sh[blk * FD2_TILE + tid];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int j = warp; j < tile_count; j += 4) {
+      int kv_t = tile_base + j;
+      if (causal && kv_t > q_pos) {
+        if (lane == 0) {
           #pragma unroll
-          for (int g = 0; g < GROUP; g++)
-            dot[g] = fmaf(fd2_dot_block(kw, q_sh + g * (DHEAD / 2) + blk * 16), sv, dot[g]);
+          for (int g = 0; g < GROUP; g++) p_sh[g * FD2_TILE + j] = FD2_NEG_INF;
+        }
+        continue;
+      }
+      const unsigned char* k_row = k + (kv_head_base + kv_t) * DHEAD;
+      if (DHEAD == 256) {
+        uint2 kv = *reinterpret_cast<const uint2*>(k_row + lane * 8);
+        __half2 kh0 = fd2_cvt2((unsigned short)(kv.x & 0xFFFFu));
+        __half2 kh1 = fd2_cvt2((unsigned short)(kv.x >> 16));
+        __half2 kh2 = fd2_cvt2((unsigned short)(kv.y & 0xFFFFu));
+        __half2 kh3 = fd2_cvt2((unsigned short)(kv.y >> 16));
+        float sv = ksc_sh[(lane >> 2) * FD2_TILE + j];
+        #pragma unroll
+        for (int g = 0; g < GROUP; g++) {
+          const __half2* qg = q_sh + g * (DHEAD / 2) + lane * 4;
+          __half2 a0 = __hmul2(kh0, qg[0]);
+          __half2 a1 = __hmul2(kh1, qg[1]);
+          a0 = __hfma2(kh2, qg[2], a0);
+          a1 = __hfma2(kh3, qg[3], a1);
+          float2 f0 = __half22float2(a0);
+          float2 f1 = __half22float2(a1);
+          float dp = ((f0.x + f0.y) + (f1.x + f1.y)) * sv;
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1)
+            dp += __shfl_down_sync(0xFFFFFFFFu, dp, off, 32);
+          if (lane == 0) p_sh[g * FD2_TILE + j] = dp;
+        }
+      } else {
+        unsigned int kv = *reinterpret_cast<const unsigned int*>(k_row + lane * 4);
+        __half2 kh0 = fd2_cvt2((unsigned short)(kv & 0xFFFFu));
+        __half2 kh1 = fd2_cvt2((unsigned short)(kv >> 16));
+        float sv = ksc_sh[(lane >> 3) * FD2_TILE + j];
+        #pragma unroll
+        for (int g = 0; g < GROUP; g++) {
+          const __half2* qg = q_sh + g * (DHEAD / 2) + lane * 2;
+          __half2 a0 = __hmul2(kh0, qg[0]);
+          a0 = __hfma2(kh1, qg[1], a0);
+          float2 f0 = __half22float2(a0);
+          float dp = (f0.x + f0.y) * sv;
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1)
+            dp += __shfl_down_sync(0xFFFFFFFFu, dp, off, 32);
+          if (lane == 0) p_sh[g * FD2_TILE + j] = dp;
         }
       }
     }
-    #pragma unroll
-    for (int g = 0; g < GROUP; g++) p_sh[g * FD2_TILE + tid] = dot[g];
+    if (tid >= tile_count) {
+      #pragma unroll
+      for (int g = 0; g < GROUP; g++) p_sh[g * FD2_TILE + tid] = FD2_NEG_INF;
+    }
     __syncthreads();
 
     #pragma unroll
     for (int g = 0; g < GROUP; g++) {
-      float m_tile = fd2_reduce_max(p_sh[g * FD2_TILE + tid], warp_red, tid);
-      if (tid == 0) {
-        float m_curr = run_m[g];
-        float m_new = fmaxf(m_curr, m_tile);
-        float a;
-        if (!fd2_is_finite(m_curr)) a = 0.0f;
-        else if (!fd2_is_finite(m_new)) a = 1.0f;
-        else a = __expf(m_curr - m_new);
-        mnew_sh[g] = m_new;
-        alpha_sh[g] = a;
-      }
-      __syncthreads();
+      float mv = p_sh[g * FD2_TILE + tid];
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) mv = fmaxf(mv, __shfl_down_sync(0xFFFFFFFFu, mv, off, 32));
+      if (lane == 0) warp_red[g * 4 + warp] = mv;
+    }
+    __syncthreads();
+    if (tid < GROUP) {
+      float m_tile = fmaxf(fmaxf(warp_red[tid * 4 + 0], warp_red[tid * 4 + 1]),
+                           fmaxf(warp_red[tid * 4 + 2], warp_red[tid * 4 + 3]));
+      float m_curr = run_m[tid];
+      float m_new = fmaxf(m_curr, m_tile);
+      float a;
+      if (!fd2_is_finite(m_curr)) a = 0.0f;
+      else if (!fd2_is_finite(m_new)) a = 1.0f;
+      else a = __expf(m_curr - m_new);
+      mnew_sh[tid] = m_new;
+      alpha_sh[tid] = a;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int g = 0; g < GROUP; g++) {
       float m_new = mnew_sh[g];
       float sj = p_sh[g * FD2_TILE + tid];
       float p = (!fd2_is_finite(m_new) || sj == FD2_NEG_INF) ? 0.0f : __expf(sj - m_new);
       p_sh[g * FD2_TILE + tid] = p;
-      float p_sum = fd2_reduce_sum(p, warp_red, tid);
-      if (tid == 0) {
-        run_l[g] = run_l[g] * alpha_sh[g] + p_sum;
-        run_m[g] = m_new;
-      }
-      __syncthreads();
+      float ps = p;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ps += __shfl_down_sync(0xFFFFFFFFu, ps, off, 32);
+      if (lane == 0) warp_red[g * 4 + warp] = ps;
+    }
+    __syncthreads();
+    if (tid < GROUP) {
+      float p_sum = (warp_red[tid * 4 + 0] + warp_red[tid * 4 + 1]) +
+                    (warp_red[tid * 4 + 2] + warp_red[tid * 4 + 3]);
+      run_l[tid] = run_l[tid] * alpha_sh[tid] + p_sum;
+      run_m[tid] = mnew_sh[tid];
     }
 
     #pragma unroll

@@ -370,6 +370,17 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("linear_quant_bias не поддержан этим backend"))
     }
 
+    fn linear_quant_swiglu(
+        &self,
+        _x: (&Storage, &Layout),
+        _w_gate: &QuantWeight,
+        _w_up: &QuantWeight,
+        _out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("linear_quant_swiglu unsupported"))
+    }
+
     /// Исполняет ли backend квант-формат `dtype` нативно — тензорными ядрами
     /// на устройстве `device` (NVFP4/MXFP8 — block-scale MMA Blackwell).
     /// `false` — веса в этом формате считаются обходом «деквант → плотный

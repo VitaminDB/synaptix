@@ -235,6 +235,16 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.linear_quant_impl(x, w, out, _stream)
     }
+    fn linear_quant_swiglu(
+        &self,
+        x: (&Storage, &Layout),
+        w_gate: &QuantWeight,
+        w_up: &QuantWeight,
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.linear_quant_swiglu_impl(x, w_gate, w_up, out, _stream)
+    }
     fn quantize_nvfp4(
         &self,
         w: (&Storage, &Layout),

@@ -70,7 +70,7 @@ pub fn clear_mxfp8_scratch() -> usize {
     if let Some(c) = MXFP8_DEQ_SCRATCH.get() {
         if let Ok(mut g) = c.try_lock() {
             for s in g.values() {
-                freed += s.w.len() + s.y.len();
+                freed += s.w.len() + s.ws.len() + s.y.len();
             }
             g.clear();
         }
@@ -353,17 +353,19 @@ fn run_mxfp8_gemm(
 
 struct Mxfp8DeqScratch {
     w: CudaSlice<u8>,
+    ws: CudaSlice<u8>,
     y: CudaSlice<u8>,
 }
 
 static MXFP8_DEQ_SCRATCH: OnceLock<Mutex<HashMap<usize, Mxfp8DeqScratch>>> = OnceLock::new();
 
-fn with_mxfp8_deq_scratch<R>(
+fn with_mxfp8_deq_scratch_ws<R>(
     stream: &Arc<CudaStream>,
     ordinal: usize,
     w_need: usize,
+    ws_need: usize,
     y_need: usize,
-    f: impl FnOnce(&mut CudaSlice<u8>, &mut CudaSlice<u8>) -> Result<R>,
+    f: impl FnOnce(&mut CudaSlice<u8>, &mut CudaSlice<u8>, &mut CudaSlice<u8>) -> Result<R>,
 ) -> Result<R> {
     let cache = MXFP8_DEQ_SCRATCH.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache
@@ -372,24 +374,39 @@ fn with_mxfp8_deq_scratch<R>(
     let entry = match guard.entry(ordinal) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
         std::collections::hash_map::Entry::Vacant(e) => {
-
             let w = unsafe { stream.cache_alloc_uninit::<u8>(w_need.max(1)) }
                 .map_err(|e| SynaptixError::Cuda(format!("mxfp8 deq: alloc W: {e:?}")))?;
+            let ws = unsafe { stream.cache_alloc_uninit::<u8>(ws_need.max(1)) }
+                .map_err(|e| SynaptixError::Cuda(format!("mxfp8 deq: alloc WS: {e:?}")))?;
             let y = unsafe { stream.cache_alloc_uninit::<u8>(y_need.max(1)) }
                 .map_err(|e| SynaptixError::Cuda(format!("mxfp8 deq: alloc Y: {e:?}")))?;
-            e.insert(Mxfp8DeqScratch { w, y })
+            e.insert(Mxfp8DeqScratch { w, ws, y })
         }
     };
     if entry.w.len() < w_need {
         entry.w = unsafe { stream.cache_alloc_uninit::<u8>(w_need) }
             .map_err(|e| SynaptixError::Cuda(format!("mxfp8 deq: grow W: {e:?}")))?;
     }
+    if entry.ws.len() < ws_need {
+        entry.ws = unsafe { stream.cache_alloc_uninit::<u8>(ws_need) }
+            .map_err(|e| SynaptixError::Cuda(format!("mxfp8 deq: grow WS: {e:?}")))?;
+    }
     if entry.y.len() < y_need {
         entry.y = unsafe { stream.cache_alloc_uninit::<u8>(y_need) }
             .map_err(|e| SynaptixError::Cuda(format!("mxfp8 deq: grow Y: {e:?}")))?;
     }
-    let Mxfp8DeqScratch { w, y } = entry;
-    f(w, y)
+    let Mxfp8DeqScratch { w, ws, y } = entry;
+    f(w, ws, y)
+}
+
+fn with_mxfp8_deq_scratch<R>(
+    stream: &Arc<CudaStream>,
+    ordinal: usize,
+    w_need: usize,
+    y_need: usize,
+    f: impl FnOnce(&mut CudaSlice<u8>, &mut CudaSlice<u8>) -> Result<R>,
+) -> Result<R> {
+    with_mxfp8_deq_scratch_ws(stream, ordinal, w_need, 1, y_need, |w, _ws, y| f(w, y))
 }
 
 fn mxfp8_deq_budget_bytes() -> usize {
@@ -522,19 +539,40 @@ pub fn quant_linear_generic(
         return Err(SynaptixError::Unsupported("quant_linear_generic: у NVFP4/MXFP8 нет масштабов"));
     }
 
-    let gemv_ok = blockq_gemv_enabled();
-    if m_us <= GEMV_MAX_M && gemv_ok {
+    if m_us <= GEMV_MAX_M {
         let gk = if bf16 { BlockqGemvKernels::for_context_bf16(ctx)? } else { BlockqGemvKernels::for_context(ctx)? };
         let mut out_v = out_u8.as_view_mut();
         return blockq_gemv(&gk, stream, dtype, &packed.as_view(), &scales.as_view(), &x_u8.as_view(), &mut out_v, n, k, m, k, n);
+    }
+
+    if dtype == DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0)
+        && tiled_shape_ok(n, k)
+        && crate::runtime::caps::DeviceCaps::for_context(ctx).mxfp8_mma()
+    {
+        let qk = if bf16 {
+            Mxfp8QuantKernels::for_context_bf16(ctx)?
+        } else {
+            Mxfp8QuantKernels::for_context(ctx)?
+        };
+        let xq_need = m_us * k_us;
+        let sa_need = xq_need / 32;
+        return with_mxfp8_scratch(stream, ctx.ordinal(), xq_need, sa_need, |xq, sa| {
+            {
+                let x_view = unsafe { x_u8.transmute::<f16>(m_us * k_us) }
+                    .ok_or_else(|| SynaptixError::Cuda("ptq1_0 mxfp8: transmute x".into()))?;
+                crate::ops::quant::mxfp8::mxfp8_quant_natural(&qk, stream, &x_view, xq, sa, m, k)?;
+            }
+            ptq1_0_linear_prequant(ctx, stream, xq, sa, out_u8, w, m, bf16)
+        });
     }
 
     let dk = if bf16 { BlockqDequantKernels::for_context_bf16(ctx)? } else { BlockqDequantKernels::for_context(ctx)? };
     let bk = BestGemmBf16Kernels::for_context(ctx)?;
     let row_bytes = k_us * 2;
     let chunk = ((mxfp8_deq_budget_bytes() / row_bytes.max(1)).max(1) as u32).min(n);
+    let single_chunk = chunk >= n;
     let w_need = chunk as usize * row_bytes;
-    let y_need = m_us * chunk as usize * 2;
+    let y_need = if single_chunk { 1 } else { m_us * chunk as usize * 2 };
     let blob_rb = if is_syn { 0 } else {
         synaptix_core::quant::block_row_bytes(dtype, k_us)
             .ok_or(SynaptixError::Unsupported("quant_linear_generic: K не кратен блоку формата"))?
@@ -553,20 +591,93 @@ pub fn quant_linear_generic(
                     blockq_dequant_raw(&dk, stream, dtype, &band, &mut wv, cn, k)?;
                 }
             }
+            let dst_buf: &mut CudaSlice<u8> = if single_chunk { out_u8 } else { y };
             if bf16 {
-                best_gemm_bf16_linear_u8(&bk, stream, w_deq, x_u8, y, cn, k, m, None, None)?;
+                best_gemm_bf16_linear_u8(&bk, stream, w_deq, x_u8, dst_buf, cn, k, m, None, None)?;
             } else {
-                best_gemm_f16tn_linear_u8(&bk, stream, w_deq, x_u8, y, cn, k, m, None, None)?;
+                best_gemm_f16tn_linear_u8(&bk, stream, w_deq, x_u8, dst_buf, cn, k, m, None, None)?;
             }
-            copy_2d_bytes(stream, y, out_u8, m, cn_us * 2, cn_us * 2, n_us * 2, o * 2)?;
+            if !single_chunk {
+                copy_2d_bytes(stream, y, out_u8, m, cn_us * 2, cn_us * 2, n_us * 2, o * 2)?;
+            }
             n0 += cn;
         }
         Ok(())
     })
 }
 
-fn blockq_gemv_enabled() -> bool {
-    true
+pub fn ptq1_0_linear_prequant(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    xq: &CudaSlice<u8>,
+    sa: &CudaSlice<u8>,
+    out_u8: &mut CudaSlice<u8>,
+    w: &QuantWeight,
+    m: u32,
+    bf16: bool,
+) -> Result<()> {
+    use crate::ops::gemm::dense::bf16::copy_2d_bytes;
+    use crate::ops::quant::blockq::BlockqDequantKernels;
+
+    let n = w.n() as u32;
+    let k = w.k() as u32;
+    let (m_us, n_us, k_us) = (m as usize, n as usize, k as usize);
+    if !tiled_shape_ok(n, k) || !crate::runtime::caps::DeviceCaps::for_context(ctx).mxfp8_mma() {
+        return Err(SynaptixError::Unsupported("ptq1_0_linear_prequant: shape or device unsupported"));
+    }
+    let packed_arc = w
+        .packed_arc()
+        .ok_or(SynaptixError::Unsupported("ptq1_0_linear_prequant: packed W missing"))?;
+    let packed = packed_arc
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("ptq1_0_linear_prequant: packed non-cuda"))?
+        .slice();
+    let gk = if bf16 {
+        GemmMxFp8Kernels::for_context_bf16(ctx)?
+    } else {
+        GemmMxFp8Kernels::for_context(ctx)?
+    };
+    let dk = BlockqDequantKernels::for_context(ctx)?;
+    let blob_rb = synaptix_core::quant::block_row_bytes(w.dtype(), k_us)
+        .ok_or(SynaptixError::Unsupported("ptq1_0_linear_prequant: K not multiple of ptq1_0 block"))?;
+    let budget = 128 * 1024 * 1024usize;
+    let max_rows = ((budget / k_us.max(1)) & !127).max(128) as u32;
+    let chunk = max_rows.min(n);
+    let single_chunk = chunk >= n;
+    let w_need = (chunk as usize) * k_us;
+    let ws_need = w_need / 32;
+    let y_need = if single_chunk { 1 } else { m_us * (chunk as usize) * 2 };
+    with_mxfp8_deq_scratch_ws(stream, ctx.ordinal(), w_need, ws_need, y_need, |w_fp8, w_sc, y| {
+        let mut n0 = 0u32;
+        while n0 < n {
+            let cn = chunk.min(n - n0);
+            let (o, cn_us) = (n0 as usize, cn as usize);
+            {
+                let band = packed.slice(o * blob_rb..(o + cn_us) * blob_rb);
+                let mut wf_v = w_fp8.as_view_mut();
+                let mut ws_v = w_sc.as_view_mut();
+                crate::ops::quant::blockq::blockq_dequant_ptq1_0_mxfp8(
+                    &dk, stream, &band, &mut wf_v, &mut ws_v, cn, k,
+                )?;
+            }
+            if single_chunk {
+                let mut out_v = unsafe { out_u8.transmute_mut::<f16>(m_us * n_us) }
+                    .ok_or_else(|| SynaptixError::Cuda("ptq1_0 mxfp8: transmute out".into()))?;
+                crate::ops::gemm::mxfp8::gemm::gemm_mxfp8_rot(
+                    &gk, stream, xq, w_fp8, sa, w_sc, &mut out_v, m, cn, k, true,
+                )?;
+            } else {
+                let mut y_v = unsafe { y.transmute_mut::<f16>(m_us * cn_us) }
+                    .ok_or_else(|| SynaptixError::Cuda("ptq1_0 mxfp8: transmute y".into()))?;
+                crate::ops::gemm::mxfp8::gemm::gemm_mxfp8_rot(
+                    &gk, stream, xq, w_fp8, sa, w_sc, &mut y_v, m, cn, k, true,
+                )?;
+                copy_2d_bytes(stream, y, out_u8, m, cn_us * 2, cn_us * 2, n_us * 2, o * 2)?;
+            }
+            n0 += cn;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn gemv_rows_on() -> bool {

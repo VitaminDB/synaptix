@@ -153,6 +153,13 @@ impl QLinear {
             QLinear::Quant(w) if matches!(w.dtype(), DType::NVFP4 | DType::MXFP8 | DType::MXFP6) => packed
                 .linear_quant_prequant(scales, w, m, out_dt)
                 .map_err(|e| ModelError::Forward(e.to_string())),
+            QLinear::Hadamard { weight, .. }
+                if weight.dtype() == DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0) =>
+            {
+                packed
+                    .linear_quant_prequant(scales, weight, m, out_dt)
+                    .map_err(|e| ModelError::Forward(e.to_string()))
+            }
             _ => Err(ModelError::Forward("forward_prequant: unsupported weight dtype".into())),
         }
     }
@@ -175,6 +182,38 @@ impl QLinear {
                     }
                 }
                 return Ok(out);
+            }
+        }
+        if ls.len() > 1 {
+            if let Some((bs, signs)) = ls[0].hadamard_spec() {
+                if ls.iter().all(|l| l.hadamard_spec().is_some_and(|(b, _)| b == bs)) {
+                    if let Ok(xh) = x.hadamard_block(signs, bs, false) {
+                        let all_ptq = m > 8
+                            && matches!(dt, DType::F16 | DType::BF16)
+                            && ls.iter().all(|l| {
+                                l.quant_dtype() == Some(DType::Ggml(synaptix_core::quant::GgmlType::Ptq1_0))
+                                    && !l.has_lora()
+                            });
+                        if all_ptq {
+                            if let Ok((p, s)) = xh.mxfp8_quantize_act() {
+                                let lead = &x.dims()[..x.rank() - 1];
+                                let mut out = Vec::with_capacity(ls.len());
+                                for l in ls {
+                                    match l.forward_prequant(&p, &s, m, dt) {
+                                        Ok(y) => {
+                                            let mut shape = lead.to_vec();
+                                            shape.push(y.dims()[y.rank() - 1]);
+                                            out.push(y.reshape(shape).map_err(|e| ModelError::Forward(e.to_string()))?);
+                                        }
+                                        Err(_) => out.push(l.forward_pre_hadamard(&xh, x)?),
+                                    }
+                                }
+                                return Ok(out);
+                            }
+                        }
+                        return ls.iter().map(|l| l.forward_pre_hadamard(&xh, x)).collect();
+                    }
+                }
             }
         }
         ls.iter().map(|l| l.forward(x)).collect()

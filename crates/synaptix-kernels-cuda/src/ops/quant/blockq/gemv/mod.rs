@@ -19,6 +19,8 @@ pub struct BlockqGemvKernels {
     indexed_swiglu: HashMap<&'static str, CudaFunction>,
     q8_quant: CudaFunction,
     ptq1_dp4a: [CudaFunction; 8],
+    ptq1_dp4a_m1_smem: CudaFunction,
+    ptq1_dp4a_m1_swiglu: CudaFunction,
     q8_scratch: CudaSlice<u8>,
 }
 
@@ -34,6 +36,16 @@ pub(crate) fn gemv_lpr(k: u32) -> u32 {
         s if s >= 32 => 16,
         _ => 8,
     }
+}
+
+pub(crate) fn ptq1_lpr(k: u32) -> u32 {
+    let nblk = k / 128;
+    for &c in &[32u32, 16, 8, 4] {
+        if nblk >= c && nblk % c == 0 {
+            return c;
+        }
+    }
+    8
 }
 pub const GEMV_MAX_M: usize = 8;
 
@@ -95,6 +107,9 @@ impl BlockqGemvKernels {
             load_fn(&module, "gemv_ptq1_0_dp4a_m8")?,
         ];
 
+        let ptq1_dp4a_m1_smem = load_fn(&module, "gemv_ptq1_0_dp4a_m1_smem")?;
+        let ptq1_dp4a_m1_swiglu = load_fn(&module, "gemv_ptq1_0_dp4a_m1_swiglu")?;
+
         let q8_scratch = ctx
             .default_stream()
             .alloc_zeros::<u8>(512 * 1024)
@@ -109,6 +124,8 @@ impl BlockqGemvKernels {
             indexed_swiglu,
             q8_quant,
             ptq1_dp4a,
+            ptq1_dp4a_m1_smem,
+            ptq1_dp4a_m1_swiglu,
             q8_scratch,
         });
         cache.lock().unwrap().push((key, new.clone()));
@@ -176,7 +193,7 @@ pub fn blockq_gemv(
         return Ok(());
     }
     if dtype == DType::Ggml(GgmlType::Ptq1_0) && (k as usize) % 128 == 0 {
-        let q8_bytes = (m as usize) * (k as usize / 32) * 40;
+        let q8_bytes = (m as usize) * (k as usize / 128) * 160;
         if q8_bytes <= kernels.q8_scratch.len() {
             let total_q8_blocks = m * (k / 32);
             let qgrid = total_q8_blocks.div_ceil(4);
@@ -186,8 +203,27 @@ pub fn blockq_gemv(
                 qbld.launch(LaunchConfig { grid_dim: (qgrid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
                     .map_err(|e| SynaptixError::Cuda(format!("launch quantize_q8_1_syn: {e:?}")))?;
             }
-            let lpr = gemv_lpr(k);
+            let lpr = ptq1_lpr(k);
             let grid = n.div_ceil(GEMV_WARPS * (32 / lpr));
+            if m == 1 && q8_bytes <= 32768 {
+                let mut bld = stream.launch_builder(&kernels.ptq1_dp4a_m1_smem);
+                bld.arg(w)
+                    .arg(&kernels.q8_scratch)
+                    .arg(&mut *out)
+                    .arg(&n)
+                    .arg(&k)
+                    .arg(&rb)
+                    .arg(&lpr);
+                unsafe {
+                    bld.launch(LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (GEMV_THREADS, 1, 1),
+                        shared_mem_bytes: q8_bytes as u32,
+                    })
+                    .map_err(|e| SynaptixError::Cuda(format!("launch gemv_ptq1_0_dp4a_m1_smem: {e:?}")))?;
+                }
+                return Ok(());
+            }
             let func = &kernels.ptq1_dp4a[(m as usize) - 1];
             let mut bld = stream.launch_builder(func);
             bld.arg(w)
@@ -276,6 +312,59 @@ pub fn blockq_gemv_indexed(
     unsafe {
         bld.launch(LaunchConfig { grid_dim: (grid, pairs, 1), block_dim: (GEMV_THREADS, 1, 1), shared_mem_bytes: 0 })
             .map_err(|e| SynaptixError::Cuda(format!("launch blockq_gemv_indexed {dtype:?}: {e:?}")))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn blockq_ptq1_swiglu_m1(
+    kernels: &BlockqGemvKernels,
+    stream: &Arc<CudaStream>,
+    wg: &CudaView<'_, u8>,
+    wu: &CudaView<'_, u8>,
+    x: &CudaView<'_, u8>,
+    out: &mut CudaViewMut<'_, u8>,
+    n: u32,
+    k: u32,
+) -> Result<()> {
+    if (k as usize) % 128 != 0 {
+        return Err(SynaptixError::Unsupported("blockq_ptq1_swiglu_m1: K must be multiple of 128"));
+    }
+    let rb = gemv_row_bytes(DType::Ggml(GgmlType::Ptq1_0), k as usize)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let q8_bytes = (k as usize / 128) * 160;
+    if q8_bytes > kernels.q8_scratch.len() || q8_bytes > 32768 {
+        return Err(SynaptixError::Unsupported("blockq_ptq1_swiglu_m1: K exceeds smem"));
+    }
+    let m = 1u32;
+    let total_q8_blocks = k / 32;
+    let qgrid = total_q8_blocks.div_ceil(4);
+    let mut qbld = stream.launch_builder(&kernels.q8_quant);
+    qbld.arg(x).arg(&kernels.q8_scratch).arg(&k).arg(&m).arg(&k);
+    unsafe {
+        qbld.launch(LaunchConfig { grid_dim: (qgrid, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+            .map_err(|e| SynaptixError::Cuda(format!("launch quantize_q8_1_syn: {e:?}")))?;
+    }
+    let lpr = ptq1_lpr(k);
+    let grid = n.div_ceil(GEMV_WARPS * (32 / lpr));
+    let mut bld = stream.launch_builder(&kernels.ptq1_dp4a_m1_swiglu);
+    bld.arg(wg)
+        .arg(wu)
+        .arg(&kernels.q8_scratch)
+        .arg(&mut *out)
+        .arg(&n)
+        .arg(&k)
+        .arg(&rb)
+        .arg(&lpr);
+    unsafe {
+        bld.launch(LaunchConfig {
+            grid_dim: (grid, 1, 1),
+            block_dim: (GEMV_THREADS, 1, 1),
+            shared_mem_bytes: q8_bytes as u32,
+        })
+        .map_err(|e| SynaptixError::Cuda(format!("launch gemv_ptq1_0_dp4a_m1_swiglu: {e:?}")))?;
     }
     Ok(())
 }
