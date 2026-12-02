@@ -10,13 +10,8 @@ use synaptix_core::error::{Result, SynaptixError};
 
 use crate::runtime::compile::{compile_module, load_fn};
 
-const BLOCK_DIM: u32 = 256;
-
 pub struct LinearAttnRawKernels {
     _module: Arc<CudaModule>,
-    softplus_neg_exp_g: CudaFunction,
-    sigmoid_f16_to_f32: CudaFunction,
-    repeat_interleave_cast: CudaFunction,
     rms_norm_gated: CudaFunction,
     prep_fused: CudaFunction,
     prep_scatter_f16: CudaFunction,
@@ -43,9 +38,6 @@ impl LinearAttnRawKernels {
         let src = format!("{src_base}\n{src_chunk}");
         let module = compile_module(ctx, &src, "linear_attn_raw.cu")?;
         let new = Arc::new(Self {
-            softplus_neg_exp_g: load_fn(&module, "softplus_neg_exp_g")?,
-            sigmoid_f16_to_f32: load_fn(&module, "sigmoid_f16_to_f32")?,
-            repeat_interleave_cast: load_fn(&module, "repeat_interleave_cast_f16_to_f32")?,
             rms_norm_gated: load_fn(&module, "rms_norm_gated_f32_in_f16_out")?,
             prep_fused: load_fn(&module, "linear_attn_prep_fused_f16")?,
             prep_scatter_f16: load_fn(&module, "linear_attn_prep_scatter_f16")?,
@@ -59,87 +51,6 @@ impl LinearAttnRawKernels {
 
     pub(crate) fn prep_fused_fn(&self) -> &CudaFunction {
         &self.prep_fused
-    }
-
-    pub fn softplus_neg_exp_g(
-        &self,
-        stream: &Arc<CudaStream>,
-        a_f16: &CudaSlice<f16>,
-        dt_bias_f32: &CudaSlice<f32>,
-        a_log_f32: &CudaSlice<f32>,
-        g_out_f32: &mut CudaSlice<f32>,
-        num_v: u32,
-    ) -> Result<()> {
-        let grid = num_v.div_ceil(BLOCK_DIM);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (BLOCK_DIM, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut b = stream.launch_builder(&self.softplus_neg_exp_g);
-        b.arg(a_f16)
-            .arg(dt_bias_f32)
-            .arg(a_log_f32)
-            .arg(g_out_f32)
-            .arg(&num_v);
-        unsafe {
-            b.launch(cfg)
-                .map_err(|e| SynaptixError::Cuda(format!("launch softplus_neg_exp_g: {e:?}")))?;
-        }
-        Ok(())
-    }
-
-    pub fn sigmoid_f16_to_f32(
-        &self,
-        stream: &Arc<CudaStream>,
-        in_f16: &CudaSlice<f16>,
-        out_f32: &mut CudaSlice<f32>,
-        n: u32,
-    ) -> Result<()> {
-        let grid = n.div_ceil(BLOCK_DIM);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (BLOCK_DIM, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut b = stream.launch_builder(&self.sigmoid_f16_to_f32);
-        b.arg(in_f16).arg(out_f32).arg(&n);
-        unsafe {
-            b.launch(cfg)
-                .map_err(|e| SynaptixError::Cuda(format!("launch sigmoid_f16_to_f32: {e:?}")))?;
-        }
-        Ok(())
-    }
-
-    pub fn repeat_interleave_cast_f16_to_f32(
-        &self,
-        stream: &Arc<CudaStream>,
-        in_f16: &CudaSlice<f16>,
-        in_offset: u32,
-        out_f32: &mut CudaSlice<f32>,
-        h_in: u32,
-        n_rep: u32,
-        dim: u32,
-    ) -> Result<()> {
-        let h_out = h_in * n_rep;
-        let grid_d = dim.div_ceil(BLOCK_DIM);
-        let cfg = LaunchConfig {
-            grid_dim: (h_out, grid_d, 1),
-            block_dim: (BLOCK_DIM, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut b = stream.launch_builder(&self.repeat_interleave_cast);
-        b.arg(in_f16)
-            .arg(&in_offset)
-            .arg(out_f32)
-            .arg(&n_rep)
-            .arg(&dim);
-        unsafe {
-            b.launch(cfg).map_err(|e| {
-                SynaptixError::Cuda(format!("launch repeat_interleave_cast_f16_to_f32: {e:?}"))
-            })?;
-        }
-        Ok(())
     }
 
     pub fn rms_norm_gated_f32_in_f16_out(

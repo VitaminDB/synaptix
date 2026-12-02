@@ -16,10 +16,6 @@ use crate::ops::conv::d1::causal::{
 use crate::ops::attention::linear::chunk_scan::{chunk_gated_delta_rule, chunk_gated_delta_rule_prepped, ChunkScanKernels};
 use crate::runtime::wsalloc::WsBuf;
 
-fn fused_prep_on() -> bool {
-    true
-}
-
 fn tm<T>() -> usize {
     std::mem::size_of::<T>()
 }
@@ -114,7 +110,7 @@ pub fn linear_attn_chunk_prefill_u8_dev(
         )));
     }
 
-    if fused_prep_on() && ChunkFlaKernels::prep_fused_fits(chunk_size, hk, hv) && ChunkFlaKernels::chunk_scan_fits(chunk_size, hk, hv) {
+    if ChunkFlaKernels::prep_fused_fits(chunk_size, hk, hv) && ChunkFlaKernels::chunk_scan_fits(chunk_size, hk, hv) {
         return linear_attn_chunk_prefill_fused(
             conv_kernels, cfk, csk, stream, qkv, conv_w, a, b_in, dt_bias, a_log, conv_state,
             conv_state_off, ssm_state, ssm_state_off, out, out_off, compute_dtype, num_k, num_v, hk,

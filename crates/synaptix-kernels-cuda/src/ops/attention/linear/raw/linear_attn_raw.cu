@@ -2,49 +2,6 @@
 
 #define WARP 32u
 
-extern "C" __global__ void softplus_neg_exp_g(
-    const __half* __restrict__ a_f16,
-    const float*  __restrict__ dt_bias_f32,
-    const float*  __restrict__ a_log_f32,
-    float*        __restrict__ g_out_f32,
-    unsigned int num_v
-) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= num_v) return;
-    float a   = __half2float(a_f16[i]);
-    float dtb = dt_bias_f32[i];
-    float al  = a_log_f32[i];
-    float dt  = a + dtb;
-    float softplus_dt = __logf(1.0f + __expf(dt));
-    float a_log_neg_exp = -__expf(al);
-    g_out_f32[i] = softplus_dt * a_log_neg_exp;
-}
-
-extern "C" __global__ void sigmoid_f16_to_f32(
-    const __half* __restrict__ in_f16,
-    float*        __restrict__ out_f32,
-    unsigned int n
-) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float v = __half2float(in_f16[i]);
-    out_f32[i] = 1.0f / (1.0f + __expf(-v));
-}
-
-extern "C" __global__ void repeat_interleave_cast_f16_to_f32(
-    const __half* __restrict__ in_f16,
-    unsigned int in_offset,
-    float*        __restrict__ out_f32,
-    unsigned int n_rep,
-    unsigned int dim
-) {
-    unsigned int h_out = blockIdx.x;
-    unsigned int d = blockIdx.y * blockDim.x + threadIdx.x;
-    if (d >= dim) return;
-    unsigned int h_in = h_out / n_rep;
-    out_f32[h_out * dim + d] = __half2float(in_f16[in_offset + h_in * dim + d]);
-}
-
 extern "C" __global__ void rms_norm_gated_f32_in_f16_out(
     const float*  __restrict__ x_f32,
     const __half* __restrict__ gate_f16,

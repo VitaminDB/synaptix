@@ -745,7 +745,5 @@ extern "C" __global__ void gemv_ptq1_0_dp4a_m1_swiglu(
     }
 }
 
-GEMV_BLOB(gemv_ptq1_0, deq_ptq1_0, 28, 4)
-
 GEMV_SYN(gemv_nvfp4_syn, deq_nvfp4_syn)
 GEMV_SYN(gemv_mxfp8_syn, deq_mxfp8_syn)

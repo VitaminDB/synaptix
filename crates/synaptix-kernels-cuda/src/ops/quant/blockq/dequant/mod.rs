@@ -73,10 +73,9 @@ pub(crate) const SUFFIXES: &[&str] = &[
     "sq1", "sq2", "sq3", "sq4", "sq5", "sq6", "sq7", "sq8", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0",
     "q1_0", "q2_0", "mxfp4", "nvfp4", "iq4_nl", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "iq4_xs",
     "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq3_s128", "iq1_s", "iq1_m", "tq1_0", "tq2_0",
-    "ptq1_0",
 ];
 
-pub(crate) const DEQ_ONLY_SUFFIXES: &[&str] = &["q8_1", "q8_k", "nvfp4_syn", "mxfp8_syn"];
+pub(crate) const DEQ_ONLY_SUFFIXES: &[&str] = &["q8_1", "q8_k", "ptq1_0", "nvfp4_syn", "mxfp8_syn"];
 
 pub fn module_source() -> String {
     format!(
