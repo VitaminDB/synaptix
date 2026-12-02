@@ -49,6 +49,7 @@ synaptix-music-yue2   = { workspace = true }
 synaptix-music-sheetsage2 = { workspace = true }
 synaptix-audio        = { workspace = true }
 synaptix-depth-anything = { workspace = true }
+synaptix-vlm-unlimited-svg = { workspace = true }
 synaptix-llm-gemma3   = { workspace = true }
 synaptix-io           = { workspace = true, features = ["image"] }
 synaptix               = { workspace = true }

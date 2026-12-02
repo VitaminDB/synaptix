@@ -49,6 +49,7 @@ members = [
     "crates/synaptix-models/llm/ling32",
     "crates/synaptix-models/vlm/qwen3_vl",
     "crates/synaptix-models/vlm/minicpm_v",
+    "crates/synaptix-models/vlm/unlimited_svg",
     "crates/synaptix-models/asr/whisper",
     "crates/synaptix-models/asr/gigaam",
     "crates/synaptix-models/asr/wav2vec2",
@@ -232,6 +233,7 @@ synaptix-llm-gpt-oss = { path = "crates/synaptix-models/llm/gpt_oss" }
 synaptix-llm-ling32 = { path = "crates/synaptix-models/llm/ling32" }
 synaptix-vlm-qwen3    = { path = "crates/synaptix-models/vlm/qwen3_vl" }
 synaptix-vlm-minicpm  = { path = "crates/synaptix-models/vlm/minicpm_v" }
+synaptix-vlm-unlimited-svg = { path = "crates/synaptix-models/vlm/unlimited_svg" }
 synaptix-llm-common   = { path = "crates/synaptix-models/llm/common" }
 synaptix-llm-train    = { path = "crates/synaptix-models/llm/train" }
 synaptix-asr-whisper  = { path = "crates/synaptix-models/asr/whisper" }

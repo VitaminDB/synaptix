@@ -1,0 +1,24 @@
+[package]
+name = "synaptix-vlm-unlimited-svg"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Unlimited-SVG (Baidu, DeepSeek-OCR layout): DeepEncoder (SAM ViT-B + CLIP-L) and DeepSeek-V2 MoE decoder — raster image to SVG code, native Rust port."
+
+[dependencies]
+synaptix-core        = { workspace = true }
+synaptix-ops         = { workspace = true }
+synaptix-io          = { workspace = true, features = ["image"] }
+synaptix-llm-common  = { workspace = true }
+synaptix-tokenizer   = { workspace = true }
+image                = { workspace = true }
+serde                = { workspace = true }
+serde_json           = { workspace = true }
+thiserror            = { workspace = true }
+rayon                = { workspace = true }
+
+[dev-dependencies]
+synaptix-kernels-cpu  = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }
+safetensors           = { workspace = true }

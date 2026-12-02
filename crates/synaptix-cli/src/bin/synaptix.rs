@@ -1107,6 +1107,26 @@ enum Commands {
         #[arg(long, default_value = "cuda")]
         device: String,
     },
+    /// Растровая картинка → редактируемый SVG (Unlimited-SVG, Baidu).
+    Svg {
+        /// Бандл unlimited-svg.syn.
+        model: PathBuf,
+        image: PathBuf,
+        #[arg(short, long, default_value = "out.svg")]
+        output: PathBuf,
+        /// Потолок токенов ответа (сложная картинка — 10 тыс. и больше).
+        #[arg(long, default_value_t = 30000)]
+        max_tokens: usize,
+        /// 0 — жадно (чертежи, схемы, логотипы); 0.5–0.8 — фото, против зацикливания.
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value = "cuda")]
+        device: String,
+    },
     /// Генерация видео (+аудио) LTX-2.3 по текстовому промпту (живой Gemma).
     Video {
         /// LTX-2.3 .safetensors (DiT+VAE+vocoder+проекции).
@@ -1707,6 +1727,9 @@ fn main() -> ExitCode {
             no_kv_cache,
         }),
         Commands::Depth { model, image, output, device } => imagine::run_depth(&model, &image, &output, &device),
+        Commands::Svg { model, image, output, max_tokens, temperature, top_p, seed, device } => {
+            synaptix_cli::commands::svg::run(&model, &image, &output, max_tokens, temperature, top_p, seed, &device)
+        }
         Commands::Video {
             model, prompt, output, gemma, frames, duration, width, height, fps, no_audio,
             pipeline, list_pipelines, two_stage, upscaler, no_refine, lora, lora_strength,

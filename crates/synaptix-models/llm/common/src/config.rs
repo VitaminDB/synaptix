@@ -99,6 +99,9 @@ pub struct MoeFfnSpec {
     pub mlp_only_layers: Vec<usize>,
     /// Эксперты стоят на слоях с `(idx + 1) % decoder_sparse_step == 0`.
     pub decoder_sparse_step: usize,
+    /// Shared-эксперт без sigmoid-гейта (DeepSeek-V2: `shared_experts`
+    /// просто прибавляются к сумме выбранных).
+    pub shared_ungated: bool,
 }
 
 impl MoeFfnSpec {

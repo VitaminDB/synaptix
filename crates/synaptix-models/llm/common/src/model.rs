@@ -1927,7 +1927,7 @@ impl DecoderModel {
                         router_key: None,
                         per_expert_scale: None,
                         activation: cfg.activation,
-                        ext: Default::default(),
+                        ext: crate::moe::MoeExt { shared_ungated: spec.shared_ungated, ..Default::default() },
                     };
                     let prefix = format!("model.layers.{l}.mlp");
                     Ffn::Moe(match &expert_cache {

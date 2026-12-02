@@ -41,6 +41,7 @@ synaptix run gemma4.syn "What is on the picture?" --image cat.png --chat
 synaptix imagine sdxl.syn "a lighthouse at dusk" -o out.png   # SDXL, FLUX.1, FLUX.2, Qwen-Image (+Edit), Qwen-Image 2.1
 synaptix imagine flux2.syn "make it winter" --image photo.png  # reference editing; --init-image/--strength for img2img
 synaptix depth depth-anything-v2/ photo.png -o depth.png
+synaptix svg unlimited-svg.syn logo.png -o logo.svg                 # raster → editable SVG (Unlimited-SVG)
 synaptix video ltx.syn "a paper boat in the rain" -o clip.mp4 --gemma ./gemma-3-12b --seed 7
 synaptix video ltx.syn "a singer on stage" --audio song.wav --upscaler up.syn   # audio→video
 synaptix h3 --model minimax-h3-fl2va.syn "waves at night" --first-frame shore.png
@@ -65,7 +66,7 @@ Native ports, each validated against its upstream reference:
 | Domain | Models |
 |---|---|
 | **LLM** | Qwen3 (dense + MoE), Qwen3-Next hybrids (GatedDeltaNet + full attention, `qwen3_5/3_6/3_8`, dense and Qwen-MoE), MiniCPM-V 4.7 (1B and 35B-A3B: Qwen3.5 hybrid + SigLIP window-merger vision tower, canvas M-RoPE), Qwen4Exp (125B MoE: sparse-attention indexer, gated residuals, PLE n-grams, MTP head), Llama, Gemma-3, Gemma-4 26B A4B, Muse Glimmer 30B |
-| **Vision-language** | Qwen3-VL tower (images and video, 3D M-RoPE), Gemma-4 vision tower, Muse Glimmer |
+| **Vision-language** | Qwen3-VL tower (images and video, 3D M-RoPE), Gemma-4 vision tower, Muse Glimmer, Unlimited-SVG (image → editable SVG: DeepEncoder SAM+CLIP, DeepSeek-V2 MoE) |
 | **Image** | FLUX.1, FLUX.2 (dev, klein 4B / 9B), Qwen-Image 2.1 (text-to-image, editing by up to ten references, transparent RGBA), Qwen-Image and Qwen-Image-Edit (2509 / 2511: edit an image, or compose up to four references), SDXL (txt2img and img2img), Depth Anything V2 |
 | **Video** | LTX-2.3 (22B), MiniMax-H3 (video with synchronized audio; image / video / audio references — Ref2VA) |
 | **Speech** | Whisper, GigaAM (ASR), Sortformer (diarization) |

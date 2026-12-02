@@ -1510,6 +1510,17 @@ impl MoeFfn {
                     .and_then(|t| t.contiguous())
                     .and_then(|t| t.reshape((want[0], want[1])))
                     .map_err(|e| ModelError::Load(format!("{key}: эксперт {i}: {e}")))?;
+                // Срез эксперта 0 (смещение 0) `contiguous()` отдаёт видом на
+                // всю стопку — плотный эксперт держал бы её живой рядом с
+                // поштучными копиями (веса экспертов вдвое). Своё хранилище.
+                let w = if std::sync::Arc::ptr_eq(&w.storage_arc(), &dense.storage_arc()) {
+                    let mut own = Tensor::empty_uninit(w.dims().to_vec(), w.dtype(), w.device())
+                        .map_err(|e| ModelError::Load(format!("{key}: эксперт {i}: {e}")))?;
+                    own.copy_from(&w).map_err(|e| ModelError::Load(format!("{key}: эксперт {i}: {e}")))?;
+                    own
+                } else {
+                    w
+                };
                 let w = if quant.is_quantized() && w.device() != device {
                     w.to_device(device).map_err(|e| ModelError::Load(e.to_string()))?
                 } else {
@@ -1571,8 +1582,21 @@ impl MoeFfn {
     /// CUDA-графа).
     pub fn dev_path_ready(&self) -> bool {
         self.dev_tables.is_some()
-            && self.cfg.norm_topk_prob
+            && (self.cfg.norm_topk_prob || self.plain_softmax_routing())
             && (self.cfg.per_expert_scale.is_none() == self.per_expert_scale_dev.is_none())
+    }
+
+    /// Роутер — softmax по ВСЕМ экспертам без нормировки top-k и без
+    /// поправок (Qwen2-MoE, DeepSeek-V2): вес эксперта — его доля в общей
+    /// softmax.
+    fn plain_softmax_routing(&self) -> bool {
+        // `SYN_MOE_PLAIN_DEV=0` — прежняя хост-маршрутизация (сверка путей).
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("SYN_MOE_PLAIN_DEV").as_deref() != Ok("0"))
+            && !self.cfg.norm_topk_prob
+            && !self.cfg.ext.sigmoid_scoring
+            && self.cfg.ext.select_bias.is_none()
+            && self.cfg.ext.routed_scale <= 0.0
     }
 
     /// Готов ли слитый device-путь ([`Self::forward_dev_fused`]): всё, что
@@ -1694,8 +1718,14 @@ impl MoeFfn {
             .to_dtype(DType::F32)
             .and_then(|t| t.linear(&self.router))
             .map_err(ferr)?;
-        let (vals, idx) = logits.topk_rows(k).map_err(ferr)?;
-        let mut w = softmax_dim(&vals, 1).map_err(ferr)?;
+        // Без нормировки top-k вес — доля в softmax по всем экспертам:
+        // top-k по вероятностям выбирает тех же, что по логитам.
+        let (mut w, idx) = if self.cfg.norm_topk_prob {
+            let (vals, idx) = logits.topk_rows(k).map_err(ferr)?;
+            (softmax_dim(&vals, 1).map_err(ferr)?, idx)
+        } else {
+            softmax_dim(&logits, 1).and_then(|p| p.topk_rows(k)).map_err(ferr)?
+        };
         let idx_flat = idx.reshape(vec![k]).and_then(|t| t.contiguous()).map_err(ferr)?;
         if let Some(scale) = &self.per_expert_scale_dev {
             let g = scale
@@ -3561,6 +3591,10 @@ impl MoeFfn {
             return Ok(None);
         }
         let t = x.dims()[0];
+        // Слитое ядро умножает выход на sigmoid-гейт — у shared-эксперта без гейта его нет.
+        if self.cfg.ext.shared_ungated {
+            return Ok(None);
+        }
         if t > 4 || !self.device.is_cuda() || x.dtype() != DType::F16 || self.compute != DType::F16 || self.cfg.activation != Activation::Silu || !x.is_contiguous() {
             return Ok(None);
         }

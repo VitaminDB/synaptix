@@ -398,6 +398,7 @@ impl HybridConfig {
                 norm_topk_prob: raw.norm_topk_prob,
                 mlp_only_layers: raw.mlp_only_layers.clone(),
                 decoder_sparse_step: raw.decoder_sparse_step.max(1),
+                shared_ungated: false,
             }),
             rope_scaling: {
                 let rs = &raw.rope_parameters.scaling;
