@@ -15,7 +15,9 @@ use crate::{Error, Frame, Result, Upscaler};
 pub const ARCH: &str = synaptix_video_kandinsky_vsr::ARCH;
 
 pub struct Kandinsky {
-    m: KandinskyVsr,
+    /// `Option` — чтобы в `Drop` сначала отпустить веса, затем вернуть пулы драйверу.
+    m: Option<KandinskyVsr>,
+    ordinal: usize,
     scale: u32,
     window: usize,
     overlap: usize,
@@ -47,7 +49,8 @@ impl Kandinsky {
         let m = KandinskyVsr::load(path, Device::Cuda(ordinal), DType::BF16).map_err(err)?;
         let window = std::env::var("VSR_WINDOW").ok().and_then(|s| s.parse().ok()).unwrap_or(121usize);
         Ok(Self {
-            m,
+            m: Some(m),
+            ordinal,
             scale,
             window,
             overlap: 9,
@@ -80,7 +83,8 @@ impl Kandinsky {
             return Ok(());
         }
         let clip = VideoFrames { w: self.w, h: self.h, frames: std::mem::take(&mut self.buf) };
-        let (out, _) = self.m.upscale(&clip, self.scale as f32, self.seed, &mut |_, _| {}).map_err(err)?;
+        let m = self.m.as_ref().ok_or_else(|| err("модель закрыта"))?;
+        let (out, _) = m.upscale(&clip, self.scale as f32, self.seed, &mut |_, _| {}).map_err(err)?;
         self.seed = self.seed.wrapping_add(1);
         self.out_w = out.w as u32;
         self.out_h = out.h as u32;
@@ -160,5 +164,15 @@ impl Upscaler for Kandinsky {
         self.buf.clear();
         self.pending.clear();
         self.covered = 0;
+    }
+}
+
+impl Drop for Kandinsky {
+    /// Веса и активации — десятки гигабайт в пулах: без возврата драйверу
+    /// процесс (служба, редактор) держал бы их до выхода.
+    fn drop(&mut self) {
+        drop(self.m.take());
+        let _ = synaptix_core::device::cuda::synchronize_all(self.ordinal);
+        let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(self.ordinal);
     }
 }

@@ -267,7 +267,18 @@ impl KandinskyVsr {
             .unwrap();
         let (th, tw) = (bh / ts, bw / ts);
         if h < th || w < tw {
-            return Err(KandinskyVsrError::Config(format!("видео {w}×{h} меньше плитки {tw}×{th} при ×{ts}")));
+            // Меньше плитки: дополнить повтором края (оригинал на таком падает),
+            // увеличить и обрезать.
+            let (ph, pw) = (h.max(th), w.max(tw));
+            let rows: Vec<u32> = (0..ph).map(|y| y.min(h - 1) as u32).collect();
+            let cols: Vec<u32> = (0..pw).map(|x| x.min(w - 1) as u32).collect();
+            let padded = video
+                .index_select(3, &Tensor::from_vec(rows, vec![ph], video.device())?)?
+                .index_select(4, &Tensor::from_vec(cols, vec![pw], video.device())?)?
+                .contiguous()?;
+            let (out, st) = self.upscale_clip_inner(&padded, scale, seed, noise, progress)?;
+            let out = out.narrow(3, 0, h * ts)?.narrow(4, 0, w * ts)?.contiguous()?;
+            return Ok((out, st));
         }
         let tops = tile_positions(h, th, self.min_overlap, SNAP);
         let lefts = tile_positions(w, tw, self.min_overlap, SNAP);
