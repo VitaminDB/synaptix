@@ -18,11 +18,13 @@ memmap2               = { workspace = true }
 serde_json            = { workspace = true }
 thiserror             = { workspace = true }
 synaptix-video-kandinsky-vsr = { workspace = true, optional = true }
+# Kandinsky готовит кадры и латенты на CPU — нужен и CPU-бэкенд тензоров.
+synaptix-kernels-cpu = { workspace = true, optional = true }
 
 [features]
 default = ["kandinsky"]
 # Kandinsky 6 Video SR (DiT + K-VAE, офлайн: окна по 121 кадру) — тянет движок synaptix-nn.
-kandinsky = ["dep:synaptix-video-kandinsky-vsr"]
+kandinsky = ["dep:synaptix-video-kandinsky-vsr", "dep:synaptix-kernels-cpu"]
 
 [dev-dependencies]
 synaptix-kernels-cpu = { workspace = true }
