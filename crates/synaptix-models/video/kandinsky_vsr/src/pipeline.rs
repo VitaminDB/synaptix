@@ -456,8 +456,11 @@ impl KandinskyVsr {
             return Err(KandinskyVsrError::Config("нет кадров".into()));
         }
         let n = n0 + (TEMPORAL - (n0 - 1) % TEMPORAL) % TEMPORAL;
-        let (mut h, mut w) = (v.h / SNAP * SNAP, v.w / SNAP * SNAP);
         let pre = (scale - 2.25).abs() < 1e-6;
+        // ×2 / ×4: стороны дополняются повтором края до кратных 16, выход
+        // обрезается обратно (оригинал округляет вниз и теряет край кадра).
+        // ×2,25 — как у оригинала: вниз до кратных 16, затем билинейно ×1,125.
+        let (mut h, mut w) = if pre { (v.h / SNAP * SNAP, v.w / SNAP * SNAP) } else { (v.h.div_ceil(SNAP) * SNAP, v.w.div_ceil(SNAP) * SNAP) };
         let (th, tw) = if pre {
             (((h as f64 * 1.125 / SNAP as f64).round() as usize) * SNAP, ((w as f64 * 1.125 / SNAP as f64).round() as usize) * SNAP)
         } else {
@@ -472,7 +475,7 @@ impl KandinskyVsr {
                         let val = if pre {
                             bilinear(src, v.w, ch, (y as f32 + 0.5) * h as f32 / th as f32 - 0.5, (x as f32 + 0.5) * w as f32 / tw as f32 - 0.5, w, h)
                         } else {
-                            src[(y * v.w + x) * 3 + ch] as f32 / 255.0 * 2.0 - 1.0
+                            src[(y.min(v.h - 1) * v.w + x.min(v.w - 1)) * 3 + ch] as f32 / 255.0 * 2.0 - 1.0
                         };
                         plane[f * th * tw + y * tw + x] = val;
                     }
@@ -486,15 +489,18 @@ impl KandinskyVsr {
         let video = Tensor::from_vec(data, vec![1, 3, n, h, w], self.device)?;
         let (out, st) = self.upscale_clip(&video, if pre { 2.0 } else { scale }, seed, None, progress)?;
         let d = out.dims().to_vec();
-        let (oh, ow) = (d[3], d[4]);
+        let (fh, fw) = (d[3], d[4]);
+        let k = fh / h;
+        let (oh, ow) = if pre { (fh, fw) } else { (v.h * k, v.w * k) };
         let host = out.flatten_all()?.to_vec1::<f32>()?;
         let frames: Vec<Vec<u8>> = (0..n0)
             .into_par_iter()
             .map(|f| {
                 let mut px = vec![0u8; oh * ow * 3];
                 for i in 0..oh * ow {
+                    let (y, x) = (i / ow, i % ow);
                     for ch in 0..3 {
-                        let v = host[ch * n * oh * ow + f * oh * ow + i];
+                        let v = host[ch * n * fh * fw + f * fh * fw + y * fw + x];
                         px[i * 3 + ch] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
