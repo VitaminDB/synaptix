@@ -695,6 +695,54 @@ impl Backend for CudaBackend {
             scale,
         )
     }
+    fn nabla_select(&self, p: (&Storage, &Layout), list: &mut Storage, count: &mut Storage, h: usize, nb: usize, grid: (usize, usize, usize), win: (usize, usize, usize), thr: f32, _stream: &Stream) -> Result<()> {
+        let (ctx, stream) = ctx_stream_of(p.0, "nabla_select")?;
+        let k = crate::ops::attention::nabla::NablaKernels::for_context(&ctx)?;
+        crate::ops::attention::nabla::nabla_select(
+            &k,
+            &stream,
+            dptr(p.0, p.1.byte_offset(), "nabla_select: p")?,
+            dptr(list, 0, "nabla_select: list")?,
+            dptr(count, 0, "nabla_select: count")?,
+            h as u32,
+            nb as u32,
+            (grid.0 as u32, grid.1 as u32, grid.2 as u32),
+            (win.0 as u32, win.1 as u32, win.2 as u32),
+            thr,
+        )
+    }
+    fn attention_nabla(&self, q: (&Storage, &Layout), k: (&Storage, &Layout), v: (&Storage, &Layout), list: (&Storage, &Layout), count: (&Storage, &Layout), out: &mut Storage, h: usize, nb: usize, scale: f32, _stream: &Stream) -> Result<()> {
+        let (ctx, stream) = ctx_stream_of(q.0, "attention_nabla")?;
+        let kern = crate::ops::attention::nabla::NablaKernels::for_context(&ctx)?;
+        crate::ops::attention::nabla::attn_nabla(
+            &kern,
+            &stream,
+            dptr(q.0, q.1.byte_offset(), "attention_nabla: q")?,
+            dptr(k.0, k.1.byte_offset(), "attention_nabla: k")?,
+            dptr(v.0, v.1.byte_offset(), "attention_nabla: v")?,
+            dptr(out, 0, "attention_nabla: out")?,
+            dptr(list.0, list.1.byte_offset(), "attention_nabla: list")?,
+            dptr(count.0, count.1.byte_offset(), "attention_nabla: count")?,
+            h as u32,
+            nb as u32,
+            scale,
+        )
+    }
+    fn chan_rms_mod(&self, x: (&Storage, &Layout), gamma: (&Storage, &Layout), y: Option<(&Storage, &Layout)>, b: Option<(&Storage, &Layout)>, tmap: Option<(&Storage, &Layout)>, out: &mut Storage, dims: [usize; 9], scale: f32, silu: bool, _stream: &Stream) -> Result<()> {
+        let (ctx, stream) = ctx_stream_of(x.0, "chan_rms_mod")?;
+        let k = crate::ops::norm::chan_mod::ChanModKernels::for_context(&ctx)?;
+        let opt = |t: Option<(&Storage, &Layout)>, w: &str| -> Result<u64> { match t { Some((s, l)) => dptr(s, l.byte_offset(), w), None => Ok(0) } };
+        let ptrs = [
+            dptr(x.0, x.1.byte_offset(), "chan_rms_mod: x")?,
+            dptr(gamma.0, gamma.1.byte_offset(), "chan_rms_mod: gamma")?,
+            opt(y, "chan_rms_mod: y")?,
+            opt(b, "chan_rms_mod: b")?,
+            opt(tmap, "chan_rms_mod: tmap")?,
+            dptr(out, 0, "chan_rms_mod: out")?,
+        ];
+        let d = dims.map(|v| v as i32);
+        crate::ops::norm::chan_mod::chan_mod(&k, &stream, x.1.dtype(), ptrs, d, scale, silu)
+    }
     fn attention_relpos(
         &self,
         q: (&Storage, &Layout),

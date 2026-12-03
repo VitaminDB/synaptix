@@ -3185,6 +3185,111 @@ impl Tensor {
         Ok((wrap(xo), wrap(no)))
     }
 
+    /// Канальная RMS-норма видео-VAE одним проходом: `self` `[1, C, T, H, W]`
+    /// BF16/F16, `gamma` `[C]` (любая форма с C элементами) →
+    /// `silu?(rnd(rnd(rnd(x/‖x‖)·scale)·γ)·y + b)`; `y/b` — малый латент
+    /// `[1, C, Tz, Hz, Wz]`, кадр — по `tmap` (I32 `[T]`, иначе тот же), сторона —
+    /// делением на `H/Hz`, `W/Wz` («ближайший» без растяжения в памяти).
+    pub fn chan_rms_mod(&self, gamma: &Tensor, scale: f32, yb: Option<(&Tensor, &Tensor)>, tmap: Option<&Tensor>, silu: bool) -> Result<Self> {
+        let d = self.dims();
+        if d.len() != 5 || d[0] != 1 || gamma.numel() != d[1] || gamma.dtype() != self.dtype() {
+            return Err(SynaptixError::Unsupported("chan_rms_mod: x [1, C, T, H, W], γ [C] того же типа"));
+        }
+        let c = |t: &Tensor| -> Result<Tensor> { if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous() } };
+        let x = c(self)?;
+        let g = c(gamma)?;
+        let (mut tz, mut hz, mut wz) = (d[2], d[3], d[4]);
+        let ybc = match yb {
+            Some((y, b)) => {
+                let yd = y.dims();
+                if yd.len() != 5 || yd[1] != d[1] || b.dims() != yd || y.dtype() != self.dtype() || b.dtype() != self.dtype() || d[3] % yd[3] != 0 || d[4] % yd[4] != 0 {
+                    return Err(SynaptixError::Unsupported("chan_rms_mod: y/b [1, C, Tz, Hz, Wz], стороны кратны"));
+                }
+                (tz, hz, wz) = (yd[2], yd[3], yd[4]);
+                Some((c(y)?, c(b)?))
+            }
+            None => None,
+        };
+        let tm = match tmap {
+            Some(t) => {
+                if t.dtype() != DType::I32 || t.numel() != d[2] {
+                    return Err(SynaptixError::Unsupported("chan_rms_mod: tmap I32 [T]"));
+                }
+                Some(c(t)?)
+            }
+            None => None,
+        };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(x.numel()), self.device())?;
+        backend.chan_rms_mod(
+            (&x.storage, &x.layout),
+            (&g.storage, &g.layout),
+            ybc.as_ref().map(|(y, _)| (&*y.storage, &y.layout)),
+            ybc.as_ref().map(|(_, b)| (&*b.storage, &b.layout)),
+            tm.as_ref().map(|t| (&*t.storage, &t.layout)),
+            &mut out,
+            [d[1], d[2], d[3], d[4], tz, hz, wz, d[3] / hz, d[4] / wz],
+            scale,
+            silu,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out), Layout::contiguous(Shape::new(d.to_vec()), self.dtype())))
+    }
+
+    /// NABLA: по карте `self` F32 `[h, nb, nb]` (softmax средних q/k блоков)
+    /// выбрать блоки ключей — накопленная по возрастанию масса ≥ `1 − thr` или
+    /// окно STA с полуширинами `win` по сетке блоков `grid = (nt, nh, nw)`.
+    /// → (список I32 `[h, nb, nb]`, число I32 `[h, nb]`).
+    pub fn nabla_select(&self, grid: (usize, usize, usize), win: (usize, usize, usize), thr: f32) -> Result<(Self, Self)> {
+        let d = self.dims();
+        if d.len() != 3 || d[1] != d[2] || self.dtype() != DType::F32 || grid.0 * grid.1 * grid.2 != d[1] {
+            return Err(SynaptixError::Unsupported("nabla_select: F32 [h, nb, nb], nb = nt·nh·nw"));
+        }
+        let (h, nb) = (d[0], d[1]);
+        let p = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let mut list = backend.alloc_uninit(DType::I32.bytes_for_numel(h * nb * nb), self.device())?;
+        let mut count = backend.alloc_uninit(DType::I32.bytes_for_numel(h * nb), self.device())?;
+        backend.nabla_select((&p.storage, &p.layout), &mut list, &mut count, h, nb, grid, win, thr, &stream)?;
+        Ok((
+            Tensor::from_parts(Arc::new(list), Layout::contiguous(Shape::new(vec![h, nb, nb]), DType::I32)),
+            Tensor::from_parts(Arc::new(count), Layout::contiguous(Shape::new(vec![h, nb]), DType::I32)),
+        ))
+    }
+
+    /// Разреженное по блокам (64 токена) внимание: `self`/`k`/`v` BF16
+    /// `[S, h·64]`, `list`/`count` — из [`Tensor::nabla_select`].
+    pub fn attention_nabla(&self, k: &Tensor, v: &Tensor, list: &Tensor, count: &Tensor, heads: usize, scale: f32) -> Result<Self> {
+        let d = self.dims();
+        if d.len() != 2 || d[1] != heads * 64 || d[0] % 64 != 0 || k.dims() != d || v.dims() != d || self.dtype() != DType::BF16 {
+            return Err(SynaptixError::Unsupported("attention_nabla: BF16 [S, h·64], S кратно 64"));
+        }
+        let nb = d[0] / 64;
+        if list.dims() != [heads, nb, nb] || count.dims() != [heads, nb] {
+            return Err(SynaptixError::Unsupported("attention_nabla: список [h, nb, nb] и число [h, nb]"));
+        }
+        let c = |t: &Tensor| -> Result<Tensor> { if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous() } };
+        let (q, k, v, l, n) = (c(self)?, c(k)?, c(v)?, c(list)?, c(count)?);
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(q.numel()), self.device())?;
+        backend.attention_nabla(
+            (&q.storage, &q.layout),
+            (&k.storage, &k.layout),
+            (&v.storage, &v.layout),
+            (&l.storage, &l.layout),
+            (&n.storage, &n.layout),
+            &mut out,
+            heads,
+            nb,
+            scale,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out), Layout::contiguous(Shape::new(d.to_vec()), self.dtype())))
+    }
+
     /// Внимание одной широкой головы `d = 512` (mid-блок VAE): `self`/`k`/`v`
     /// BF16 `[b, n, 512]` → `[b, n, 512]`, без матрицы оценок.
     pub fn attention_wide(&self, k: &Tensor, v: &Tensor, scale: f32) -> Result<Self> {

@@ -1036,6 +1036,27 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("attention_wide не поддержан этим backend"))
     }
 
+    /// NABLA: выбор блоков ключей по карте `p` F32 `[h, nb, nb]` → список I32
+    /// `[h, nb, nb]` и число I32 `[h, nb]`; `grid`/`win` — сетка блоков и
+    /// полуширины окна STA.
+    #[allow(clippy::too_many_arguments)]
+    fn nabla_select(&self, _p: (&Storage, &Layout), _list: &mut Storage, _count: &mut Storage, _h: usize, _nb: usize, _grid: (usize, usize, usize), _win: (usize, usize, usize), _thr: f32, _stream: &Stream) -> Result<()> {
+        Err(SynaptixError::Unsupported("nabla_select не поддержан этим backend"))
+    }
+
+    /// Разреженное по блокам внимание: q/k/v/out BF16 `[nb·64, h·64]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_nabla(&self, _q: (&Storage, &Layout), _k: (&Storage, &Layout), _v: (&Storage, &Layout), _list: (&Storage, &Layout), _count: (&Storage, &Layout), _out: &mut Storage, _h: usize, _nb: usize, _scale: f32, _stream: &Stream) -> Result<()> {
+        Err(SynaptixError::Unsupported("attention_nabla не поддержан этим backend"))
+    }
+
+    /// Канальная RMS-норма видео-VAE `[C, T, H, W]` (+ модуляция малым латентом
+    /// `y/b [C, Tz, Hz, Wz]` по таблице кадров `tmap` I32 `[T]`, + SiLU).
+    #[allow(clippy::too_many_arguments)]
+    fn chan_rms_mod(&self, _x: (&Storage, &Layout), _gamma: (&Storage, &Layout), _y: Option<(&Storage, &Layout)>, _b: Option<(&Storage, &Layout)>, _tmap: Option<(&Storage, &Layout)>, _out: &mut Storage, _dims: [usize; 9], _scale: f32, _silu: bool, _stream: &Stream) -> Result<()> {
+        Err(SynaptixError::Unsupported("chan_rms_mod не поддержан этим backend"))
+    }
+
     fn attention_relpos(
         &self,
         _q: (&Storage, &Layout),

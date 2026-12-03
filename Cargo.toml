@@ -51,6 +51,7 @@ members = [
     "crates/synaptix-models/vlm/minicpm_v",
     "crates/synaptix-models/vlm/unlimited_svg",
     "crates/synaptix-models/image/kandinsky_sr",
+    "crates/synaptix-models/video/kandinsky_vsr",
     "crates/synaptix-models/asr/whisper",
     "crates/synaptix-models/asr/gigaam",
     "crates/synaptix-models/asr/wav2vec2",
@@ -236,6 +237,7 @@ synaptix-vlm-qwen3    = { path = "crates/synaptix-models/vlm/qwen3_vl" }
 synaptix-vlm-minicpm  = { path = "crates/synaptix-models/vlm/minicpm_v" }
 synaptix-vlm-unlimited-svg = { path = "crates/synaptix-models/vlm/unlimited_svg" }
 synaptix-image-kandinsky-sr = { path = "crates/synaptix-models/image/kandinsky_sr" }
+synaptix-video-kandinsky-vsr = { path = "crates/synaptix-models/video/kandinsky_vsr" }
 synaptix-llm-common   = { path = "crates/synaptix-models/llm/common" }
 synaptix-llm-train    = { path = "crates/synaptix-models/llm/train" }
 synaptix-asr-whisper  = { path = "crates/synaptix-models/asr/whisper" }

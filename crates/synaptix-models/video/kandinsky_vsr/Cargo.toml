@@ -1,0 +1,22 @@
+[package]
+name = "synaptix-video-kandinsky-vsr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Kandinsky 6.0 Video Super-Resolution 2.0: tiled video upscaling x2/x4 (K-VAE, latent upscaler, NABLA sparse DiT, pi-Flow 2 steps), native Rust port."
+
+[dependencies]
+synaptix-core       = { workspace = true }
+synaptix-ops        = { workspace = true }
+synaptix-nn         = { workspace = true }
+synaptix-image-qwen = { workspace = true }
+serde_json          = { workspace = true }
+thiserror           = { workspace = true }
+rayon               = { workspace = true }
+
+[dev-dependencies]
+synaptix-kernels-cpu  = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }
+safetensors           = { workspace = true }
+image                 = { workspace = true }
