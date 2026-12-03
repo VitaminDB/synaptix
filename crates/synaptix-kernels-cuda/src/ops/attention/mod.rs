@@ -3,3 +3,4 @@ pub mod linear;
 pub mod prefill;
 pub mod relpos;
 pub mod sparse;
+pub mod wide;

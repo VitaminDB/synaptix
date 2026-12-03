@@ -291,3 +291,90 @@ extern "C" __global__ void group_norm_nhwc_bf16(
     const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* b, __nv_bfloat16* y,
     GroupNormParams p
 ) { groupnorm_nhwc_impl<__nv_bfloat16>(x, w, b, y, p); }
+
+// ---- NHWC, F16/BF16, C % 8 == 0: три прохода вместо одного блока на группу ----
+// Блоков `B·G` (32 на картинку) мало для всей карты, а чтение групп по 4–16
+// каналов с шагом C не сливается. Здесь: (1) частичные суммы по кускам пикселей
+// векторами по 8 каналов в double-аккумулятор `[B, G, 2]`, (2) нормировка
+// построчно векторами, среднее/разброс группы — из аккумулятора.
+#define GN_NHWC_THREADS 256
+#define GN_NHWC_PIX 256
+
+template <typename T>
+__device__ __forceinline__ void gn_nhwc_stats_impl(const T* __restrict__ x, double* __restrict__ acc, int C, int HW, int G) {
+    __shared__ float s_sum[1024], s_sq[1024];
+    const int b = blockIdx.y;
+    const int nvec = C >> 3;  // векторов на пиксель; GN_NHWC_THREADS % nvec == 0
+    const int per_group = C / G;
+    for (int i = threadIdx.x; i < G; i += blockDim.x) { s_sum[i] = 0.f; s_sq[i] = 0.f; }
+    __syncthreads();
+    const int v = threadIdx.x % nvec;
+    const int p0 = blockIdx.x * GN_NHWC_PIX;
+    const int p1 = min(p0 + GN_NHWC_PIX, HW);
+    float ls[8], lq[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { ls[j] = 0.f; lq[j] = 0.f; }
+    const T* xb = x + (long long)b * HW * C;
+    for (int p = p0 + threadIdx.x / nvec; p < p1; p += GN_NHWC_THREADS / nvec) {
+        float vals[8];
+        load_vec(xb + (long long)p * C + v * 8, vals);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { ls[j] += vals[j]; lq[j] += vals[j] * vals[j]; }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int g = (v * 8 + j) / per_group;
+        atomicAdd(&s_sum[g], ls[j]);
+        atomicAdd(&s_sq[g], lq[j]);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < G; i += blockDim.x) {
+        atomicAdd(&acc[((long long)b * G + i) * 2], (double)s_sum[i]);
+        atomicAdd(&acc[((long long)b * G + i) * 2 + 1], (double)s_sq[i]);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void gn_nhwc_apply_impl(const T* __restrict__ x, const T* __restrict__ w, const T* __restrict__ bb,
+                                                   const double* __restrict__ acc, T* __restrict__ y, int C, int HW, int G,
+                                                   int B, float eps, int silu) {
+    __shared__ float s_mean[1024], s_rstd[1024];
+    const int per_group = C / G;
+    const double n = (double)per_group * HW;
+    for (int i = threadIdx.x; i < B * G; i += blockDim.x) {
+        const double m = acc[2 * i] / n;
+        double var = acc[2 * i + 1] / n - m * m;
+        if (var < 0.0) var = 0.0;
+        s_mean[i] = (float)m;
+        s_rstd[i] = rsqrtf((float)var + eps);
+    }
+    __syncthreads();
+    const long long nvec_total = (long long)B * HW * (C >> 3);
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < nvec_total; i += (long long)gridDim.x * blockDim.x) {
+        const long long e = i * 8;
+        const int c0 = (int)(e % C);
+        const int b = (int)(e / ((long long)HW * C));
+        float vals[8];
+        load_vec(x + e, vals);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int gi = b * G + (c0 + j) / per_group;
+            float nv = (vals[j] - s_mean[gi]) * s_rstd[gi];
+            if (w) nv = nv * load_f32(w + c0 + j) + load_f32(bb + c0 + j);
+            if (silu) nv = nv / (1.f + __expf(-nv));
+            vals[j] = nv;
+        }
+        store_vec(y + e, vals);
+    }
+}
+
+#define GN_NHWC_ENTRY(T, SUF)                                                                                     \
+  extern "C" __global__ void __launch_bounds__(GN_NHWC_THREADS) gn_nhwc_stats_##SUF(const T* x, double* acc, int C, int HW, int G) { \
+    gn_nhwc_stats_impl<T>(x, acc, C, HW, G);                                                                      \
+  }                                                                                                               \
+  extern "C" __global__ void __launch_bounds__(GN_NHWC_THREADS) gn_nhwc_apply_##SUF(const T* x, const T* w, const T* bb, const double* acc, T* y, \
+                                                               int C, int HW, int G, int B, float eps, int silu) { \
+    gn_nhwc_apply_impl<T>(x, w, bb, acc, y, C, HW, G, B, eps, silu);                                              \
+  }
+GN_NHWC_ENTRY(__nv_bfloat16, bf16)
+GN_NHWC_ENTRY(__half, f16)

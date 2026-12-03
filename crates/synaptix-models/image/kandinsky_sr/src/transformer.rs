@@ -122,6 +122,11 @@ fn norm_rope(x: &Tensor, w: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tenso
     apply_rope(&n, cos, sin)
 }
 
+/// Слитые ядра DiT (`dit_mod`): BF16/F16 на карте; `KSR_FUSED=0` — прежний путь.
+fn fused_on(x: &Tensor) -> bool {
+    x.device().is_cuda() && matches!(x.dtype(), DType::BF16 | DType::F16) && std::env::var("KSR_FUSED").as_deref() != Ok("0")
+}
+
 fn attend(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let scale = 1.0 / (q.dims()[3] as f32).sqrt();
     if q.device().is_cuda() && matches!(q.dtype(), DType::BF16 | DType::F16) {
@@ -195,7 +200,6 @@ impl KandinskyDit {
         let (gh, gw) = (hh / ph, ww / pw);
         let s = gh * gw;
         let d = cfg.model_dim;
-        let (heads, hd) = (cfg.heads(), cfg.head_dim());
 
         // [C, gh, ph, gw, pw] → [gh, gw, ph, pw, C] → [1, S, ph·pw·C].
         let patches = latent
@@ -210,20 +214,15 @@ impl KandinskyDit {
         let pos: Vec<[i32; 3]> = (0..gh).flat_map(|h| (0..gw).map(move |w| [0, h as i32, w as i32])).collect();
         let (cos, sin) = build_rope(&pos, &cfg.axes_dims, self.device)?;
 
+        if fused_on(&x) {
+            let n = self.blocks_fused(x, ti, &cos, &sin, s)?;
+            return self.finish(&n, gh, gw, hh, ww);
+        }
         for b in &self.blocks {
             let (sh1, sc1, g1) = (b.mod_row(ti, 0, d)?, b.mod_row(ti, 1, d)?, b.mod_row(ti, 2, d)?);
             let n1 = modulate(&x, &sh1, &sc1, self.dtype)?;
-            let q = b.q.forward(&n1)?.reshape((1, s, heads, hd))?;
-            let k = b.k.forward(&n1)?.reshape((1, s, heads, hd))?;
-            let v = b.v.forward(&n1)?.reshape((1, s, heads, hd))?;
+            let a = self.attention(b, &n1, &cos, &sin, s)?;
             drop(n1);
-            let q = norm_rope(&q, &b.norm_q, &cos, &sin)?.transpose(1, 2)?.contiguous()?;
-            let k = norm_rope(&k, &b.norm_k, &cos, &sin)?.transpose(1, 2)?.contiguous()?;
-            let v = v.transpose(1, 2)?.contiguous()?;
-            let a = attend(&q, &k, &v)?;
-            drop((q, k, v));
-            let a = a.transpose(1, 2)?.contiguous()?.reshape((1, s, d))?;
-            let a = b.o.forward(&a)?;
             x = gated_add(&x, &g1, &a)?;
             drop(a);
             let bias = b.xattn_bias.narrow(0, ti, 1)?.contiguous()?.reshape((1, 1, d))?;
@@ -231,18 +230,94 @@ impl KandinskyDit {
 
             let (sh2, sc2, g2) = (b.mod_row(ti, 3, d)?, b.mod_row(ti, 4, d)?, b.mod_row(ti, 5, d)?);
             let n2 = modulate(&x, &sh2, &sc2, self.dtype)?;
-            let h = b.ff_in.forward(&n2)?;
+            let f = self.feed_forward(b, &n2)?;
             drop(n2);
-            let h = h.gelu_exact()?;
-            let f = b.ff_out.forward(&h)?;
-            drop(h);
             x = gated_add(&x, &g2, &f)?;
         }
 
         let (shift, scale) = self.out_modulation(ti)?;
         let n = modulate(&x, &shift, &scale, self.dtype)?;
         drop(x);
-        let y = self.out.forward(&n)?.to_dtype(DType::F32)?;
+        self.finish(&n, gh, gw, hh, ww)
+    }
+
+    fn attention(&self, b: &Block, n1: &Tensor, cos: &Tensor, sin: &Tensor, s: usize) -> Result<Tensor> {
+        let (heads, hd, d) = (self.cfg.heads(), self.cfg.head_dim(), self.cfg.model_dim);
+        let q = b.q.forward(n1)?.reshape((1, s, heads, hd))?;
+        let k = b.k.forward(n1)?.reshape((1, s, heads, hd))?;
+        let v = b.v.forward(n1)?.reshape((1, s, heads, hd))?;
+        let q = norm_rope(&q, &b.norm_q, cos, sin)?;
+        let k = norm_rope(&k, &b.norm_k, cos, sin)?;
+        // [B, S, H, D] прямо в flash-ядро — без перекладок под [B, H, S, D].
+        if q.device().is_cuda() && std::env::var("KSR_BSHD").as_deref() != Ok("0") {
+            match q.flash_attention_bshd(&k, &v, 1.0 / (hd as f32).sqrt(), false) {
+                Ok(a) => return b.o.forward(&a.reshape((1, s, d))?),
+                Err(SynaptixError::Unsupported(_)) | Err(SynaptixError::NonContiguous) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let q = q.transpose(1, 2)?.contiguous()?;
+        let k = k.transpose(1, 2)?.contiguous()?;
+        let v = v.transpose(1, 2)?.contiguous()?;
+        let a = attend(&q, &k, &v)?;
+        drop((q, k, v));
+        let a = a.transpose(1, 2)?.contiguous()?.reshape((1, s, d))?;
+        b.o.forward(&a)
+    }
+
+    fn feed_forward(&self, b: &Block, n2: &Tensor) -> Result<Tensor> {
+        let h = b.ff_in.forward(n2)?.gelu_exact()?;
+        b.ff_out.forward(&h)
+    }
+
+    /// Блоки через слитое ядро `dit_mod`: остаток с гейтом, запечённый сдвиг и
+    /// LN-модуляция следующей нормы — одним проходом по строке. Возвращает
+    /// модулированный вход выходного слоя.
+    fn blocks_fused(&self, x: Tensor, ti: usize, cos: &Tensor, sin: &Tensor, s: usize) -> Result<Tensor> {
+        let d = self.cfg.model_dim;
+        let rows = |b: &Block| -> Result<Vec<Tensor>> { (0..6).map(|j| b.mod_row(ti, j, d)).collect() };
+        let pick = |t: (Option<Tensor>, Option<Tensor>)| -> Result<(Tensor, Tensor)> {
+            match t {
+                (Some(a), Some(b)) => Ok((a, b)),
+                _ => Err(SynaptixError::Other("dit_mod: нет выхода".into())),
+            }
+        };
+        let m0 = rows(&self.blocks[0])?;
+        let mut n1 = x.dit_mod(None, None, None, Some(&m0[1]), Some(&m0[0]), LN_EPS, false, true)?.1.ok_or_else(|| SynaptixError::Other("dit_mod".into()))?;
+        let mut x = x;
+        let mut m = m0;
+        let (out_shift, out_scale) = self.out_modulation(ti)?;
+        for (i, b) in self.blocks.iter().enumerate() {
+            let a = self.attention(b, &n1, cos, sin, s)?;
+            let bias = b.xattn_bias.narrow(0, ti, 1)?.contiguous()?;
+            let (x2, n2) = pick(x.dit_mod(Some(&a), Some(&m[2]), Some(&bias), Some(&m[4]), Some(&m[3]), LN_EPS, true, true)?)?;
+            drop(a);
+            let f = self.feed_forward(b, &n2)?;
+            drop(n2);
+            match self.blocks.get(i + 1) {
+                Some(next) => {
+                    let mn = rows(next)?;
+                    let (x3, nn) = pick(x2.dit_mod(Some(&f), Some(&m[5]), None, Some(&mn[1]), Some(&mn[0]), LN_EPS, true, true)?)?;
+                    x = x3;
+                    n1 = nn;
+                    m = mn;
+                }
+                None => {
+                    return x2
+                        .dit_mod(Some(&f), Some(&m[5]), None, Some(&out_scale), Some(&out_shift), LN_EPS, false, true)?
+                        .1
+                        .ok_or_else(|| SynaptixError::Other("dit_mod".into()));
+                }
+            }
+        }
+        Err(SynaptixError::Other("kandinsky-sr: нет блоков".into()))
+    }
+
+    /// Выходной слой по модулированному входу `[1, S, d]` → латент `[1, C, H, W]` F32.
+    fn finish(&self, n: &Tensor, gh: usize, gw: usize, hh: usize, ww: usize) -> Result<Tensor> {
+        let cfg = &self.cfg;
+        let (ph, pw) = (cfg.patch_size[1], cfg.patch_size[2]);
+        let y = self.out.forward(n)?.to_dtype(DType::F32)?;
         // [1, S, C·ph·pw] → [gh, gw, C, ph, pw] → [C, gh, ph, gw, pw].
         let co = cfg.out_visual_dim;
         y.reshape(vec![gh, gw, co, ph, pw])?.permute([2, 0, 3, 1, 4])?.contiguous()?.reshape((1, co, hh, ww))

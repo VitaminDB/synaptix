@@ -10,6 +10,7 @@
 //! `GroupNorm`+SiLU → `conv_out`. Все нормы — `GroupNorm` с `eps=1e-6`,
 //! активация SiLU, как в `diffusers`.
 
+use synaptix_core::dtype::DType;
 use synaptix_core::error::{Result, SynaptixError};
 use synaptix_core::tensor::Tensor;
 
@@ -106,6 +107,30 @@ impl Conv2dLayer {
         Self::load_strided(get, prefix, (1, 1), padding)
     }
 
+    fn out_hw(&self, h: usize, w: usize) -> (usize, usize) {
+        let (kh, kw) = (self.weight.dims()[2], self.weight.dims()[3]);
+        ((h + 2 * self.padding.0 - kh) / self.stride.0 + 1, (w + 2 * self.padding.1 - kw) / self.stride.1 + 1)
+    }
+
+    /// NHWC → NHWC (`[B,H,W,C]`), опционально с остатком в эпилоге. Нет NHWC-ядра
+    /// (каналы не кратны 8 и т. п.) — через NCHW.
+    fn forward_nhwc(&self, x: &Tensor, residual: Option<&Tensor>) -> Result<Tensor> {
+        let d = x.dims();
+        let (oh, ow) = self.out_hw(d[1], d[2]);
+        match x.conv2d_nhwc_io(&self.weight, self.bias.as_ref(), residual, None, self.stride, self.padding, oh, ow) {
+            Ok(t) => Ok(t),
+            Err(SynaptixError::Unsupported(_)) | Err(SynaptixError::NonContiguous) => {
+                let y = self.forward(&to_nchw(x)?)?;
+                let y = to_nhwc(&y)?;
+                match residual {
+                    Some(r) => y.add(r),
+                    None => Ok(y),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn load_strided<F>(get: &F, prefix: &str, stride: (usize, usize), padding: (usize, usize)) -> Result<Self>
     where
         F: Fn(&str) -> Result<Tensor>,
@@ -129,6 +154,10 @@ struct GroupNormLayer {
 impl GroupNormLayer {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         group_norm(x, Some(&self.weight), Some(&self.bias), self.num_groups, self.eps)
+    }
+
+    fn forward_nhwc(&self, x: &Tensor, silu: bool) -> Result<Tensor> {
+        synaptix_ops::norm::group_norm_nhwc(x, Some(&self.weight), Some(&self.bias), self.num_groups, self.eps, silu)
     }
 
     /// Fused GN + SiLU (один kernel-launch вместо `norm.forward(x).silu()`).
@@ -174,6 +203,17 @@ impl ResnetBlock2D {
         self.conv2.forward_add(&h, &res)
     }
 
+    fn forward_nhwc(&self, x: &Tensor) -> Result<Tensor> {
+        let h = self.norm1.forward_nhwc(x, true)?;
+        let h = self.conv1.forward_nhwc(&h, None)?;
+        let h = self.norm2.forward_nhwc(&h, true)?;
+        let res = match &self.shortcut {
+            Some(c) => c.forward_nhwc(x, None)?,
+            None => x.clone(),
+        };
+        self.conv2.forward_nhwc(&h, Some(&res))
+    }
+
     fn load<F>(get: &F, prefix: &str, in_ch: usize, out_ch: usize, ng: usize, eps: f32) -> Result<Self>
     where
         F: Fn(&str) -> Result<Tensor>,
@@ -212,9 +252,35 @@ impl VaeAttention {
         let gh = self.group_norm.forward(x)?;
         // [B,C,H,W] -> [B,C,HW] -> [B,HW,C]
         let seq = gh.reshape(vec![b, c, hw])?.permute(vec![0, 2, 1])?.contiguous()?;
-        let q = self.to_q.forward(&seq)?.reshape(vec![b, 1, hw, c])?;
-        let k = self.to_k.forward(&seq)?.reshape(vec![b, 1, hw, c])?;
-        let v = self.to_v.forward(&seq)?.reshape(vec![b, 1, hw, c])?;
+        let out = self.core(&seq, b, hw, c)?;
+        // [B,HW,C] -> [B,C,HW] -> [B,C,H,W]
+        let out = out.permute(vec![0, 2, 1])?.contiguous()?.reshape(vec![b, c, h, w])?;
+        out.add(x)
+    }
+
+    /// NHWC `[B,H,W,C]`: последовательность — это сама картинка, без перестановок.
+    fn forward_nhwc(&self, x: &Tensor) -> Result<Tensor> {
+        let d = x.dims();
+        let (b, h, w, c) = (d[0], d[1], d[2], d[3]);
+        let gh = self.group_norm.forward_nhwc(x, false)?;
+        let out = self.core(&gh.reshape(vec![b, h * w, c])?, b, h * w, c)?;
+        out.reshape(vec![b, h, w, c])?.add(x)
+    }
+
+    /// q/k/v → внимание → to_out по последовательности `[B, HW, C]`.
+    fn core(&self, seq: &Tensor, b: usize, hw: usize, c: usize) -> Result<Tensor> {
+        let scale = 1.0 / (self.channels as f32).sqrt();
+        if seq.device().is_cuda() && seq.dtype() == DType::BF16 && c == 512 && std::env::var("SYN_VAE_WIDE_ATTN").as_deref() != Ok("0") {
+            let (q, k, v) = (self.to_q.forward(seq)?, self.to_k.forward(seq)?, self.to_v.forward(seq)?);
+            match q.attention_wide(&k, &v, scale) {
+                Ok(a) => return self.to_out.forward(&a),
+                Err(SynaptixError::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let q = self.to_q.forward(seq)?.reshape(vec![b, 1, hw, c])?;
+        let k = self.to_k.forward(seq)?.reshape(vec![b, 1, hw, c])?;
+        let v = self.to_v.forward(seq)?.reshape(vec![b, 1, hw, c])?;
         let scale = 1.0 / (self.channels as f32).sqrt();
         // Одна голова на всё полотно: при 1024² (латент 128×128) матрица
         // очков `[HW, HW]` в F32 — 1 ГБ, и ещё столько же у softmax. Порции
@@ -237,10 +303,7 @@ impl VaeAttention {
             scaled_dot_attention(&q, &k, &v, scale, None)?
         };
         let attn = attn.reshape(vec![b, hw, c])?;
-        let out = self.to_out.forward(&attn)?;
-        // [B,HW,C] -> [B,C,HW] -> [B,C,H,W]
-        let out = out.permute(vec![0, 2, 1])?.contiguous()?.reshape(vec![b, c, h, w])?;
-        out.add(x)
+        self.to_out.forward(&attn)
     }
 
     fn load<F>(get: &F, prefix: &str, channels: usize, ng: usize, eps: f32) -> Result<Self>
@@ -283,6 +346,48 @@ fn upsample_nearest2x(x: &Tensor) -> Result<Tensor> {
     let xh = xw.reshape(vec![b, c, h, 1, w * 2])?;
     let xh = Tensor::cat(&[&xh, &xh], 3)?.contiguous()?.reshape(vec![b, c, h * 2, w * 2])?;
     xh.contiguous()
+}
+
+/// VAE в NHWC целиком (CUDA, F16/BF16): перестановка раскладки только на
+/// входе и выходе, свёртки NHWC→NHWC со слитыми bias и остатком.
+/// `SYN_VAE_NHWC=0` — прежний NCHW-путь.
+fn nhwc_on(x: &Tensor) -> bool {
+    x.device().is_cuda() && matches!(x.dtype(), DType::F16 | DType::BF16) && std::env::var("SYN_VAE_NHWC").as_deref() != Ok("0")
+}
+
+fn to_nhwc(x: &Tensor) -> Result<Tensor> {
+    match x.nchw_to_nhwc() {
+        Ok(t) => Ok(t),
+        Err(SynaptixError::Unsupported(_)) => x.permute(vec![0, 2, 3, 1])?.contiguous(),
+        Err(e) => Err(e),
+    }
+}
+
+fn to_nchw(x: &Tensor) -> Result<Tensor> {
+    match x.nhwc_to_nchw() {
+        Ok(t) => Ok(t),
+        Err(SynaptixError::Unsupported(_)) => x.permute(vec![0, 3, 1, 2])?.contiguous(),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ближайший ×2 по H и W в NHWC.
+fn upsample_nearest2x_nhwc(x: &Tensor) -> Result<Tensor> {
+    let d = x.dims();
+    let (b, h, w, c) = (d[0], d[1], d[2], d[3]);
+    let xw = x.reshape(vec![b, h, w, 1, c])?;
+    let xw = Tensor::cat(&[&xw, &xw], 3)?.reshape(vec![b, h, 1, 2 * w, c])?;
+    Tensor::cat(&[&xw, &xw], 2)?.reshape(vec![b, 2 * h, 2 * w, c])?.contiguous()
+}
+
+/// `F.pad(x,(0,1,0,1))` в NHWC.
+fn pad_bottom_right_nhwc(x: &Tensor) -> Result<Tensor> {
+    let d = x.dims();
+    let (b, h, w, c) = (d[0], d[1], d[2], d[3]);
+    let right = Tensor::zeros(vec![b, h, 1, c], x.dtype(), x.device())?;
+    let x = Tensor::cat(&[x, &right], 2)?;
+    let bottom = Tensor::zeros(vec![b, 1, w + 1, c], x.dtype(), x.device())?;
+    Tensor::cat(&[&x, &bottom], 1)?.contiguous()
 }
 
 /// Асимметричный zero-pad справа и снизу на 1 (`F.pad(x,(0,1,0,1))`) — как в
@@ -385,6 +490,22 @@ impl AutoencoderKlDecoder {
             Some(pq) => pq.forward(z)?,
             None => z.clone(),
         };
+        if nhwc_on(&z) {
+            let mut h = self.conv_in.forward_nhwc(&to_nhwc(&z)?, None)?;
+            h = self.mid_resnet1.forward_nhwc(&h)?;
+            h = self.mid_attn.forward_nhwc(&h)?;
+            h = self.mid_resnet2.forward_nhwc(&h)?;
+            for ub in self.up_blocks.iter() {
+                for r in &ub.resnets {
+                    h = r.forward_nhwc(&h)?;
+                }
+                if let Some(up) = &ub.upsampler {
+                    h = up.forward_nhwc(&upsample_nearest2x_nhwc(&h)?, None)?;
+                }
+            }
+            let h = self.conv_norm_out.forward_nhwc(&h, true)?;
+            return self.conv_out.forward(&to_nchw(&h)?);
+        }
         let mut h = self.conv_in.forward(&z)?;
         h = self.mid_resnet1.forward(&h)?;
         h = self.mid_attn.forward(&h)?;
@@ -485,6 +606,26 @@ impl AutoencoderKlEncoder {
     /// `x: [B, in_channels, H, W]` → moments `[B, 2·latent_channels, h, w]`
     /// (после `quant_conv`), как `vae.encode(x).latent_dist.parameters`.
     pub fn encode(&self, x: &Tensor) -> Result<Tensor> {
+        if nhwc_on(x) {
+            let mut h = to_nhwc(&self.conv_in.forward(x)?)?;
+            for db in &self.down_blocks {
+                for r in &db.resnets {
+                    h = r.forward_nhwc(&h)?;
+                }
+                if let Some(ds) = &db.downsampler {
+                    h = ds.forward_nhwc(&pad_bottom_right_nhwc(&h)?, None)?;
+                }
+            }
+            h = self.mid_resnet1.forward_nhwc(&h)?;
+            h = self.mid_attn.forward_nhwc(&h)?;
+            h = self.mid_resnet2.forward_nhwc(&h)?;
+            let h = self.conv_norm_out.forward_nhwc(&h, true)?;
+            let h = to_nchw(&self.conv_out.forward_nhwc(&h, None)?)?;
+            return match &self.quant_conv {
+                Some(q) => q.forward(&h),
+                None => Ok(h),
+            };
+        }
         let mut h = self.conv_in.forward(x)?;
         for db in &self.down_blocks {
             for r in &db.resnets {

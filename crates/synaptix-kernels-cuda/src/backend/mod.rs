@@ -680,13 +680,28 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.weighted_rows_sum_impl(parts, w, out, t, kk, h, _stream)
     }
+    fn attention_wide(&self, q: (&Storage, &Layout), k: (&Storage, &Layout), v: (&Storage, &Layout), out: &mut Storage, bn: (usize, usize), scale: f32, _stream: &Stream) -> Result<()> {
+        let (ctx, stream) = ctx_stream_of(q.0, "attention_wide")?;
+        let kern = crate::ops::attention::wide::AttnWideKernels::for_context(&ctx)?;
+        crate::ops::attention::wide::attn_wide_bf16(
+            &kern,
+            &stream,
+            dptr(q.0, q.1.byte_offset(), "attention_wide: q")?,
+            dptr(k.0, k.1.byte_offset(), "attention_wide: k")?,
+            dptr(v.0, v.1.byte_offset(), "attention_wide: v")?,
+            dptr(out, 0, "attention_wide: out")?,
+            bn.0 as u32,
+            bn.1 as u32,
+            scale,
+        )
+    }
     fn attention_relpos(
         &self,
-        q: &Storage,
-        k: &Storage,
-        v: &Storage,
-        rel_h: &Storage,
-        rel_w: &Storage,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        rel_h: (&Storage, &Layout),
+        rel_w: (&Storage, &Layout),
         out: &mut Storage,
         dtype: DType,
         gns: (usize, usize, usize),
@@ -696,22 +711,56 @@ impl Backend for CudaBackend {
         if dtype != DType::BF16 {
             return Err(SynaptixError::Unsupported("attention_relpos: только BF16"));
         }
-        let (ctx, stream) = ctx_stream_of(q, "attention_relpos")?;
+        let (ctx, stream) = ctx_stream_of(q.0, "attention_relpos")?;
         let kern = crate::ops::attention::relpos::AttnRelposKernels::for_context(&ctx)?;
         crate::ops::attention::relpos::attn_relpos_bf16(
             &kern,
             &stream,
-            dptr(q, 0, "attention_relpos: q")?,
-            dptr(k, 0, "attention_relpos: k")?,
-            dptr(v, 0, "attention_relpos: v")?,
-            dptr(rel_h, 0, "attention_relpos: rel_h")?,
-            dptr(rel_w, 0, "attention_relpos: rel_w")?,
+            dptr(q.0, q.1.byte_offset(), "attention_relpos: q")?,
+            dptr(k.0, k.1.byte_offset(), "attention_relpos: k")?,
+            dptr(v.0, v.1.byte_offset(), "attention_relpos: v")?,
+            dptr(rel_h.0, rel_h.1.byte_offset(), "attention_relpos: rel_h")?,
+            dptr(rel_w.0, rel_w.1.byte_offset(), "attention_relpos: rel_w")?,
             dptr(out, 0, "attention_relpos: out")?,
             gns.0 as u32,
             gns.1 as u32,
             gns.2 as u32,
             scale,
         )
+    }
+    fn dit_mod(
+        &self,
+        x: (&Storage, &Layout),
+        y: Option<(&Storage, &Layout)>,
+        vecs: [Option<(&Storage, &Layout)>; 4],
+        xout: Option<&mut Storage>,
+        nout: Option<&mut Storage>,
+        rows: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (st, lo) = x;
+        let (ctx, stream) = ctx_stream_of(st, "dit_mod")?;
+        let k = crate::ops::norm::dit_mod::DitModKernels::for_context(&ctx)?;
+        let ptr = |s: &Storage, l: &Layout, what: &str| dptr(s, l.byte_offset(), what);
+        let mut p = [0u64; 8];
+        p[0] = ptr(st, lo, "dit_mod: x")?;
+        if let Some((s, l)) = y {
+            p[1] = ptr(s, l, "dit_mod: y")?;
+        }
+        for (i, v) in vecs.iter().enumerate() {
+            if let Some((s, l)) = v {
+                p[2 + i] = ptr(s, l, "dit_mod: vec")?;
+            }
+        }
+        if let Some(s) = xout {
+            p[6] = dptr(s, 0, "dit_mod: xout")?;
+        }
+        if let Some(s) = nout {
+            p[7] = dptr(s, 0, "dit_mod: nout")?;
+        }
+        crate::ops::norm::dit_mod::dit_mod(&k, &stream, lo.dtype(), p, rows as u32, d as u32, eps)
     }
     fn argmax_rows(&self, src: (&Storage, &Layout), out: (&mut Storage, &Layout), _stream: &Stream) -> Result<()> {
         let (st, lo) = src;

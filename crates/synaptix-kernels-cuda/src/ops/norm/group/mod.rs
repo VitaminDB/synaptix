@@ -37,6 +37,11 @@ pub struct GroupNormKernels {
     f32_nhwc: CudaFunction,
     f16_nhwc: CudaFunction,
     bf16_nhwc: CudaFunction,
+    /// Быстрый NHWC F16/BF16 (C % 8 == 0): частичные суммы + нормировка.
+    stats_bf16: CudaFunction,
+    apply_bf16: CudaFunction,
+    stats_f16: CudaFunction,
+    apply_f16: CudaFunction,
 }
 
 static CACHE: OnceLock<Mutex<Vec<(usize, Arc<GroupNormKernels>)>>> = OnceLock::new();
@@ -62,6 +67,10 @@ impl GroupNormKernels {
             f32_nhwc: load_fn(&module, "group_norm_nhwc_f32")?,
             f16_nhwc: load_fn(&module, "group_norm_nhwc_f16")?,
             bf16_nhwc: load_fn(&module, "group_norm_nhwc_bf16")?,
+            stats_bf16: load_fn(&module, "gn_nhwc_stats_bf16")?,
+            apply_bf16: load_fn(&module, "gn_nhwc_apply_bf16")?,
+            stats_f16: load_fn(&module, "gn_nhwc_stats_f16")?,
+            apply_f16: load_fn(&module, "gn_nhwc_apply_f16")?,
             _module: module,
         });
         cache.lock().push((key, new.clone()));
@@ -92,6 +101,56 @@ pub fn run_u8(
     }
     let esz = (dtype.size_in_bits() / 8) as usize;
     let xn = (b as usize) * (c as usize) * (hw as usize);
+    let nvec = c / 8;
+    let fast = nhwc
+        && matches!(dtype, DType::BF16 | DType::F16)
+        && c % 8 == 0
+        && nvec <= 256
+        && 256 % nvec == 0
+        && g <= 1024
+        && b * g <= 1024
+        && c % g == 0
+        && x_off % 16 == 0
+        && y_off % 16 == 0
+        && std::env::var("SYN_GN_NHWC_FAST").as_deref() != Ok("0");
+    if fast {
+        let (stats, apply) = if dtype == DType::BF16 { (&kernels.stats_bf16, &kernels.apply_bf16) } else { (&kernels.stats_f16, &kernels.apply_f16) };
+        let acc = stream
+            .alloc_zeros::<f64>((b * g * 2) as usize)
+            .map_err(|e| SynaptixError::Cuda(format!("group_norm nhwc: acc {e:?}")))?;
+        let xs = x.slice(x_off..x_off + xn * esz);
+        let (ci, hwi, gi, bi) = (c as i32, hw as i32, g as i32, b as i32);
+        let mut st = stream.launch_builder(stats);
+        st.arg(&xs).arg(&acc).arg(&ci).arg(&hwi).arg(&gi);
+        unsafe {
+            st.launch(LaunchConfig { grid_dim: (hw.div_ceil(256), b, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| SynaptixError::Cuda(format!("launch gn_nhwc_stats: {e:?}")))?;
+        }
+        let cn = c as usize;
+        let mut ys = y.slice_mut(y_off..y_off + xn * esz);
+        let silu = apply_silu as i32;
+        let blocks = ((xn / 8).div_ceil(256)).min(65535 * 8) as u32;
+        let mut ap = stream.launch_builder(apply);
+        ap.arg(&xs);
+        let (wv, bv);
+        let z = 0u64;
+        match affine {
+            Some((w, w_off, bb, b_off)) => {
+                wv = w.slice(w_off..w_off + cn * esz);
+                bv = bb.slice(b_off..b_off + cn * esz);
+                ap.arg(&wv).arg(&bv);
+            }
+            None => {
+                ap.arg(&z).arg(&z);
+            }
+        }
+        ap.arg(&acc).arg(&mut ys).arg(&ci).arg(&hwi).arg(&gi).arg(&bi).arg(&eps).arg(&silu);
+        unsafe {
+            ap.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .map_err(|e| SynaptixError::Cuda(format!("launch gn_nhwc_apply: {e:?}")))?;
+        }
+        return Ok(());
+    }
     let cn = c as usize;
     let params = GroupNormParams {
         c: c as i32,

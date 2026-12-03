@@ -1030,13 +1030,19 @@ pub trait Backend: Send + Sync + 'static {
     /// матрицы оценок: `q, k, v, out` — `[g, n, 64]`, `rel_h, rel_w` — F32
     /// `[g, n, s]`, ключи сеткой `s×s`. Default Unsupported.
     #[allow(clippy::too_many_arguments)]
+    /// Одна широкая голова `d = 512`: q/k/v/out BF16 `[b, n, 512]` подряд с нуля.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_wide(&self, _q: (&Storage, &Layout), _k: (&Storage, &Layout), _v: (&Storage, &Layout), _out: &mut Storage, _bn: (usize, usize), _scale: f32, _stream: &Stream) -> Result<()> {
+        Err(SynaptixError::Unsupported("attention_wide не поддержан этим backend"))
+    }
+
     fn attention_relpos(
         &self,
-        _q: &Storage,
-        _k: &Storage,
-        _v: &Storage,
-        _rel_h: &Storage,
-        _rel_w: &Storage,
+        _q: (&Storage, &Layout),
+        _k: (&Storage, &Layout),
+        _v: (&Storage, &Layout),
+        _rel_h: (&Storage, &Layout),
+        _rel_w: (&Storage, &Layout),
         _out: &mut Storage,
         _dtype: DType,
         _gns: (usize, usize, usize),
@@ -1049,6 +1055,25 @@ pub trait Backend: Send + Sync + 'static {
     /// argmax по строкам `[rows, cols]` → U32 `[rows]` с правилом жадного
     /// сэмплера: NaN пропускается, порядок `total_cmp`, при равенстве —
     /// больший индекс; строка без чисел — `u32::MAX`. Default Unsupported.
+    /// Слитый шаг блока DiT с AdaLN (`[rows, d]` BF16/F16, векторы F32 `[d]`):
+    /// `v = rnd(x + gate·y)` (без `y` — `v = x`), `v = rnd(v + bias)`, `xout = v`,
+    /// `nout = rnd(LN(v)·(1 + scale) + shift)`. Отсутствующие входы и выходы — `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn dit_mod(
+        &self,
+        _x: (&Storage, &Layout),
+        _y: Option<(&Storage, &Layout)>,
+        _vecs: [Option<(&Storage, &Layout)>; 4],
+        _xout: Option<&mut Storage>,
+        _nout: Option<&mut Storage>,
+        _rows: usize,
+        _d: usize,
+        _eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("dit_mod не поддержан этим backend"))
+    }
+
     fn argmax_rows(
         &self,
         _src: (&Storage, &Layout),

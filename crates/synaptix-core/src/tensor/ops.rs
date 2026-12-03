@@ -3109,7 +3109,96 @@ impl Tensor {
         let stream = Stream::default_for(self.device())?;
         let layout = Layout::contiguous(Shape::new(vec![g, n, 64]), self.dtype());
         let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(g * n * 64), self.device())?;
-        backend.attention_relpos(&q.storage, &k.storage, &v.storage, &rh.storage, &rw.storage, &mut out, self.dtype(), (g, n, s), scale, &stream)?;
+        backend.attention_relpos(
+            (&q.storage, &q.layout),
+            (&k.storage, &k.layout),
+            (&v.storage, &v.layout),
+            (&rh.storage, &rh.layout),
+            (&rw.storage, &rw.layout),
+            &mut out,
+            self.dtype(),
+            (g, n, s),
+            scale,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out), layout))
+    }
+
+    /// Слитый шаг блока DiT с AdaLN по строкам `[.., d]` (BF16/F16 на CUDA):
+    /// `v = rnd(x + gate·y)` (без `y` — `v = x`), затем `v = rnd(v + bias)`;
+    /// возвращает `(v, rnd(LN(v)·(1 + scale) + shift))` — каждый по флагу
+    /// `want_x`/`want_n`. `gate/bias/scale/shift` — F32 `[d]`. Округления как у
+    /// `(a.float() + g * b.float()).to(dtype)` в torch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dit_mod(
+        &self,
+        y: Option<&Tensor>,
+        gate: Option<&Tensor>,
+        bias: Option<&Tensor>,
+        scale: Option<&Tensor>,
+        shift: Option<&Tensor>,
+        eps: f32,
+        want_x: bool,
+        want_n: bool,
+    ) -> Result<(Option<Self>, Option<Self>)> {
+        let d = *self.dims().last().ok_or(SynaptixError::Unsupported("dit_mod: скаляр"))?;
+        let rows = self.numel() / d.max(1);
+        let c = |t: &Tensor| -> Result<Tensor> { if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous() } };
+        let x = c(self)?;
+        let yc = match y {
+            Some(t) => {
+                if t.dims() != self.dims() || t.dtype() != self.dtype() {
+                    return Err(SynaptixError::Unsupported("dit_mod: y — та же форма и тип, что x"));
+                }
+                Some(c(t)?)
+            }
+            None => None,
+        };
+        let mut vs: [Option<Tensor>; 4] = [None, None, None, None];
+        for (slot, t) in vs.iter_mut().zip([gate, bias, scale, shift]) {
+            if let Some(t) = t {
+                if t.numel() != d || t.dtype() != DType::F32 {
+                    return Err(SynaptixError::Unsupported("dit_mod: векторы F32 [d]"));
+                }
+                *slot = Some(c(t)?);
+            }
+        }
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let layout = Layout::contiguous(self.shape().clone(), self.dtype());
+        let bytes = self.dtype().bytes_for_numel(self.numel());
+        let mut xo = if want_x { Some(backend.alloc_uninit(bytes, self.device())?) } else { None };
+        let mut no = if want_n { Some(backend.alloc_uninit(bytes, self.device())?) } else { None };
+        let vref = |i: usize| vs[i].as_ref().map(|t| (&*t.storage, &t.layout));
+        backend.dit_mod(
+            (&x.storage, &x.layout),
+            yc.as_ref().map(|t| (&*t.storage, &t.layout)),
+            [vref(0), vref(1), vref(2), vref(3)],
+            xo.as_mut(),
+            no.as_mut(),
+            rows,
+            d,
+            eps,
+            &stream,
+        )?;
+        let wrap = |s: Option<Storage>| s.map(|s| Tensor::from_parts(Arc::new(s), layout.clone()));
+        Ok((wrap(xo), wrap(no)))
+    }
+
+    /// Внимание одной широкой головы `d = 512` (mid-блок VAE): `self`/`k`/`v`
+    /// BF16 `[b, n, 512]` → `[b, n, 512]`, без матрицы оценок.
+    pub fn attention_wide(&self, k: &Tensor, v: &Tensor, scale: f32) -> Result<Self> {
+        let d = self.dims();
+        if d.len() != 3 || d[2] != 512 || k.dims() != d || v.dims() != d || self.dtype() != DType::BF16 || k.dtype() != DType::BF16 || v.dtype() != DType::BF16 {
+            return Err(SynaptixError::Unsupported("attention_wide: BF16 [b, n, 512]"));
+        }
+        let c = |t: &Tensor| -> Result<Tensor> { if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous() } };
+        let (q, k, v) = (c(self)?, c(k)?, c(v)?);
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let layout = Layout::contiguous(Shape::new(d.to_vec()), self.dtype());
+        let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(q.numel()), self.device())?;
+        backend.attention_wide((&q.storage, &q.layout), (&k.storage, &k.layout), (&v.storage, &v.layout), &mut out, (d[0], d[1]), scale, &stream)?;
         Ok(Tensor::from_parts(Arc::new(out), layout))
     }
 
