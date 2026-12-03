@@ -117,9 +117,13 @@ mod tests {
         assert!((s[0].timestep - 1000.0).abs() < 1e-3);
         // raw = 1 − 1/1.5 = 1/3 → σ = 5·(1/3)/(1 + 4/3) = 5/7.
         assert!((s[1].sigma - 5.0 / 7.0).abs() < 1e-5);
-        // Сумма весов X0 при постоянном X0: x' = x0 + (x − x0)·Π(1+k) — должна
-        // давать σ_dst/σ_src для доли x.
-        let w: f32 = s[0].b.iter().sum();
-        assert!(w < 0.0 && s[0].a > 0.0);
+        // При одинаковых предсказаниях сетки (X0_g = X0) скорость (x − X0)/σ
+        // интегрируется точно: x' = X0 + (x − X0)·σ_end/σ_src. В записи
+        // x' = a·x − σ·Σb·u с u = (x − X0)/σ доля x равна a − Σb.
+        for (i, st) in s.iter().enumerate() {
+            let sigma_end = if i + 1 < s.len() { s[i + 1].sigma } else { super::shift_t((1.0f32 / 3.0 - 1.0 / 3.0).max(1e-6), 5.0) };
+            let frac = st.a - st.b.iter().sum::<f32>();
+            assert!((frac - sigma_end / st.sigma).abs() < 2e-3, "шаг {i}: {frac} против {}", sigma_end / st.sigma);
+        }
     }
 }
