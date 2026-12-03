@@ -53,6 +53,7 @@
 |---|---|
 | `synaptix imagine <model> <prompt>` | Генерация и редактирование изображений (Qwen-Image 2.1, FLUX.1/2, SDXL) |
 | `synaptix depth <model> <image>` | Карта глубины (Depth Anything) |
+| `synaptix upscale <model> <image> -o out.png -f 4 -c 4` | Улучшение (×1) и увеличение ×2/×4 за один шаг (Kandinsky ImageSR 2.0); `-c` — креативность 0..8 |
 | `synaptix svg <model> <image> -o out.svg` | Картинка → редактируемый SVG (Unlimited-SVG; `--temperature 0` — схемы и логотипы, 0,5–0,8 — фото) |
 | `synaptix video <model> <prompt>` | Генерация видео LTX-2.3 / LTX-2.5 (DFR, диффузионный декодер, ключевые кадры) |
 | `synaptix h3 <model> <prompt>` | Генерация аудио+видео MiniMax-H3 (T2VA, FL2VA, Ref2VA, restyle, Veda-Sparse, LoRA) |

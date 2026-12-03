@@ -1,0 +1,23 @@
+[package]
+name = "synaptix-image-kandinsky-sr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Kandinsky ImageSR 2.0: one-step super-resolution and enhancement (x1/x2/x4) — Kandinsky 5 DiT with baked conditioning and FLUX VAE, native Rust port."
+
+[dependencies]
+synaptix-core       = { workspace = true }
+synaptix-ops        = { workspace = true }
+synaptix-nn         = { workspace = true }
+synaptix-image-qwen = { workspace = true }
+image               = { workspace = true }
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+thiserror           = { workspace = true }
+rayon               = { workspace = true }
+
+[dev-dependencies]
+synaptix-kernels-cpu  = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }
+safetensors           = { workspace = true }

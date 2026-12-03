@@ -1127,6 +1127,22 @@ enum Commands {
         #[arg(long, default_value = "cuda")]
         device: String,
     },
+    /// Улучшение/увеличение картинки Kandinsky ImageSR 2.0 (×1, ×2, ×4) за один шаг.
+    Upscale {
+        /// Бандл kandinsky-imagesr-2.0.syn (или каталог diffusers).
+        model: PathBuf,
+        image: PathBuf,
+        #[arg(short, long, default_value = "out.png")]
+        output: PathBuf,
+        /// Множитель: 1 — улучшить в родном разрешении, 2 или 4 — увеличить.
+        #[arg(short, long, default_value_t = 4)]
+        factor: usize,
+        /// Креативность 0..8: больше — больше дорисованных деталей.
+        #[arg(short, long, default_value_t = 4)]
+        creativity: u8,
+        #[arg(long, default_value = "cuda")]
+        device: String,
+    },
     /// Генерация видео (+аудио) LTX-2.3 по текстовому промпту (живой Gemma).
     Video {
         /// LTX-2.3 .safetensors (DiT+VAE+vocoder+проекции).
@@ -1729,6 +1745,9 @@ fn main() -> ExitCode {
         Commands::Depth { model, image, output, device } => imagine::run_depth(&model, &image, &output, &device),
         Commands::Svg { model, image, output, max_tokens, temperature, top_p, seed, device } => {
             synaptix_cli::commands::svg::run(&model, &image, &output, max_tokens, temperature, top_p, seed, &device)
+        }
+        Commands::Upscale { model, image, output, factor, creativity, device } => {
+            synaptix_cli::commands::upscale::run(&model, &image, &output, factor, creativity, &device)
         }
         Commands::Video {
             model, prompt, output, gemma, frames, duration, width, height, fps, no_audio,
