@@ -6,6 +6,8 @@
 //! задержкой окна у видеомоделей). Перемотка — [`Upscaler::reset`].
 
 pub mod compact;
+#[cfg(feature = "kandinsky")]
+pub mod kandinsky;
 pub mod gpu;
 pub mod nanovsr;
 pub mod plksr;
@@ -57,6 +59,17 @@ pub trait Upscaler: Send {
 
 /// Открыть модель повышения разрешения по `arch` из метаданных весов.
 pub fn open_upscaler(path: &Path, ordinal: usize) -> Result<Box<dyn Upscaler>> {
+    open_upscaler_scaled(path, ordinal, 0)
+}
+
+/// Как [`open_upscaler`], с желаемым масштабом для моделей с несколькими
+/// (`0` — свой по умолчанию). Kandinsky 6 VSR (×2 / ×4) узнаётся по `arch`
+/// бандла до чтения весов.
+pub fn open_upscaler_scaled(path: &Path, ordinal: usize, scale: u32) -> Result<Box<dyn Upscaler>> {
+    #[cfg(feature = "kandinsky")]
+    if bundle_arch(path).as_deref() == Some(kandinsky::ARCH) {
+        return Ok(Box::new(kandinsky::Kandinsky::open(path, ordinal, if scale == 0 { 2 } else { scale })?));
+    }
     let w = weights::Weights::open(path)?;
     let g = gpu::Gpu::new(ordinal)?;
     open_with(g, &w)
@@ -70,4 +83,17 @@ pub fn open_with(g: Arc<gpu::Gpu>, w: &weights::Weights) -> Result<Box<dyn Upsca
         "compact" => Ok(Box::new(compact::Compact::load(g, w)?)),
         a => Err(Error::Unsupported(format!("неизвестная модель «{a}»"))),
     }
+}
+
+/// `arch` из метаданных `.syn`-бандла (без чтения весов).
+pub fn bundle_arch(path: &Path) -> Option<String> {
+    if path.extension().is_none_or(|e| e != "syn") {
+        return None;
+    }
+    synaptix_bundle::Bundle::open(path).ok().map(|b| b.meta().arch.clone())
+}
+
+/// Модель офлайн-класса (слишком медленна для просмотра в реальном времени).
+pub fn is_offline_arch(arch: &str) -> bool {
+    arch == "kandinsky_vsr"
 }

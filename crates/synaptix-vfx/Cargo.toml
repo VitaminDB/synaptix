@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Видеофильтры на GPU в реальном времени: повышение разрешения (NanoVSR, SPAN, RealPLKSR, Compact) и интерполяция кадров (RIFE) — свои ядра CUDA, веса в .syn."
+description = "Видеофильтры на GPU в реальном времени: повышение разрешения (NanoVSR, SPAN, RealPLKSR, Compact) и интерполяция кадров (RIFE), офлайн — Kandinsky 6 Video SR — свои ядра CUDA, веса в .syn."
 
 [dependencies]
 synaptix-core         = { workspace = true }
@@ -17,6 +17,12 @@ safetensors           = { workspace = true }
 memmap2               = { workspace = true }
 serde_json            = { workspace = true }
 thiserror             = { workspace = true }
+synaptix-video-kandinsky-vsr = { workspace = true, optional = true }
+
+[features]
+default = ["kandinsky"]
+# Kandinsky 6 Video SR (DiT + K-VAE, офлайн: окна по 121 кадру) — тянет движок synaptix-nn.
+kandinsky = ["dep:synaptix-video-kandinsky-vsr"]
 
 [dev-dependencies]
 synaptix-kernels-cpu = { workspace = true }
