@@ -101,9 +101,16 @@ fn main() {
             println!("PSNR out: {:.2} дБ", 10.0 * (1.0 / mse).log10());
         }
         if stages.contains(&"dec") {
-            let x1 = load(&st, "x1", dev).squeeze(0).unwrap().to_dtype(DType::BF16).unwrap();
-            let _ = x1;
-            println!("(декод — через полный прогон)");
+            // Декод итогового латента эталона: x1 [1, T, h, w, 64] → [1, 64, T, h, w].
+            let z = load(&st, "x1", dev).permute(vec![0, 4, 1, 2, 3]).unwrap().contiguous().unwrap();
+            let v = m.decode_latents(&z).unwrap();
+            cmp("dec", &v, &load(&st, "dec0", dev));
+            if let Ok(p) = std::env::var("VSR_DEC32") {
+                let b32 = std::fs::read(&p).unwrap();
+                let s32 = SafeTensors::deserialize(&b32).unwrap();
+                cmp("dec/F32", &v, &load(&s32, "dec32", dev));
+                cmp("эталон", &load(&st, "dec0", dev), &load(&s32, "dec32", dev));
+            }
         }
     });
 }

@@ -132,7 +132,7 @@ fn fused_on(x: &Tensor) -> bool {
 
 /// Таблица кадров латента для `t` кадров слоя: «ближайший» по времени, в первом
 /// сегменте первый кадр — отдельно.
-fn time_map(tz: usize, t: usize, first: bool) -> Vec<i32> {
+pub(crate) fn time_map(tz: usize, t: usize, first: bool) -> Vec<i32> {
     let near = |tin: usize, tout: usize, off: usize| -> Vec<i32> {
         let s = tin as f32 / tout as f32;
         (0..tout).map(|i| (((i as f32 * s).floor() as usize).min(tin - 1) + off) as i32).collect()

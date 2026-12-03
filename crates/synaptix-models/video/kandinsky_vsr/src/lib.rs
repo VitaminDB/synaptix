@@ -16,6 +16,7 @@ pub mod scheduler;
 pub mod transformer;
 pub mod upscaler;
 pub mod vae;
+pub mod vae_cl;
 
 pub use pipeline::{KandinskyVsr, VsrStats};
 

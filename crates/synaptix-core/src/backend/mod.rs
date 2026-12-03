@@ -1053,7 +1053,7 @@ pub trait Backend: Send + Sync + 'static {
     /// Канальная RMS-норма видео-VAE `[C, T, H, W]` (+ модуляция малым латентом
     /// `y/b [C, Tz, Hz, Wz]` по таблице кадров `tmap` I32 `[T]`, + SiLU).
     #[allow(clippy::too_many_arguments)]
-    fn chan_rms_mod(&self, _x: (&Storage, &Layout), _gamma: (&Storage, &Layout), _y: Option<(&Storage, &Layout)>, _b: Option<(&Storage, &Layout)>, _tmap: Option<(&Storage, &Layout)>, _out: &mut Storage, _dims: [usize; 9], _scale: f32, _silu: bool, _stream: &Stream) -> Result<()> {
+    fn chan_rms_mod(&self, _x: (&Storage, &Layout), _gamma: (&Storage, &Layout), _y: Option<(&Storage, &Layout)>, _b: Option<(&Storage, &Layout)>, _tmap: Option<(&Storage, &Layout)>, _out: &mut Storage, _dims: [usize; 9], _scale: f32, _silu: bool, _channels_last: bool, _stream: &Stream) -> Result<()> {
         Err(SynaptixError::Unsupported("chan_rms_mod не поддержан этим backend"))
     }
 

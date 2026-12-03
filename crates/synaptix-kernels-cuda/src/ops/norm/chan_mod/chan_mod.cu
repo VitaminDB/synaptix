@@ -61,3 +61,56 @@ __device__ __forceinline__ void chan_mod_impl(const T* __restrict__ x, const T* 
   }
 CM_ENTRY(chan_mod_bf16, __nv_bfloat16)
 CM_ENTRY(chan_mod_f16, __half)
+
+// То же в раскладке «каналы последними»: x `[T, H, W, C]`, y/b `[Tz, Hz, Wz, C]`.
+// Варп на позицию, каналы — по линиям варпа (чтение подряд).
+template <typename T>
+__device__ __forceinline__ void chan_mod_cl_impl(const T* __restrict__ x, const T* __restrict__ gamma, const T* __restrict__ y,
+                                                 const T* __restrict__ b, const int* __restrict__ tmap, T* __restrict__ out,
+                                                 int C, int Tn, int H, int W, int Tz, int Hz, int Wz, int fh, int fw,
+                                                 float scale, int silu) {
+  const long P = (long)Tn * H * W;
+  const long p = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (p >= P) return;
+  const T* xr = x + p * C;
+  float ss = 0.f;
+  for (int c = lane; c < C; c += 32) {
+    const float v = cm_f(xr[c]);
+    ss += v * v;
+  }
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  const float inv = 1.f / fmaxf(sqrtf(ss), 1e-12f);
+  const T* yr = nullptr;
+  const T* br = nullptr;
+  if (y) {
+    const int t = (int)(p / ((long)H * W));
+    const int hw = (int)(p % ((long)H * W));
+    const int h = hw / W, w = hw % W;
+    const int tz = tmap ? tmap[t] : t;
+    const long q = ((long)tz * Hz + h / fh) * Wz + w / fw;
+    yr = y + q * C;
+    br = b + q * C;
+  }
+  T* orow = out + p * C;
+  for (int c = lane; c < C; c += 32) {
+    float v = cm_r<T>(cm_f(xr[c]) * inv);
+    v = cm_r<T>(v * scale);
+    v = cm_r<T>(v * cm_f(gamma[c]));
+    if (yr) {
+      v = cm_r<T>(v * cm_f(yr[c]));
+      v = cm_r<T>(v + cm_f(br[c]));
+    }
+    if (silu) v = v / (1.f + __expf(-v));
+    orow[c] = cm_t<T>(v);
+  }
+}
+
+#define CM_CL_ENTRY(NAME, T)                                                                                         \
+  extern "C" __global__ void __launch_bounds__(256) NAME(const T* x, const T* gamma, const T* y, const T* b, const int* tmap, \
+                                                         T* out, int C, int Tn, int H, int W, int Tz, int Hz, int Wz, \
+                                                         int fh, int fw, float scale, int silu) {                       \
+    chan_mod_cl_impl<T>(x, gamma, y, b, tmap, out, C, Tn, H, W, Tz, Hz, Wz, fh, fw, scale, silu);                      \
+  }
+CM_CL_ENTRY(chan_mod_cl_bf16, __nv_bfloat16)
+CM_CL_ENTRY(chan_mod_cl_f16, __half)

@@ -17,6 +17,29 @@ use crate::scheduler::{schedule, PiflowConfig, PiflowStep};
 use crate::transformer::VsrDit;
 use crate::upscaler::LatentUpscaler;
 use crate::vae::{Decoder, Encoder};
+use crate::vae_cl::{DecoderCl, EncoderCl};
+
+/// K-VAE: «каналы последними» на карте в BF16/F16, иначе NCDHW.
+enum Vae {
+    Cl(EncoderCl, DecoderCl),
+    Ncdhw(Encoder, Decoder),
+}
+
+impl Vae {
+    fn encode(&self, x: &Tensor) -> synaptix_core::error::Result<Tensor> {
+        match self {
+            Vae::Cl(e, _) => e.encode(x),
+            Vae::Ncdhw(e, _) => e.encode(x),
+        }
+    }
+
+    fn decode_with(&self, z: &Tensor, f: &mut dyn FnMut(Tensor) -> synaptix_core::error::Result<()>) -> synaptix_core::error::Result<()> {
+        match self {
+            Vae::Cl(_, d) => d.decode_with(z, f),
+            Vae::Ncdhw(_, d) => d.decode_with(z, f),
+        }
+    }
+}
 use crate::{KandinskyVsrError, Result};
 
 /// Кадры RGB8 подряд (`w·h·3` на кадр).
@@ -42,8 +65,7 @@ pub type NoiseFn<'a> = dyn FnMut(usize, &[usize]) -> Result<Tensor> + 'a;
 
 pub struct KandinskyVsr {
     pub dit: VsrDit,
-    encoder: Encoder,
-    decoder: Decoder,
+    vae: Vae,
     up_weights: Weights,
     up_names: Vec<String>,
     upscalers: Mutex<HashMap<usize, Arc<LatentUpscaler>>>,
@@ -105,13 +127,22 @@ impl KandinskyVsr {
         let dit = VsrDit::load(&|n, dt| tw.get(n, device, dt), &cfg, device, dtype).map_err(KandinskyVsrError::from).map_err(ctx("DiT"))?;
         let vnames = vw.names();
         let gv = |n: &str| vw.get(n, device, dtype);
-        let encoder = Encoder::load(&gv, &vnames).map_err(KandinskyVsrError::from).map_err(ctx("VAE-энкодер"))?;
-        let decoder = Decoder::load(&gv, &vnames).map_err(KandinskyVsrError::from).map_err(ctx("VAE-декодер"))?;
+        let cl = device.is_cuda() && matches!(dtype, DType::BF16 | DType::F16) && std::env::var("SYN_VSR_CL").as_deref() != Ok("0");
+        let vae = if cl {
+            Vae::Cl(
+                EncoderCl::load(&gv, &vnames).map_err(KandinskyVsrError::from).map_err(ctx("VAE-энкодер"))?,
+                DecoderCl::load(&gv, &vnames).map_err(KandinskyVsrError::from).map_err(ctx("VAE-декодер"))?,
+            )
+        } else {
+            Vae::Ncdhw(
+                Encoder::load(&gv, &vnames).map_err(KandinskyVsrError::from).map_err(ctx("VAE-энкодер"))?,
+                Decoder::load(&gv, &vnames).map_err(KandinskyVsrError::from).map_err(ctx("VAE-декодер"))?,
+            )
+        };
         let up_names = up_weights.names();
         Ok(Self {
             dit,
-            encoder,
-            decoder,
+            vae,
             up_weights,
             up_names,
             upscalers: Mutex::new(HashMap::new()),
@@ -149,9 +180,21 @@ impl KandinskyVsr {
     pub fn encode_video(&self, video: &Tensor) -> Result<Tensor> {
         // (v + 1)·(127.5/128) − 1 — по шагу, с округлением к типу VAE, как у оригинала.
         let v = video.to_dtype(self.dtype)?.add_scalar(1.0)?.mul_scalar(127.5 / 128.0)?.add_scalar(-1.0)?;
-        let m = self.encoder.encode(&v)?;
+        let m = self.vae.encode(&v)?;
         let c = m.dims()[1] / 2;
         Ok(m.narrow(1, 0, c)?.contiguous()?.mul_scalar(self.scaling)?)
+    }
+
+    /// Латент `[1, 64, T, h, w]` (·scaling) → видео `[1, 3, N, H, W]` в [-1, 1] (F32).
+    pub fn decode_latents(&self, z: &Tensor) -> Result<Tensor> {
+        let zd = z.to_dtype(self.dtype)?.mul_scalar(1.0 / self.scaling)?;
+        let mut parts = Vec::new();
+        self.vae.decode_with(&zd, &mut |seg| {
+            parts.push(seg.to_dtype(DType::F32)?.add_scalar(1.0)?.mul_scalar(128.0 / 127.5)?.add_scalar(-1.0)?.clamp(-1.0, 1.0)?);
+            Ok(())
+        })?;
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        Ok(Tensor::cat(&refs, 2)?)
     }
 
     /// Шаги π-Flow для плитки: латент `[T, h, w, 64]` (тип модели) → итог.
@@ -287,7 +330,7 @@ impl KandinskyVsr {
             memory::release_pools(self.device);
             let (y0, x0) = (top * ts, left * ts);
             let mut f0 = 0usize;
-            self.decoder.decode_with(&zdec, &mut |seg| {
+            self.vae.decode_with(&zdec, &mut |seg| {
                 let seg = seg.to_dtype(DType::F32)?.add_scalar(1.0)?.mul_scalar(128.0 / 127.5)?.add_scalar(-1.0)?.clamp(-1.0, 1.0)?;
                 let sd = seg.dims().to_vec();
                 let nf = sd[2];

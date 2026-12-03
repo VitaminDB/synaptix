@@ -728,7 +728,7 @@ impl Backend for CudaBackend {
             scale,
         )
     }
-    fn chan_rms_mod(&self, x: (&Storage, &Layout), gamma: (&Storage, &Layout), y: Option<(&Storage, &Layout)>, b: Option<(&Storage, &Layout)>, tmap: Option<(&Storage, &Layout)>, out: &mut Storage, dims: [usize; 9], scale: f32, silu: bool, _stream: &Stream) -> Result<()> {
+    fn chan_rms_mod(&self, x: (&Storage, &Layout), gamma: (&Storage, &Layout), y: Option<(&Storage, &Layout)>, b: Option<(&Storage, &Layout)>, tmap: Option<(&Storage, &Layout)>, out: &mut Storage, dims: [usize; 9], scale: f32, silu: bool, channels_last: bool, _stream: &Stream) -> Result<()> {
         let (ctx, stream) = ctx_stream_of(x.0, "chan_rms_mod")?;
         let k = crate::ops::norm::chan_mod::ChanModKernels::for_context(&ctx)?;
         let opt = |t: Option<(&Storage, &Layout)>, w: &str| -> Result<u64> { match t { Some((s, l)) => dptr(s, l.byte_offset(), w), None => Ok(0) } };
@@ -741,7 +741,7 @@ impl Backend for CudaBackend {
             dptr(out, 0, "chan_rms_mod: out")?,
         ];
         let d = dims.map(|v| v as i32);
-        crate::ops::norm::chan_mod::chan_mod(&k, &stream, x.1.dtype(), ptrs, d, scale, silu)
+        crate::ops::norm::chan_mod::chan_mod(&k, &stream, x.1.dtype(), ptrs, d, scale, silu, channels_last)
     }
     fn attention_relpos(
         &self,

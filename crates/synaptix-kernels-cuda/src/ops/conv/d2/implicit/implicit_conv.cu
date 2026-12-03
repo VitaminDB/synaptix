@@ -101,17 +101,16 @@ __device__ __forceinline__ void load_a_conv(unsigned smem_addr,
   }
 }
 
+// `valid` — строка весов в пределах N (PARTIAL), `kin` — 16 байт по K в пределах
+// K (хвост K = 16 при K % 32 == 16: иначе чтение ушло бы в следующую строку или
+// за буфер).
 template <bool PARTIAL>
 __device__ __forceinline__ void load_b(unsigned smem_addr, const void *gmem,
-                                       bool valid) {
-  if constexpr (PARTIAL) {
-    if (valid) {
-      CP_ASYNC_CG(smem_addr, gmem, 16);
-    } else {
-      zero_smem16(smem_addr);
-    }
-  } else {
+                                       bool valid, bool kin) {
+  if ((!PARTIAL || valid) && kin) {
     CP_ASYNC_CG(smem_addr, gmem, 16);
+  } else {
+    zero_smem16(smem_addr);
   }
 }
 
@@ -227,13 +226,13 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
          (k * s_b_stage_offset + load_smem_b_n * (BK + B_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_b_n, load_smem_b_k)) *
              sizeof(T));
-    load_b<PARTIAL>(load_smem_b_ptr, &B[load_gmem_b_addr], b_valid);
+    load_b<PARTIAL>(load_smem_b_ptr, &B[load_gmem_b_addr], b_valid, load_gmem_b_k < K);
     unsigned load_smem_b_mma_k_ptr =
         (smem_b_base_ptr + s_b_mma_k_store_offset * sizeof(T) +
          (k * s_b_stage_offset + load_smem_b_n * (BK + B_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_b_n, load_smem_b_k)) *
              sizeof(T));
-    load_b<PARTIAL>(load_smem_b_mma_k_ptr, &B[load_gmem_b_addr + 16], b_valid);
+    load_b<PARTIAL>(load_smem_b_mma_k_ptr, &B[load_gmem_b_addr + 16], b_valid, load_gmem_b_k + 16 < K);
     CP_ASYNC_COMMIT_GROUP();
   }
 
@@ -307,13 +306,13 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
          (smem_sel_next * s_b_stage_offset + load_smem_b_n * (BK + B_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_b_n, load_smem_b_k)) *
              sizeof(T));
-    load_b<PARTIAL>(load_smem_b_ptr, &B[load_gmem_b_addr], b_valid);
+    load_b<PARTIAL>(load_smem_b_ptr, &B[load_gmem_b_addr], b_valid, load_gmem_b_k < K);
     unsigned load_smem_b_mma_k_ptr =
         (smem_b_base_ptr + s_b_mma_k_store_offset * sizeof(T) +
          (smem_sel_next * s_b_stage_offset + load_smem_b_n * (BK + B_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_b_n, load_smem_b_k)) *
              sizeof(T));
-    load_b<PARTIAL>(load_smem_b_mma_k_ptr, &B[load_gmem_b_addr + 16], b_valid);
+    load_b<PARTIAL>(load_smem_b_mma_k_ptr, &B[load_gmem_b_addr + 16], b_valid, load_gmem_b_k + 16 < K);
     CP_ASYNC_COMMIT_GROUP();
 
 #pragma unroll

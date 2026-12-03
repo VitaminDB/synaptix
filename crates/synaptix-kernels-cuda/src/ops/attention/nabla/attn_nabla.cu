@@ -27,7 +27,6 @@ extern "C" __global__ void __launch_bounds__(512) nabla_select_f32(const float* 
   float* key = reinterpret_cast<float*>(an_sm);
   int* idx = reinterpret_cast<int*>(key + np2);
   unsigned char* keep = reinterpret_cast<unsigned char*>(idx + np2);
-  __shared__ int s_cnt;
   __shared__ float s_carry;
   const int h = blockIdx.y, i = blockIdx.x;
   const float* row = P + ((long)h * nb + i) * nb;
@@ -35,7 +34,7 @@ extern "C" __global__ void __launch_bounds__(512) nabla_select_f32(const float* 
     key[j] = j < nb ? row[j] : __int_as_float(0x7f800000);
     idx[j] = j;
   }
-  if (threadIdx.x == 0) { s_cnt = 0; s_carry = 0.f; }
+  if (threadIdx.x == 0) s_carry = 0.f;
   __syncthreads();
   for (int k = 2; k <= np2; k <<= 1) {
     for (int jj = k >> 1; jj > 0; jj >>= 1) {
@@ -77,10 +76,22 @@ extern "C" __global__ void __launch_bounds__(512) nabla_select_f32(const float* 
   for (int j = threadIdx.x; j < nb; j += blockDim.x) {
     const int jt = j / hw, jh = (j % hw) / nw, jw = j % nw;
     const bool sta = abs(jt - it) <= wt && abs(jh - ih) <= wh && abs(jw - iw) <= ww;
-    if (sta || keep[j]) out[atomicAdd(&s_cnt, 1)] = j;
+    keep[j] = keep[j] || sta;
   }
   __syncthreads();
-  if (threadIdx.x == 0) count[h * nb + i] = s_cnt;
+  // Список — по возрастанию номера блока (детерминированный порядок суммирования).
+  if (threadIdx.x < 32) {
+    const int lane = threadIdx.x;
+    int cnt = 0;
+    for (int base = 0; base < nb; base += 32) {
+      const int j = base + lane;
+      const bool f = j < nb && keep[j];
+      const unsigned m = __ballot_sync(0xffffffffu, f);
+      if (f) out[cnt + __popc(m & ((1u << lane) - 1u))] = j;
+      cnt += __popc(m);
+    }
+    if (lane == 0) count[h * nb + i] = cnt;
+  }
 }
 
 __device__ __forceinline__ unsigned an_pack(float lo, float hi) {

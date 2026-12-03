@@ -2638,9 +2638,44 @@ impl Tensor {
             .reshape(vec![1, c_in, dp, h * w])?
             .nchw_to_nhwc()?
             .reshape(vec![dp, h, w, c_in])?;
+        let _ = (sh, sw);
+        let nhwc = xp_nhwc.conv3d_ndhwc(wt, bias, stride_hw, pad_hw)?;
+        debug_assert_eq!(nhwc.dims()[0], out_d);
+        // [D,oh,ow,C] → [1,D,oh·ow,C] → NCHW [1,C,D,oh·ow] → [1,C,D,oh,ow]
+        nhwc.reshape(vec![1, out_d, oh * ow, c_out])?
+            .nhwc_to_nchw()?
+            .reshape(vec![1, c_out, out_d, oh, ow])
+    }
+
+    /// conv3d в раскладке «каналы последними» без перестановок: `self`
+    /// `[D, H, W, Cin]` (кадры подряд, батч 1, время уже дополнено),
+    /// `wt` `[Cout, Cin, Kd, Kh, Kw]` → `[D − Kd + 1, oh, ow, Cout]`. Сумма `Kd`
+    /// 2D-свёрток по кадрам-батчу, вклад среза — остатком в эпилог (bias — в
+    /// первом). F16/BF16 на карте, Cin и Cout кратны 8.
+    pub fn conv3d_ndhwc(&self, wt: &Tensor, bias: Option<&Tensor>, stride_hw: (usize, usize), pad_hw: (usize, usize)) -> Result<Self> {
+        let xd = self.dims();
+        if xd.len() != 4 || wt.rank() != 5 || wt.dims()[1] != xd[3] || !matches!(self.dtype(), DType::F16 | DType::BF16) || !self.device().is_cuda() {
+            return Err(SynaptixError::Unsupported("conv3d_ndhwc: x [D,H,W,Cin] F16/BF16 на карте"));
+        }
+        let (dp, h, w, c_in) = (xd[0], xd[1], xd[2], xd[3]);
+        let (c_out, kd_size, kh, kw) = (wt.dims()[0], wt.dims()[2], wt.dims()[3], wt.dims()[4]);
+        if c_in % 8 != 0 || c_out % 8 != 0 || dp < kd_size {
+            return Err(SynaptixError::Unsupported("conv3d_ndhwc: Cin/Cout кратны 8, кадров ≥ Kd"));
+        }
+        if let Some(bt) = bias {
+            if !bt.is_contiguous() || bt.dtype() != self.dtype() || bt.layout.numel() != c_out {
+                return Err(SynaptixError::Unsupported("conv3d_ndhwc: bias"));
+            }
+        }
+        let (sh, sw) = stride_hw;
+        let (ph, pw) = pad_hw;
+        let oh = (h + 2 * ph - kh) / sh + 1;
+        let ow = (w + 2 * pw - kw) / sw + 1;
+        let out_d = dp - kd_size + 1;
+        let xp_nhwc = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
         let wkd = cached_conv3d_wkd_krsc(wt, kd_size)?;
-        let backend = registry::backend_for(xp.device())?;
-        let stream = Stream::default_for(xp.device())?;
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
         const CHUNK: usize = 16;
         let mut chunks: Vec<Tensor> = Vec::with_capacity(out_d.div_ceil(CHUNK));
         let mut d0 = 0usize;
@@ -2650,9 +2685,9 @@ impl Tensor {
             for kdi in 0..kd_size {
                 let x_b = xp_nhwc.narrow(0, kdi + d0, cd)?; // offset-view, strides contiguous
                 let out_layout =
-                    Layout::contiguous(Shape::new(vec![cd, oh, ow, c_out]), xp.dtype());
-                let out_bytes = xp.dtype().bytes_for_numel(out_layout.numel());
-                let mut storage = backend.alloc_uninit(out_bytes, xp.device())?;
+                    Layout::contiguous(Shape::new(vec![cd, oh, ow, c_out]), self.dtype());
+                let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+                let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
                 let bias_arg = if kdi == 0 {
                     bias.map(|t| (&*t.storage, &t.layout))
                 } else {
@@ -2677,11 +2712,7 @@ impl Tensor {
             d0 += cd;
         }
         let refs: Vec<&Tensor> = chunks.iter().collect();
-        let nhwc = if refs.len() == 1 { chunks[0].clone() } else { Tensor::cat(&refs, 0)? };
-        // [D,oh,ow,C] → [1,D,oh·ow,C] → NCHW [1,C,D,oh·ow] → [1,C,D,oh,ow]
-        nhwc.reshape(vec![1, out_d, oh * ow, c_out])?
-            .nhwc_to_nchw()?
-            .reshape(vec![1, c_out, out_d, oh, ow])
+        if refs.len() == 1 { Ok(chunks[0].clone()) } else { Tensor::cat(&refs, 0) }
     }
 
     /// conv3d через `kd` батч-2D-свёрток (см. [`Tensor::conv3d`]). `x`
@@ -3232,6 +3263,57 @@ impl Tensor {
             [d[1], d[2], d[3], d[4], tz, hz, wz, d[3] / hz, d[4] / wz],
             scale,
             silu,
+            false,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out), Layout::contiguous(Shape::new(d.to_vec()), self.dtype())))
+    }
+
+    /// [`Tensor::chan_rms_mod`] в раскладке «каналы последними»: `self`
+    /// `[T, H, W, C]`, `y/b` `[Tz, Hz, Wz, C]`.
+    pub fn chan_rms_mod_cl(&self, gamma: &Tensor, scale: f32, yb: Option<(&Tensor, &Tensor)>, tmap: Option<&Tensor>, silu: bool) -> Result<Self> {
+        let d = self.dims();
+        if d.len() != 4 || gamma.numel() != d[3] || gamma.dtype() != self.dtype() {
+            return Err(SynaptixError::Unsupported("chan_rms_mod_cl: x [T, H, W, C], γ [C] того же типа"));
+        }
+        let c = |t: &Tensor| -> Result<Tensor> { if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous() } };
+        let x = c(self)?;
+        let g = c(gamma)?;
+        let (mut tz, mut hz, mut wz) = (d[0], d[1], d[2]);
+        let ybc = match yb {
+            Some((y, b)) => {
+                let yd = y.dims();
+                if yd.len() != 4 || yd[3] != d[3] || b.dims() != yd || y.dtype() != self.dtype() || b.dtype() != self.dtype() || d[1] % yd[1] != 0 || d[2] % yd[2] != 0 {
+                    return Err(SynaptixError::Unsupported("chan_rms_mod_cl: y/b [Tz, Hz, Wz, C], стороны кратны"));
+                }
+                (tz, hz, wz) = (yd[0], yd[1], yd[2]);
+                Some((c(y)?, c(b)?))
+            }
+            None => None,
+        };
+        let tm = match tmap {
+            Some(t) => {
+                if t.dtype() != DType::I32 || t.numel() != d[0] {
+                    return Err(SynaptixError::Unsupported("chan_rms_mod_cl: tmap I32 [T]"));
+                }
+                Some(c(t)?)
+            }
+            None => None,
+        };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(x.numel()), self.device())?;
+        backend.chan_rms_mod(
+            (&x.storage, &x.layout),
+            (&g.storage, &g.layout),
+            ybc.as_ref().map(|(y, _)| (&*y.storage, &y.layout)),
+            ybc.as_ref().map(|(_, b)| (&*b.storage, &b.layout)),
+            tm.as_ref().map(|t| (&*t.storage, &t.layout)),
+            &mut out,
+            [d[3], d[0], d[1], d[2], tz, hz, wz, d[1] / hz, d[2] / wz],
+            scale,
+            silu,
+            true,
             &stream,
         )?;
         Ok(Tensor::from_parts(Arc::new(out), Layout::contiguous(Shape::new(d.to_vec()), self.dtype())))

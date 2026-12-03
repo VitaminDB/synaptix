@@ -166,12 +166,13 @@ pub fn run_conv2d_implicit_nhwc_u8(
     if m == 0 || n == 0 {
         return Ok(());
     }
-    if k % K_STEP != 0 {
+    // Тайл по K — 32; хвост в 16 обнуляется в ядре (загрузки A и B проверяют kg < K).
+    if k % (K_STEP / 2) != 0 {
         return Err(SynaptixError::Unsupported(
-            "implicit_conv: K=Kh*Kw*Cin не кратно 32",
+            "implicit_conv: K=Kh*Kw*Cin не кратно 16",
         ));
     }
-    let num_k_tiles = k / K_STEP;
+    let num_k_tiles = k.div_ceil(K_STEP);
     if num_k_tiles < 2 {
         return Err(SynaptixError::Unsupported(
             "implicit_conv: K<64 (пайплайн требует >=2 K-тайла)",
