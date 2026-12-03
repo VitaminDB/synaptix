@@ -1143,6 +1143,24 @@ enum Commands {
         #[arg(long, default_value = "cuda")]
         device: String,
     },
+    /// Увеличение видео Kandinsky 6 Video SR (×2, ×2,25, ×4); звук сохраняется.
+    UpscaleVideo {
+        /// Бандл kandinsky-6-vsr-2.0.syn (или каталог diffusers).
+        model: PathBuf,
+        input: PathBuf,
+        #[arg(short, long, default_value = "out.mp4")]
+        output: PathBuf,
+        /// 2, 2.25 или 4.
+        #[arg(short, long, default_value_t = 2.0)]
+        scale: f32,
+        #[arg(long, default_value_t = 1137)]
+        seed: u64,
+        /// Качество H.264 (меньше — лучше).
+        #[arg(long, default_value_t = 14)]
+        crf: u8,
+        #[arg(long, default_value = "cuda")]
+        device: String,
+    },
     /// Генерация видео (+аудио) LTX-2.3 по текстовому промпту (живой Gemma).
     Video {
         /// LTX-2.3 .safetensors (DiT+VAE+vocoder+проекции).
@@ -1745,6 +1763,9 @@ fn main() -> ExitCode {
         Commands::Depth { model, image, output, device } => imagine::run_depth(&model, &image, &output, &device),
         Commands::Svg { model, image, output, max_tokens, temperature, top_p, seed, device } => {
             synaptix_cli::commands::svg::run(&model, &image, &output, max_tokens, temperature, top_p, seed, &device)
+        }
+        Commands::UpscaleVideo { model, input, output, scale, seed, crf, device } => {
+            synaptix_cli::commands::upscale_video::run(&model, &input, &output, scale, seed, crf, &device)
         }
         Commands::Upscale { model, image, output, factor, creativity, device } => {
             synaptix_cli::commands::upscale::run(&model, &image, &output, factor, creativity, &device)

@@ -22,6 +22,7 @@ pub mod song;
 pub mod speak;
 pub mod svg;
 pub mod upscale;
+pub mod upscale_video;
 pub mod speak_batch;
 pub mod train;
 pub mod transcribe;
