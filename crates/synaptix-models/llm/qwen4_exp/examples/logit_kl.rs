@@ -5,7 +5,8 @@
 //!
 //! `LOGIT_KL_PRECISION=bf16|mxfp8|nvfp4` (по умолчанию nvfp4) — точность
 //! весов, которых нет в бандле готовыми (каталог HF: `bf16` — эталон без кванта);
-//! `LOGIT_KL_HEAD`, `LOGIT_KL_EMBED` — отдельно для головы и эмбеддинга.
+//! `LOGIT_KL_HEAD`, `LOGIT_KL_EMBED` — отдельно для головы и эмбеддинга;
+//! `LOGIT_KL_KV=mxfp8|f16|bf16` — тип KV-кэша.
 
 use synaptix_core::device::Device;
 use synaptix_core::precision::PrecisionConfig;
@@ -37,6 +38,9 @@ fn precision() -> PrecisionConfig {
     }
     if let Some(d) = std::env::var("LOGIT_KL_EMBED").ok().as_deref().and_then(dt) {
         p.embed = d;
+    }
+    if let Some(d) = std::env::var("LOGIT_KL_KV").ok().as_deref().and_then(dt) {
+        p.kv = d;
     }
     p
 }

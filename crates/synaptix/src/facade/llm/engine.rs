@@ -245,7 +245,7 @@ impl QuantPolicy {
         // Рабочий dtype — из политики: у квант-пресетов он по умолчанию F16,
         // а профилю Gemma-4 нужен BF16.
         p.compute = self.compute;
-        p.kv = self.kv_dtype.to_dtype();
+        p.kv = dense_kv(self.kv_dtype, self.compute).to_dtype();
         p.lm_head = self.lm_head_storage;
         p.embed = self.embed_storage;
         if let Some(a) = self.attn_storage {
@@ -416,6 +416,7 @@ fn optimal_profile_blackwell(path: &Path) -> OptimalProfile {
         policy.embed_storage = d;
         policy.kv_dtype = if d == DType::BF16 { KvDtypePolicy::BF16 } else { KvDtypePolicy::F16 };
     }
+    policy.kv_dtype = dense_kv(policy.kv_dtype, policy.compute);
     let speculation = matches!(arch, Some(LlmArch::MuseGlimmer) | Some(LlmArch::Hybrid));
     // Графовый декод: шаг захватывается целиком, квантованный KV, MXFP8-голова
     // и -эмбеддинги ему не мешают (позиция и токен шага в device-буферах).
@@ -441,6 +442,21 @@ fn optimal_profile_blackwell(path: &Path) -> OptimalProfile {
         graph_decode,
         speculation,
         layer_sync: LayerSyncMode::Auto,
+    }
+}
+
+/// KV-кэш в MXFP8 принудительно выключен (04.12.2026, решение владельца):
+/// проверяется гипотеза, что потери качества у всех моделей шли от
+/// квантованного KV, а не от весов. Любой запрос MXFP8 — профиль, настройки
+/// службы, `--kv-dtype fp8` — даёт плотный KV в типе счёта модели.
+pub const KV_MXFP8_DISABLED: bool = true;
+
+fn dense_kv(kv: KvDtypePolicy, compute: DType) -> KvDtypePolicy {
+    match kv {
+        KvDtypePolicy::MXFP8 if KV_MXFP8_DISABLED => {
+            if compute == DType::BF16 { KvDtypePolicy::BF16 } else { KvDtypePolicy::F16 }
+        }
+        k => k,
     }
 }
 
@@ -4492,7 +4508,8 @@ mod stream_delta_tests {
         ] {
             let dir = model_dir(model_type);
             let p = optimal_profile(&dir);
-            assert_eq!(p.policy.kv_dtype, KvDtypePolicy::MXFP8, "{model_type}");
+            let want = if super::KV_MXFP8_DISABLED { KvDtypePolicy::F16 } else { KvDtypePolicy::MXFP8 };
+            assert_eq!(p.policy.kv_dtype, want, "{model_type}");
             assert_eq!(p.speculation, speculation, "{model_type}");
             assert_eq!(p.policy.preset_name, "optimal", "{model_type}");
             let _ = std::fs::remove_dir_all(&dir);

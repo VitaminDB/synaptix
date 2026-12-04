@@ -221,9 +221,11 @@ impl ExpertHub {
     /// Варианты по порядку предпочтения: формат KV (BF16, затем MXFP8), для
     /// каждого — эксперты на карте, затем zero-copy.
     fn plan(&self, g: &HubState, avail: usize, kv: &KvNeed<'_>) -> Option<Plan> {
+        // KV MXFP8 принудительно выключен (04.12.2026, решение владельца):
+        // переход по памяти больше не квантует KV — только BF16.
         let fmts: Vec<KvFormat> = match kv.fixed.or_else(kv_format_env) {
+            Some(KvFormat::Mxfp8) | None => vec![KvFormat::Bf16],
             Some(f) => vec![f],
-            None => vec![KvFormat::Bf16, KvFormat::Mxfp8],
         };
         let forced = expert_mode_env();
         let zc_ok = self.zc_capable && !g.mirror_failed && forced != Some(ExpertMode::Resident);
