@@ -263,17 +263,7 @@ impl Qwen4ExpWeights {
             packed.push(p);
             scales.push(s);
         }
-        let table = Box::new(MxfpRows {
-            loader: raw.clone(),
-            packed,
-            scales,
-            rows_per_shard: rows,
-            dim,
-        });
-        Ok(Some(match ngram_cache_bytes() {
-            0 => table,
-            bytes => Box::new(CachedRows::new(table, bytes)),
-        }))
+        Ok(Some(Box::new(MxfpRowsRam::load(raw, &packed, &scales, rows, dim)?)))
     }
 }
 
@@ -334,6 +324,71 @@ fn resolve_quant_blobs(loader: &SafetensorsLoader, name: &str) -> Option<(String
 
 /// Строки MXFP8-таблицы: `packed` — E4M3 по байту на элемент, `scales` —
 /// E8M0 по байту на блок из 32.
+/// Таблица n-грамм MXFP8 целиком в ОЗУ: строки нужны на каждом токене
+/// вразброс, и чтение через mmap упиралось в NVMe (страницы вытеснялись
+/// зеркалом экспертов). Шарды копируются из бандла параллельно при загрузке.
+struct MxfpRowsRam {
+    packed: Vec<Vec<u8>>,
+    scales: Vec<Vec<u8>>,
+    rows_per_shard: usize,
+    dim: usize,
+}
+
+impl MxfpRowsRam {
+    fn load(
+        raw: &SafetensorsLoader,
+        packed: &[String],
+        scales: &[String],
+        rows_per_shard: usize,
+        dim: usize,
+    ) -> Result<Self, ModelError> {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let read = |name: &String| -> Result<Vec<u8>, ModelError> {
+            raw.raw_bytes(name)
+                .map(|(b, _, _)| b.to_vec())
+                .ok_or_else(|| ModelError::Load(format!("n-gram: нет {name}")))
+        };
+        let packed: Vec<Vec<u8>> = packed.par_iter().map(read).collect::<Result<_, _>>()?;
+        let scales: Vec<Vec<u8>> = scales.par_iter().map(read).collect::<Result<_, _>>()?;
+        let bytes: usize = packed.iter().chain(&scales).map(Vec::len).sum();
+        eprintln!(
+            "[qwen4_exp] таблица n-грамм MXFP8 в ОЗУ: {:.1} ГБ за {:.1} с",
+            bytes as f64 / 1e9,
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(Self { packed, scales, rows_per_shard, dim })
+    }
+}
+
+impl NGramRows for MxfpRowsRam {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn rows(&self) -> usize {
+        self.rows_per_shard * self.packed.len()
+    }
+
+    fn gather_into(&self, ids: &[i64], out: &mut [f32]) -> Result<(), ModelError> {
+        let blocks = self.dim.div_ceil(32);
+        for (i, id) in ids.iter().enumerate() {
+            let id = *id as usize;
+            let (shard, row) = (id / self.rows_per_shard, id % self.rows_per_shard);
+            let packed = self.packed.get(shard).ok_or_else(|| ModelError::Forward(format!("n-gram: шард {shard} вне таблицы")))?;
+            let p = packed
+                .get(row * self.dim..(row + 1) * self.dim)
+                .ok_or_else(|| ModelError::Forward(format!("n-gram: строка {id} вне шарда")))?;
+            let s = self.scales[shard]
+                .get(row * blocks..(row + 1) * blocks)
+                .ok_or_else(|| ModelError::Forward(format!("n-gram: масштабы строки {id} вне шарда")))?;
+            decode_mxfp8_row(p, s, &mut out[i * self.dim..(i + 1) * self.dim]);
+        }
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
 struct MxfpRows {
     loader: Arc<SafetensorsLoader>,
     packed: Vec<String>,
