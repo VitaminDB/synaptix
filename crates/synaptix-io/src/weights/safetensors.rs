@@ -238,6 +238,13 @@ impl SafetensorsLoader {
     /// произвольным доступом (n-gram-эмбеддинги PLE) чтение одной строки в
     /// 320 байт иначе тянет за собой всё окно упреждающего чтения. `false` —
     /// тензор не найден или шард лежит не в собственном mmap (бандл).
+    /// Читать тензор будут подряд и целиком (копия в RAM): опережающее
+    /// чтение (`MADV_SEQUENTIAL` + `MADV_WILLNEED`) вместо постраничных промахов.
+    pub fn advise_sequential(&self, name: &str) -> bool {
+        let Some(entry) = self.entries.get(name) else { return false };
+        advise_sequential_range(entry.data)
+    }
+
     pub fn advise_random(&self, name: &str) -> bool {
         let Some(entry) = self.entries.get(&self.resolve_name(name)) else {
             return false;
@@ -308,6 +315,28 @@ impl SafetensorsLoader {
 /// собой окно упреждающего чтения. Работает и для тензоров внутри `.syn` —
 /// адрес берётся у самого слайса, чей это mmap, знать не нужно.
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
+pub fn advise_sequential_range(data: &[u8]) -> bool {
+    extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    const MADV_SEQUENTIAL: i32 = 2;
+    const MADV_WILLNEED: i32 = 3;
+    let page = 4096usize;
+    let start = data.as_ptr() as usize;
+    let aligned = start & !(page - 1);
+    let len = data.len() + (start - aligned);
+    unsafe {
+        let a = aligned as *mut std::ffi::c_void;
+        madvise(a, len, MADV_SEQUENTIAL) == 0 && madvise(a, len, MADV_WILLNEED) == 0
+    }
+}
+
+#[cfg(not(unix))]
+pub fn advise_sequential_range(_data: &[u8]) -> bool {
+    false
+}
+
 pub fn advise_random_range(data: &[u8]) -> bool {
     extern "C" {
         fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;

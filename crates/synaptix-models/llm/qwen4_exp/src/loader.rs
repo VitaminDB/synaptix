@@ -258,8 +258,6 @@ impl Qwen4ExpWeights {
             let (p, s) = resolve_quant_blobs(raw, name).ok_or_else(|| {
                 ModelError::Load(format!("{name}: в бандле нет пары .qpacked/.qscales"))
             })?;
-            raw.advise_random(&p);
-            raw.advise_random(&s);
             packed.push(p);
             scales.push(s);
         }
@@ -345,6 +343,7 @@ impl MxfpRowsRam {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let read = |name: &String| -> Result<Vec<u8>, ModelError> {
+            raw.advise_sequential(name);
             raw.raw_bytes(name)
                 .map(|(b, _, _)| b.to_vec())
                 .ok_or_else(|| ModelError::Load(format!("n-gram: нет {name}")))
