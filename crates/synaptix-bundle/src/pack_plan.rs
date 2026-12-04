@@ -746,8 +746,26 @@ pub fn aux_files(root: &Path) -> Result<Vec<PlanFile>> {
             });
         }
     }
+    hoist_compat_tokenizer(&mut out);
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
+}
+
+/// Qwen4 кладёт HF-совместимый токенизатор (`tokenizer.json`,
+/// `chat_template.jinja`, …) в `tokenizer-compat/`, а в корне — свой
+/// tiktoken-формат. Загрузчики и фасад читают эти файлы из корня бандла,
+/// поэтому недостающие в корне поднимаются туда под своим именем.
+fn hoist_compat_tokenizer(files: &mut [PlanFile]) {
+    const DIR: &str = "tokenizer-compat/";
+    let at_root: std::collections::HashSet<String> =
+        files.iter().filter(|f| !f.rel.contains('/')).map(|f| f.rel.clone()).collect();
+    for f in files.iter_mut() {
+        if let Some(name) = f.rel.strip_prefix(DIR) {
+            if !name.contains('/') && !at_root.contains(name) {
+                f.rel = name.to_string();
+            }
+        }
+    }
 }
 
 /// Назначение файла внутри бандла. Загрузчики читают только `Inference`,
@@ -1123,6 +1141,23 @@ mod tests {
         assert_eq!(plan.meta.version, "1.1.0");
         // Соседей не подхватываем — их просто нет в плане.
         assert!(plan.aux.is_empty());
+    }
+
+    #[test]
+    fn tokenizer_compat_is_hoisted_to_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("tokenizer-compat")).unwrap();
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        std::fs::write(root.join("tokenizer_config.json"), b"{}").unwrap();
+        std::fs::write(root.join("tokenizer-compat/tokenizer.json"), b"{}").unwrap();
+        std::fs::write(root.join("tokenizer-compat/chat_template.jinja"), b"x").unwrap();
+        std::fs::write(root.join("tokenizer-compat/tokenizer_config.json"), b"{}").unwrap();
+        let rels: Vec<String> = aux_files(root).unwrap().into_iter().map(|f| f.rel).collect();
+        assert!(rels.contains(&"tokenizer.json".to_string()), "{rels:?}");
+        assert!(rels.contains(&"chat_template.jinja".to_string()), "{rels:?}");
+        // Корневой файл не затирается — compat-копия остаётся в подкаталоге.
+        assert!(rels.contains(&"tokenizer-compat/tokenizer_config.json".to_string()), "{rels:?}");
     }
 
     #[test]

@@ -1764,7 +1764,7 @@ impl Qwen4ExpModel {
                 None
             };
             let resident_before: Vec<bool> = if s == 1 && predict_probe::on() {
-                (0..512).map(|e| block.moe.resident(e)).collect()
+                (0..block.moe.num_experts()).map(|e| block.moe.resident(e)).collect()
             } else {
                 Vec::new()
             };
