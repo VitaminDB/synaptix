@@ -203,21 +203,21 @@ thread_local! {
     static ATTN_SPARSE: std::cell::Cell<Option<AttentionSparseConfig>> = const { std::cell::Cell::new(None) };
 }
 
-/// FP8-внимание (e4m3 QKᵀ и P·V) для текущего потока: длинные
-/// некаузальные bf16-последовательности с head_dim 128 (DiT картинок и видео)
-/// идут FP8-ядром. `SYN_ATTN_FP8=0|1` перебивает выбор вызывающего.
+/// FP8-внимание (e4m3 QKᵀ и P·V) принудительно выключено (04.12.2026,
+/// решение владельца): DiT картинок и видео считают внимание в BF16, как
+/// эталон. Проверяется гипотеза, что потери качества шли от FP8-внимания, а не
+/// от весов. Вернуть — `false` здесь.
+pub const ATTENTION_FP8_DISABLED: bool = true;
+
+/// Просьба вызывающего включить FP8-внимание для текущего потока (длинные
+/// некаузальные bf16-последовательности с head_dim 128). Пока действует
+/// [`ATTENTION_FP8_DISABLED`], не включает ничего.
 pub fn set_attention_fp8(on: bool) {
     ATTN_FP8.with(|c| c.set(on));
 }
 
 pub fn attention_fp8() -> bool {
-    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| match std::env::var("SYN_ATTN_FP8").as_deref() {
-        Ok("1") => Some(true),
-        Ok("0") => Some(false),
-        _ => None,
-    });
-    env.unwrap_or_else(|| ATTN_FP8.with(|c| c.get()))
+    !ATTENTION_FP8_DISABLED && ATTN_FP8.with(|c| c.get())
 }
 
 /// Охранник: FP8-внимание на время жизни, затем прежнее значение.

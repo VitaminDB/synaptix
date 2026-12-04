@@ -107,7 +107,7 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
     let device = Device::Cuda(args.device);
     let compute = parse_dtype(args.compute_dtype.as_deref(), DType::BF16, DType::BF16)?;
     let quant_dit = parse_dtype(args.quant_transformer.as_deref(), DType::NVFP4, compute)?;
-    // Квантованный DiT — внимание в FP8, как у службы (synaptix-gen); `SYN_ATTN_FP8=0` — выкл.
+    // FP8-внимание выключено (precision::ATTENTION_FP8_DISABLED): DiT считает внимание в BF16.
     let _fp8 = synaptix_core::precision::AttentionFp8Guard::new(quant_dit.is_quantized());
     let quant_enc = parse_dtype(args.quant_encoder.as_deref(), DType::NVFP4, compute)?;
     let keyframe_crop = match args.keyframe_fit.as_str() {

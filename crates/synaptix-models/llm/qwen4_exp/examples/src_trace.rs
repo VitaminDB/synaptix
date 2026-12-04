@@ -3,8 +3,8 @@
 //!
 //!   src_trace <модель A> <модель B> <текст.txt> [токенов, 64]
 //!
-//! `LOGIT_KL_PRECISION=bf16|mxfp8|nvfp4` — точность весов, которых нет
-//! в источнике готовыми (как у `logit_kl`).
+//! `--precision bf16|f16|mxfp8|nvfp4` — точность весов, которых нет в
+//! источнике готовыми (как у `logit_kl`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,17 +27,8 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-fn precision() -> PrecisionConfig {
-    match std::env::var("LOGIT_KL_PRECISION").as_deref() {
-        Ok("bf16") => PrecisionConfig::dense(DType::BF16),
-        Ok("f16") => PrecisionConfig::dense(DType::F16),
-        Ok("mxfp8") => PrecisionConfig::mxfp8(),
-        _ => PrecisionConfig::nvfp4(),
-    }
-}
-
-fn run(path: &str, text: &str, n: usize) -> Result<(Vec<u32>, Trace), Box<dyn std::error::Error>> {
-    let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(path), Device::Cuda(0), precision(), Some(n + 64))?;
+fn run(path: &str, text: &str, n: usize, prec: PrecisionConfig) -> Result<(Vec<u32>, Trace), Box<dyn std::error::Error>> {
+    let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(path), Device::Cuda(0), prec, Some(n + 64))?;
     let ids: Vec<u32> = p.encode(text)?.into_iter().take(n).collect();
     let mut cache = p.make_cache(n + 8)?;
     let (logits, tr) = p.model.forward_traced(&ids, &mut cache, true)?;
@@ -50,7 +41,8 @@ fn run(path: &str, text: &str, n: usize) -> Result<(Vec<u32>, Trace), Box<dyn st
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let prec = precision_named(take_flag(&mut a, "--precision").as_deref());
     if a.len() < 4 {
         return Err("usage: src_trace <модель A> <модель B> <текст> [токенов]".into());
     }
@@ -58,8 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     synaptix_kernels_cuda::ensure_registered();
     let text = String::from_utf8_lossy(&std::fs::read(&a[3])?).into_owned();
     let n: usize = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(64);
-    let (ia, ta) = run(&a[1], &text, n)?;
-    let (ib, tb) = run(&a[2], &text, n)?;
+    let (ia, ta) = run(&a[1], &text, n, prec)?;
+    let (ib, tb) = run(&a[2], &text, n, prec)?;
     if ia != ib {
         println!("токены различаются: A {} шт., B {} шт.", ia.len(), ib.len());
     }
@@ -78,4 +70,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Забрать из аргументов `--имя значение` (переменные окружения не используем).
+fn take_flag(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    if i + 1 >= args.len() {
+        return None;
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Some(v)
+}
+
+fn precision_named(name: Option<&str>) -> PrecisionConfig {
+    match name {
+        Some("bf16") => PrecisionConfig::dense(synaptix_core::dtype::DType::BF16),
+        Some("f16") => PrecisionConfig::dense(synaptix_core::dtype::DType::F16),
+        Some("mxfp8") => PrecisionConfig::mxfp8(),
+        _ => PrecisionConfig::nvfp4(),
+    }
 }

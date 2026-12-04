@@ -1,7 +1,7 @@
 //! Причинность: логиты первых n/2 позиций при прогоне n токенов должны
 //! совпадать с прогоном одних n/2 (будущее не должно влиять на прошлое).
 //!
-//!   causal_check <модель> <текст.txt> [n, 512]
+//!   causal_check <модель> <текст.txt> [n, 512] [--precision f16|bf16|nvfp4]
 
 use std::path::PathBuf;
 
@@ -11,15 +11,11 @@ use synaptix_core::precision::PrecisionConfig;
 use synaptix_llm_qwen4_exp::Qwen4ExpPipeline;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let prec = precision_named(take_flag(&mut a, "--precision").as_deref());
     synaptix_kernels_cpu::ensure_registered();
     synaptix_kernels_cuda::ensure_registered();
     let n: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(512);
-    let prec = match std::env::var("LOGIT_KL_PRECISION").as_deref() {
-        Ok("f16") => PrecisionConfig::dense(DType::F16),
-        Ok("bf16") => PrecisionConfig::dense(DType::BF16),
-        _ => PrecisionConfig::nvfp4(),
-    };
     let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(&a[1]), Device::Cuda(0), prec, Some(n + 64))?;
     let text = String::from_utf8_lossy(&std::fs::read(&a[2])?).into_owned();
     let ids: Vec<u32> = p.encode(&text)?.into_iter().take(n).collect();
@@ -52,4 +48,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("итог: макс. |Δ| {worst:.4}, разный top-1 на {diff_top} из {h} позиций");
     Ok(())
+}
+
+/// Забрать из аргументов `--имя значение` (переменные окружения не используем).
+fn take_flag(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    if i + 1 >= args.len() {
+        return None;
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Some(v)
+}
+
+fn precision_named(name: Option<&str>) -> PrecisionConfig {
+    match name {
+        Some("bf16") => PrecisionConfig::dense(synaptix_core::dtype::DType::BF16),
+        Some("f16") => PrecisionConfig::dense(synaptix_core::dtype::DType::F16),
+        Some("mxfp8") => PrecisionConfig::mxfp8(),
+        _ => PrecisionConfig::nvfp4(),
+    }
 }

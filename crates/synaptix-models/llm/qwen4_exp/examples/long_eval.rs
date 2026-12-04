@@ -19,10 +19,10 @@
 //! хвосту), совпадение top-1, NLL токенов эталона — по всему ответу и по
 //! последней четверти.
 //!
-//! `LOGIT_KL_PRECISION=f16|bf16|mxfp8|nvfp4` — точность для каталога HF.
-//! `LONG_EVAL_EFFORT` — reasoning_effort шаблона (по умолчанию high).
-//! `score`: `LONG_EVAL_SAVE=1` — записать свои top-K в `topk_tf.bin`;
-//! `LONG_EVAL_AGAINST=topk_tf.bin` — сравнивать с ним, а не с `topk.bin`.
+//! Флаги: `--precision f16|bf16|mxfp8|nvfp4` (каталог HF), `--effort` —
+//! reasoning_effort шаблона (high); у `score`: `--save-tf` — записать свои
+//! top-K в `topk_tf.bin`, `--against topk_tf.bin` — сравнивать с ним, а не с
+//! `topk.bin`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -43,13 +43,24 @@ const TOPK: usize = 64;
 const CHUNK: usize = 1024;
 const MAX_TURNS: usize = 40;
 
-fn precision() -> PrecisionConfig {
-    match std::env::var("LOGIT_KL_PRECISION").as_deref() {
-        Ok("bf16") => PrecisionConfig::dense(DType::BF16),
-        Ok("f16") => PrecisionConfig::dense(DType::F16),
-        Ok("mxfp8") => PrecisionConfig::mxfp8(),
+fn precision_named(name: Option<&str>) -> PrecisionConfig {
+    match name {
+        Some("bf16") => PrecisionConfig::dense(DType::BF16),
+        Some("f16") => PrecisionConfig::dense(DType::F16),
+        Some("mxfp8") => PrecisionConfig::mxfp8(),
         _ => PrecisionConfig::nvfp4(),
     }
+}
+
+/// Забрать из аргументов `--имя значение` (переменные окружения не используем).
+fn take_flag(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    if i + 1 >= args.len() {
+        return None;
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Some(v)
 }
 
 fn rows(t: &Tensor) -> Res<Vec<f32>> {
@@ -81,11 +92,10 @@ fn read_u32(path: &Path) -> Res<Vec<u32>> {
     Ok(bytemuck::cast_slice::<u8, u32>(&b).to_vec())
 }
 
-fn render(p: &Qwen4ExpPipeline, dir: &Path) -> Res<String> {
+fn render(p: &Qwen4ExpPipeline, dir: &Path, effort: &str) -> Res<String> {
     let src = p.chat_template.clone().ok_or("у модели нет шаблона чата")?;
     let tmpl = ChatTemplate::from_source_with_specials(src, SpecialTokens::default());
     let msgs: Vec<Message> = serde_json::from_slice(&std::fs::read(dir.join("messages.json"))?)?;
-    let effort = std::env::var("LONG_EVAL_EFFORT").unwrap_or_else(|_| "high".into());
     let mut opts = RenderOptions::new().with_generation_prompt(true).with_var("reasoning_effort", json!(effort));
     if let Ok(t) = std::fs::read(dir.join("tools.json")) {
         opts = opts.with_var("tools", serde_json::from_slice(&t)?);
@@ -155,10 +165,10 @@ fn as_text(v: &Value) -> String {
     v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
 }
 
-fn gen(model: &str, dir: &Path, out: &Path, max_new: usize) -> Res<()> {
+fn gen(model: &str, dir: &Path, out: &Path, max_new: usize, prec: PrecisionConfig, effort: &str) -> Res<()> {
     std::fs::create_dir_all(out)?;
-    let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(model), Device::Cuda(0), precision(), Some(160_000))?;
-    let prompt = render(&p, dir)?;
+    let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(model), Device::Cuda(0), prec, Some(160_000))?;
+    let prompt = render(&p, dir, effort)?;
     let mut ids = p.encode(&prompt)?;
     let mut mask = vec![0u32; ids.len()];
     let im_end = p.encode("<|im_end|>")?[0];
@@ -259,25 +269,24 @@ fn cache_cap(_p: &Qwen4ExpPipeline) -> usize {
     190_000
 }
 
-fn score(model: &str, refdir: &Path, report: Option<&Path>) -> Res<()> {
+fn score(model: &str, refdir: &Path, report: Option<&Path>, prec: PrecisionConfig, against: &str, save_tf: bool) -> Res<()> {
     let ids = read_u32(&refdir.join("ids.bin"))?;
     let mask = read_u32(&refdir.join("mask.bin"))?;
     let mut tb = Vec::new();
     // Эталон для сравнения: `topk.bin` (декод при генерации) или
-    // `LONG_EVAL_AGAINST=topk_tf.bin` — тот же эталон через teacher forcing
-    // (путь префилла, как у сравниваемого варианта: шум путей не смешивается).
-    let against = std::env::var("LONG_EVAL_AGAINST").unwrap_or_else(|_| "topk.bin".into());
-    std::fs::File::open(refdir.join(&against))?.read_to_end(&mut tb)?;
-    let mut save = match std::env::var("LONG_EVAL_SAVE").as_deref() {
-        Ok("1") => Some(std::io::BufWriter::new(std::fs::File::create(refdir.join("topk_tf.bin"))?)),
-        _ => None,
+    // `topk_tf.bin` — тот же эталон через teacher forcing (путь префилла, как
+    // у сравниваемого варианта: шум путей не смешивается).
+    std::fs::File::open(refdir.join(against))?.read_to_end(&mut tb)?;
+    let mut save = match save_tf {
+        true => Some(std::io::BufWriter::new(std::fs::File::create(refdir.join("topk_tf.bin"))?)),
+        false => None,
     };
     let rec = TOPK * 8;
     let n_gen = mask.iter().filter(|m| **m == 1).count();
     if tb.len() != n_gen * rec {
         return Err(format!("topk.bin: {} байт, ожидалось {}", tb.len(), n_gen * rec).into());
     }
-    let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(model), Device::Cuda(0), precision(), Some(ids.len() + 64))?;
+    let p = Qwen4ExpPipeline::load_with_precision(&PathBuf::from(model), Device::Cuda(0), prec, Some(ids.len() + 64))?;
     let mut cache = p.make_cache(ids.len() + 64)?;
     let t0 = Instant::now();
     let mut stats: Vec<(f64, bool, f64)> = Vec::with_capacity(n_gen);
@@ -359,12 +368,22 @@ fn score(model: &str, refdir: &Path, report: Option<&Path>) -> Res<()> {
 }
 
 fn main() -> Res<()> {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let prec = precision_named(take_flag(&mut a, "--precision").as_deref());
+    let effort = take_flag(&mut a, "--effort").unwrap_or_else(|| "high".into());
+    let against = take_flag(&mut a, "--against").unwrap_or_else(|| "topk.bin".into());
+    let save_tf = match a.iter().position(|x| x == "--save-tf") {
+        Some(i) => {
+            a.remove(i);
+            true
+        }
+        None => false,
+    };
     synaptix_kernels_cpu::ensure_registered();
     synaptix_kernels_cuda::ensure_registered();
     match a.get(1).map(String::as_str) {
-        Some("gen") if a.len() >= 5 => gen(&a[2], Path::new(&a[3]), Path::new(&a[4]), a.get(5).and_then(|s| s.parse().ok()).unwrap_or(16_384)),
-        Some("score") if a.len() >= 4 => score(&a[2], Path::new(&a[3]), a.get(4).map(Path::new)),
+        Some("gen") if a.len() >= 5 => gen(&a[2], Path::new(&a[3]), Path::new(&a[4]), a.get(5).and_then(|s| s.parse().ok()).unwrap_or(16_384), prec, &effort),
+        Some("score") if a.len() >= 4 => score(&a[2], Path::new(&a[3]), a.get(4).map(Path::new), prec, &against, save_tf),
         _ => Err("usage: long_eval gen <модель> <тест> <выход> [макс.] | score <модель> <эталон> [отчёт]".into()),
     }
 }
