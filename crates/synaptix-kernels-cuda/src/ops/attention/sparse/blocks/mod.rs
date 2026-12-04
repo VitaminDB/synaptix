@@ -39,6 +39,8 @@ pub struct FlashBlocksKernels {
 
     q8_split: [CudaFunction; 9],
     split: [CudaFunction; 9],
+    /// Префилл на тензорных ядрах: [f16 h128, bf16 h128, f16 h256, bf16 h256].
+    mma: [CudaFunction; 4],
     merge: [CudaFunction; 3],
 }
 
@@ -79,6 +81,12 @@ impl FlashBlocksKernels {
             q8_f32_h256_r6: load_fn(q8, "flash_blocks_mxfp8_f32_h256_r6")?,
             q8_f16_h256_r6: load_fn(q8, "flash_blocks_mxfp8_f16_h256_r6")?,
             q8_bf16_h256_r6: load_fn(q8, "flash_blocks_mxfp8_bf16_h256_r6")?,
+            mma: [
+                load_fn(&module, "flash_blocks_mma_f16_h128")?,
+                load_fn(&module, "flash_blocks_mma_bf16_h128")?,
+                load_fn(&module, "flash_blocks_mma_f16_h256")?,
+                load_fn(&module, "flash_blocks_mma_bf16_h256")?,
+            ],
             split: [
                 load_fn(&module, "flash_blocks_split_f32")?,
                 load_fn(&module, "flash_blocks_split_f16")?,
@@ -182,6 +190,25 @@ pub fn flash_blocks_u8(
         }
     };
 
+    // Префилл (много запросов) — тензорные ядра: позиции набора строками MMA,
+    // восемь q-голов колонками.
+    if b >= MMA_MIN_ROWS && matches!(d, 128 | 256) && matches!(dtype, DType::F16 | DType::BF16) {
+        let fi = (if d == 256 { 2 } else { 0 }) + usize::from(dtype == DType::BF16);
+        let smem = (MMA_WARPS * 16 * (d + 8) * 2 + MMA_WARPS * 8 * 16 * 2).max(MMA_WARPS * 8 * 2 * 4 + MMA_WARPS * 8 * d * 4);
+        let cfg = LaunchConfig { grid_dim: (b * nkv, n_rep.div_ceil(8), 1), block_dim: (MMA_WARPS * 32, 1, 1), shared_mem_bytes: smem };
+        let ints = [b, nh, nkv, cap, nb, ratio].map(|x| x as i32);
+        let off_i = row_offset as i32;
+        let mut bld = stream.launch_builder(&kernels.mma[fi]);
+        bld.arg(q).arg(k).arg(v).arg(table).arg(tail_from).arg(tail_len).arg(out);
+        for x in &ints {
+            bld.arg(x);
+        }
+        bld.arg(&scale).arg(&off_i);
+        unsafe {
+            bld.launch(cfg).map_err(|e| SynaptixError::Cuda(format!("launch flash_blocks mma: {e:?} (b={b} nh={nh} nkv={nkv} d={d} smem={smem})")))?;
+        }
+        return Ok(());
+    }
     let groups = n_rep.div_ceil(rep_tile);
     let smem = (WARPS * rep_tile.min(n_rep) * (d + 2)) * 4;
     let splits = fb_splits(b * nkv * groups, nb * ratio);
@@ -475,6 +502,10 @@ fn launch_split(
     }
     Ok(())
 }
+
+/// С какого числа запросов префилл идёт тензорным ядром.
+const MMA_MIN_ROWS: u32 = 8;
+const MMA_WARPS: u32 = 4;
 
 fn fb_splits(base_blocks: u32, positions: u32) -> u32 {
     if base_blocks >= 64 {

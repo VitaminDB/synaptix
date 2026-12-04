@@ -136,6 +136,10 @@ const QWEN35_THINKING: SamplingPreset = preset("thinking", Some(true), 1.0, 0.95
 const QWEN35_THINKING_CODING: SamplingPreset =
     preset("thinking_coding", Some(true), 0.6, 0.95, 20, 0.0);
 const QWEN35_INSTRUCT: SamplingPreset = preset("instruct", Some(false), 0.7, 0.8, 20, 1.5);
+/// Qwen4 (карточка Qwen4-35B-A3B): размышления без штрафа за присутствие —
+/// высокий presence «изредка смешивает языки и немного снижает качество».
+/// Без размышлений — как у Qwen3.5 (0.7 / 0.8 / presence 1.5).
+const QWEN4_THINKING: SamplingPreset = preset("thinking", Some(true), 1.0, 0.95, 20, 0.0);
 /// Qwen3 и Qwen3-Next: размышления на 0.6, без штрафов.
 const QWEN3_THINKING: SamplingPreset = preset("thinking", Some(true), 0.6, 0.95, 20, 0.0);
 const QWEN3_INSTRUCT: SamplingPreset = preset("instruct", Some(false), 0.7, 0.8, 20, 0.0);
@@ -177,6 +181,7 @@ pub(crate) fn profile_from_parts(
     let mut presets: Vec<SamplingPreset> = match arch {
         // Qwen3.8 отличается от 3.5/3.6 той же архитектуры только шаблоном:
         // в нём появился `reasoning_effort`, а пресет для кода из карточки ушёл.
+        Some(LlmArch::Qwen4Exp) if key.starts_with("qwen4_moe") => vec![QWEN4_THINKING, QWEN35_INSTRUCT],
         Some(LlmArch::Qwen4Exp) => vec![QWEN35_THINKING, QWEN35_INSTRUCT],
         Some(LlmArch::Hybrid) if key == "qwen3_next" => vec![QWEN3_THINKING, QWEN3_INSTRUCT],
         Some(LlmArch::Hybrid) if key == "musicflamingo" => vec![AF_NEXT_RECOMMENDED],
@@ -270,8 +275,13 @@ pub fn reasoning_levels(arch: Option<LlmArch>, template: &str) -> Option<Reasoni
         return Some(ReasoningLevels { var: ReasoningVar::Effort, levels: by_depth(levels), default, instruct_default: None });
     }
     if template.contains("reasoning_effort") {
-        let levels = quoted_list_after(template, "reasoning_effort not in (")?;
+        // Qwen4: `off` в списке — это ход без размышлений (шаблон ставит его
+        // сам при `enable_thinking=false`), а не уровень глубины; умолчание —
+        // `reasoning_effort if reasoning_effort is not none else 'high'`.
+        let mut levels = quoted_list_after(template, "reasoning_effort not in (")?;
+        levels.retain(|l| l != "off");
         let default = quoted_after(template, "reasoning_effort|default('")
+            .or_else(|| quoted_after(template, "reasoning_effort is not none else '"))
             .filter(|d| levels.contains(d))
             .unwrap_or_else(|| levels.last().cloned().unwrap_or_default());
         let instruct_default = instruct_effort_default(template).filter(|d| levels.contains(d));
@@ -413,6 +423,8 @@ mod tests {
 
     const QWEN38: &str =
         include_str!("../../../synaptix-tokenizer/tests/fixtures/qwen3_8_chat_template.jinja");
+    const QWEN4: &str =
+        include_str!("../../../synaptix-tokenizer/tests/fixtures/qwen4_chat_template.jinja");
     const MUSE: &str =
         include_str!("../../../synaptix-tokenizer/tests/fixtures/muse_glimmer_chat_template.jinja");
     const INKLING2: &str =
@@ -570,6 +582,41 @@ mod tests {
         assert!(render(MUSE, LlmArch::MuseGlimmer, true, Some("xhigh")).contains("Reasoning strength: xhigh."));
         assert!(render(MUSE, LlmArch::MuseGlimmer, true, None).contains("Reasoning strength: high."));
         assert!(render(MUSE, LlmArch::MuseGlimmer, false, Some("xhigh")).contains("Reasoning strength: low."));
+    }
+
+    /// Qwen4: уровни `xhigh | high | low | off`, по умолчанию `high`; `off` —
+    /// это ход без размышлений, а не уровень глубины.
+    #[test]
+    fn qwen4_effort_levels() {
+        let l = reasoning_levels(Some(LlmArch::Qwen4Exp), QWEN4).expect("levels");
+        assert_eq!(l.var, ReasoningVar::Effort);
+        assert_eq!(l.levels, ["low", "high", "xhigh"]);
+        assert_eq!(l.default, "high");
+        for e in ["low", "high", "xhigh"] {
+            let out = render(QWEN4, LlmArch::Qwen4Exp, true, Some(e));
+            assert!(out.contains(&format!("Reasoning effort is set to {e}.")), "{e}: {out}");
+            assert!(out.ends_with("<think>"), "{e}: {out}");
+        }
+        let def = render(QWEN4, LlmArch::Qwen4Exp, true, None);
+        assert!(def.contains("Reasoning effort is set to high."), "{def}");
+        let off = render(QWEN4, LlmArch::Qwen4Exp, false, None);
+        assert!(off.contains("Reasoning effort is set to off."), "{off}");
+        assert!(off.ends_with("<think></think>"), "{off}");
+    }
+
+    /// Qwen4-35B-A3B: та же ветка, что у Qwen3.8, но размышления без
+    /// presence-штрафа (карточка модели).
+    #[test]
+    fn qwen4_presets_match_model_card() {
+        let p = profile_from_parts(Some(LlmArch::Qwen4Exp), Some("qwen4_moe"), Some(QWEN38), None);
+        let ids: Vec<_> = p.presets.iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["thinking", "instruct"]);
+        let t = p.preset("thinking").unwrap();
+        assert_eq!((t.temperature, t.top_p, t.top_k, t.min_p), (1.0, 0.95, 20, 0.0));
+        assert_eq!((t.presence_penalty, t.repetition_penalty), (0.0, 1.0));
+        let i = p.preset("instruct").unwrap();
+        assert_eq!((i.temperature, i.top_p, i.top_k, i.min_p), (0.7, 0.8, 20, 0.0));
+        assert_eq!((i.presence_penalty, i.repetition_penalty), (1.5, 1.0));
     }
 
     #[test]

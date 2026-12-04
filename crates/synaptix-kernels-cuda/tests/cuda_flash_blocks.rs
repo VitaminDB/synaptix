@@ -171,6 +171,20 @@ fn blocks_split_decode_matches_gathered() {
     check_rows(DType::BF16, 2e-2, 16, 2, 256, 2, nb);
 }
 
+/// Префилл: от восьми запросов ядро идёт тензорными ядрами (позиции —
+/// строки MMA, головы — колонки); сверка с той же сборкой.
+#[test]
+fn blocks_mma_prefill_matches_gathered() {
+    if !ready() {
+        return;
+    }
+    let nb = (CAP / RATIO).min(256) - 3;
+    check_rows(DType::F16, 4e-3, 16, 2, 256, 16, nb);
+    check_rows(DType::BF16, 2e-2, 16, 2, 256, 9, nb);
+    check_rows(DType::F16, 4e-3, 16, 2, 128, 12, 6);
+    check_rows(DType::F16, 4e-3, 24, 2, 256, 8, nb);
+}
+
 #[test]
 fn blocks_match_gathered_f32() {
     if !ready() {

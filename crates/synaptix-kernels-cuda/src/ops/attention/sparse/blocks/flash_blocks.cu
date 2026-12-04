@@ -553,3 +553,235 @@ FB_ENTRY_SPLIT(flash_blocks_split_bf16_h128_r8, __nv_bfloat16, 4, 8)
 FB_ENTRY_SPLIT(flash_blocks_split_f32_h256_r6, float, 8, 6)
 FB_ENTRY_SPLIT(flash_blocks_split_f16_h256_r6, __half, 8, 6)
 FB_ENTRY_SPLIT(flash_blocks_split_bf16_h256_r6, __nv_bfloat16, 8, 6)
+
+// ---------------------------------------------------------------------------
+// Префилл на тензорных ядрах. Блок сетки — запрос × kv-голова × пачка из 8
+// q-голов. Позиции набора — строки (M=16) `mma m16n8k16`, головы — колонки
+// (N=8): S^T = K·Q^T, затем O^T += V^T·P^T. Q — в регистрах на весь блок, K
+// читается прямо в фрагменты, V раскладывается в общую память и берётся
+// `ldmatrix.trans`. Онлайн-softmax по позициям; 4 варпа делят тайлы по 16
+// позиций, в конце части сливаются.
+
+#define FBM_WARPS 4
+#define FBM_HEADS 8
+
+__device__ __forceinline__ unsigned fbm_pack(float a, float b, __half) {
+  __half2 h = __floats2half2_rn(a, b);
+  return *reinterpret_cast<unsigned*>(&h);
+}
+__device__ __forceinline__ unsigned fbm_pack(float a, float b, __nv_bfloat16) {
+  __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<unsigned*>(&h);
+}
+
+__device__ __forceinline__ void fbm_mma(float* c, const unsigned* a, unsigned b0, unsigned b1, __half) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void fbm_mma(float* c, const unsigned* a, unsigned b0, unsigned b1, __nv_bfloat16) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+template <typename T, int DT>
+__device__ __forceinline__ void flash_blocks_mma_impl(
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    const unsigned int* __restrict__ table,
+    const unsigned int* __restrict__ tail_from, const unsigned int* __restrict__ tail_len,
+    T* __restrict__ out,
+    int B, int NH, int NKV, int CAP, int NB, int ratio, float scale, int row_offset) {
+  constexpr int D = DT * 16;
+  constexpr int VS = D + 8;  // шаг строки V в общей памяти (сдвиг от конфликтов банков)
+  int row = blockIdx.x;
+  int bi = row / NKV;
+  int h_kv = row % NKV;
+  if (bi >= B) return;
+  int total_rep = NH / NKV;
+  int h_base = blockIdx.y * FBM_HEADS;
+  int n_heads = min(FBM_HEADS, total_rep - h_base);
+  if (n_heads <= 0) return;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int g = lane >> 2, t = lane & 3;
+
+  extern __shared__ __align__(16) unsigned char fbm_smem[];
+  T* v_sh = reinterpret_cast<T*>(fbm_smem) + warp * 16 * VS;
+  T* p_sh = reinterpret_cast<T*>(fbm_smem) + FBM_WARPS * 16 * VS + warp * FBM_HEADS * 16;
+
+  int src_row = bi + row_offset;
+  int from = (int)tail_from[src_row];
+  int total = NB * ratio + (int)tail_len[src_row];
+  const unsigned int* row_table = table + (long)src_row * NB;
+  int in_blocks = NB * ratio;
+
+  // Q^T как B-операнд: b0b1 = Q[g][k0+2t..], b2b3 = Q[g][k0+8+2t..]; масштаб внутри.
+  unsigned qf[DT][2];
+  {
+    int h = h_base + g;
+    bool ok = g < n_heads;
+    const T* q_row = q + ((long)bi * NH + h_kv * total_rep + h) * D;
+    #pragma unroll
+    for (int ks = 0; ks < DT; ks++) {
+      int c0 = ks * 16 + 2 * t, c1 = c0 + 8;
+      float x0 = ok ? fb_ld(q_row + c0) * scale : 0.f, x1 = ok ? fb_ld(q_row + c0 + 1) * scale : 0.f;
+      float y0 = ok ? fb_ld(q_row + c1) * scale : 0.f, y1 = ok ? fb_ld(q_row + c1 + 1) * scale : 0.f;
+      qf[ks][0] = fbm_pack(x0, x1, T());
+      qf[ks][1] = fbm_pack(y0, y1, T());
+    }
+  }
+
+  float o[DT][4];
+  #pragma unroll
+  for (int i = 0; i < DT; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+  float m_run[2] = {FB_NEG_INF, FB_NEG_INF}, l_run[2] = {0.f, 0.f};
+
+  const T* k_base = k + (long)h_kv * CAP * D;
+  const T* v_base = v + (long)h_kv * CAP * D;
+
+  for (int t0 = warp * 16; t0 < total; t0 += FBM_WARPS * 16) {
+    // Позиции тайла: строка j → позиция в KV (−1 — пусто).
+    int pos_g = -1, pos_g8 = -1;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) {
+      int tt = t0 + j, pos = -1;
+      if (tt < total) {
+        if (tt < in_blocks) {
+          unsigned int b = row_table[tt / ratio];
+          pos = (b == 0xFFFFFFFFu) ? -1 : (int)b * ratio + tt % ratio;
+        } else {
+          pos = from + (tt - in_blocks);
+        }
+      }
+      if (j == g) pos_g = pos;
+      if (j == g + 8) pos_g8 = pos;
+      // V-строка j: лейн берёт свои 16 байт (8 элементов) на каждые 256 байт строки.
+      #pragma unroll
+      for (int c = lane * 8; c < D; c += 256) {
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (pos >= 0) val = *reinterpret_cast<const uint4*>(v_base + (long)pos * D + c);
+        *reinterpret_cast<uint4*>(v_sh + j * VS + c) = val;
+      }
+    }
+
+    // S^T[pos][head] = K[pos]·Q[head].
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+    const T* kr0 = k_base + (long)max(pos_g, 0) * D;
+    const T* kr1 = k_base + (long)max(pos_g8, 0) * D;
+    #pragma unroll
+    for (int ks = 0; ks < DT; ks++) {
+      int c0 = ks * 16 + 2 * t;
+      unsigned a[4];
+      a[0] = pos_g >= 0 ? __ldg(reinterpret_cast<const unsigned*>(kr0 + c0)) : 0u;
+      a[1] = pos_g8 >= 0 ? __ldg(reinterpret_cast<const unsigned*>(kr1 + c0)) : 0u;
+      a[2] = pos_g >= 0 ? __ldg(reinterpret_cast<const unsigned*>(kr0 + c0 + 8)) : 0u;
+      a[3] = pos_g8 >= 0 ? __ldg(reinterpret_cast<const unsigned*>(kr1 + c0 + 8)) : 0u;
+      fbm_mma(s, a, qf[ks][0], qf[ks][1], T());
+    }
+    if (pos_g < 0) { s[0] = FB_NEG_INF; s[1] = FB_NEG_INF; }
+    if (pos_g8 < 0) { s[2] = FB_NEG_INF; s[3] = FB_NEG_INF; }
+
+    // Онлайн-softmax по позициям для голов 2t и 2t+1 (лейны с тем же t).
+    float alpha[2], p[4];
+    #pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+      float mx = fmaxf(s[hh], s[hh + 2]);
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+      float m_new = fmaxf(m_run[hh], mx);
+      if (!fb_is_finite(m_new)) {
+        alpha[hh] = 1.f;
+        p[hh] = 0.f;
+        p[hh + 2] = 0.f;
+        continue;
+      }
+      alpha[hh] = fb_is_finite(m_run[hh]) ? __expf(m_run[hh] - m_new) : 0.f;
+      p[hh] = fb_is_finite(s[hh]) ? __expf(s[hh] - m_new) : 0.f;
+      p[hh + 2] = fb_is_finite(s[hh + 2]) ? __expf(s[hh + 2] - m_new) : 0.f;
+      float sum = p[hh] + p[hh + 2];
+      sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+      sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+      l_run[hh] = l_run[hh] * alpha[hh] + sum;
+      m_run[hh] = m_new;
+    }
+    #pragma unroll
+    for (int i = 0; i < DT; i++) {
+      o[i][0] *= alpha[0]; o[i][1] *= alpha[1];
+      o[i][2] *= alpha[0]; o[i][3] *= alpha[1];
+    }
+
+    // P^T в общую память раскладкой [head][pos].
+    p_sh[(2 * t) * 16 + g] = T(p[0]);
+    p_sh[(2 * t + 1) * 16 + g] = T(p[1]);
+    p_sh[(2 * t) * 16 + g + 8] = T(p[2]);
+    p_sh[(2 * t + 1) * 16 + g + 8] = T(p[3]);
+    __syncwarp();
+
+    unsigned pb0 = *reinterpret_cast<const unsigned*>(p_sh + g * 16 + 2 * t);
+    unsigned pb1 = *reinterpret_cast<const unsigned*>(p_sh + g * 16 + 2 * t + 8);
+    int mi = lane >> 3, r = lane & 7;
+    int sr = (mi >= 2 ? 8 : 0) + r;          // строка V (позиция)
+    int sc = (mi & 1) ? 8 : 0;               // сдвиг по d
+    #pragma unroll
+    for (int i = 0; i < DT; i++) {
+      unsigned a[4];
+      unsigned addr = (unsigned)__cvta_generic_to_shared(v_sh + sr * VS + i * 16 + sc);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+      fbm_mma(o[i], a, pb0, pb1, T());
+    }
+    __syncwarp();
+  }
+
+  // Слияние варпов: m, l по головам и O^T частей.
+  __syncthreads();
+  float* sh_ml = reinterpret_cast<float*>(fbm_smem);
+  float* sh_acc = sh_ml + FBM_WARPS * FBM_HEADS * 2;
+  if (g == 0) {
+    #pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+      sh_ml[(warp * FBM_HEADS + 2 * t + hh) * 2] = m_run[hh];
+      sh_ml[(warp * FBM_HEADS + 2 * t + hh) * 2 + 1] = l_run[hh];
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < DT; i++) {
+    int d0 = i * 16 + g;
+    sh_acc[((long)warp * FBM_HEADS + 2 * t) * D + d0] = o[i][0];
+    sh_acc[((long)warp * FBM_HEADS + 2 * t + 1) * D + d0] = o[i][1];
+    sh_acc[((long)warp * FBM_HEADS + 2 * t) * D + d0 + 8] = o[i][2];
+    sh_acc[((long)warp * FBM_HEADS + 2 * t + 1) * D + d0 + 8] = o[i][3];
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < n_heads * D; idx += blockDim.x) {
+    int hh = idx / D, d = idx % D;
+    float m = FB_NEG_INF;
+    for (int w = 0; w < FBM_WARPS; w++) m = fmaxf(m, sh_ml[(w * FBM_HEADS + hh) * 2]);
+    float l = 0.f, a = 0.f;
+    for (int w = 0; w < FBM_WARPS; w++) {
+      float mw = sh_ml[(w * FBM_HEADS + hh) * 2];
+      float f = (fb_is_finite(mw) && fb_is_finite(m)) ? __expf(mw - m) : 0.f;
+      l += sh_ml[(w * FBM_HEADS + hh) * 2 + 1] * f;
+      a += sh_acc[((long)w * FBM_HEADS + hh) * D + d] * f;
+    }
+    int h = h_kv * total_rep + h_base + hh;
+    fb_st(out + ((long)bi * NH + h) * D + d, (l > 0.f) ? a / l : 0.f);
+  }
+}
+
+#define FB_ENTRY_MMA(name, T, DT)                                                          \
+  extern "C" __global__ void __launch_bounds__(128) name(                                  \
+      const T* q, const T* k, const T* v,                                                  \
+      const unsigned int* table, const unsigned int* tail_from,                            \
+      const unsigned int* tail_len, T* out,                                                \
+      int B, int NH, int NKV, int CAP, int NB, int ratio, float scale, int row_offset) {   \
+    flash_blocks_mma_impl<T, DT>(q, k, v, table, tail_from, tail_len, out,                 \
+                                 B, NH, NKV, CAP, NB, ratio, scale, row_offset);           \
+  }
+
+FB_ENTRY_MMA(flash_blocks_mma_f16_h128, __half, 8)
+FB_ENTRY_MMA(flash_blocks_mma_bf16_h128, __nv_bfloat16, 8)
+FB_ENTRY_MMA(flash_blocks_mma_f16_h256, __half, 16)
+FB_ENTRY_MMA(flash_blocks_mma_bf16_h256, __nv_bfloat16, 16)

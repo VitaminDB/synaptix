@@ -185,7 +185,7 @@ enum Commands {
         no_think: bool,
         #[arg(long, num_args = 0..=1, default_missing_value = "1.0", default_value_t = 0.0, help = "Режим без цензуры на лету (0 — выкл, 1.0 — вкл; при отсутствии .ablit вычисляет один раз)")]
         uncensored: f32,
-        #[arg(long, help = "Глубина размышлений (с --chat): Qwen3.8 low|medium|xhigh, Muse low…xhigh")]
+        #[arg(long, help = "Глубина размышлений (с --chat): Qwen4 low|high|xhigh, Qwen3.8 low|medium|xhigh, Muse low…xhigh")]
         reasoning_effort: Option<String>,
         #[arg(long, help = "Стоп-последовательность (повторяется; через фасад)")]
         stop: Vec<String>,
@@ -263,7 +263,7 @@ enum Commands {
         /// Без размышлений (enable_thinking=false; у Muse — reasoning_strength=low). В чате: /think on|off.
         #[arg(long, default_value_t = false)]
         no_think: bool,
-        #[arg(long, help = "Глубина размышлений (Qwen3.8: low|medium|xhigh, Muse: low…xhigh). В чате: /effort")]
+        #[arg(long, help = "Глубина размышлений (Qwen4: low|high|xhigh, Qwen3.8: low|medium|xhigh, Muse: low…xhigh). В чате: /effort")]
         reasoning_effort: Option<String>,
         #[arg(long, help = "Стоп-последовательность (повторяется)")]
         stop: Vec<String>,
