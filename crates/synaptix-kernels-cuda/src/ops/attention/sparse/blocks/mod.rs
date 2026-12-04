@@ -38,6 +38,7 @@ pub struct FlashBlocksKernels {
     q8_bf16_h256_r6: CudaFunction,
 
     q8_split: [CudaFunction; 9],
+    split: [CudaFunction; 9],
     merge: [CudaFunction; 3],
 }
 
@@ -78,6 +79,17 @@ impl FlashBlocksKernels {
             q8_f32_h256_r6: load_fn(q8, "flash_blocks_mxfp8_f32_h256_r6")?,
             q8_f16_h256_r6: load_fn(q8, "flash_blocks_mxfp8_f16_h256_r6")?,
             q8_bf16_h256_r6: load_fn(q8, "flash_blocks_mxfp8_bf16_h256_r6")?,
+            split: [
+                load_fn(&module, "flash_blocks_split_f32")?,
+                load_fn(&module, "flash_blocks_split_f16")?,
+                load_fn(&module, "flash_blocks_split_bf16")?,
+                load_fn(&module, "flash_blocks_split_f32_h128_r8")?,
+                load_fn(&module, "flash_blocks_split_f16_h128_r8")?,
+                load_fn(&module, "flash_blocks_split_bf16_h128_r8")?,
+                load_fn(&module, "flash_blocks_split_f32_h256_r6")?,
+                load_fn(&module, "flash_blocks_split_f16_h256_r6")?,
+                load_fn(&module, "flash_blocks_split_bf16_h256_r6")?,
+            ],
             q8_split: [
                 load_fn(q8, "flash_blocks_mxfp8_split_f32")?,
                 load_fn(q8, "flash_blocks_mxfp8_split_f16")?,
@@ -172,6 +184,24 @@ pub fn flash_blocks_u8(
 
     let groups = n_rep.div_ceil(rep_tile);
     let smem = (WARPS * rep_tile.min(n_rep) * (d + 2)) * 4;
+    let splits = fb_splits(b * nkv * groups, nb * ratio);
+    if splits > 1 {
+        let vi = match (d, rep_tile) {
+            (128, 8) => 1,
+            (256, 6) => 2,
+            _ => 0,
+        };
+        let ti = match dtype {
+            DType::F32 => 0,
+            DType::F16 => 1,
+            DType::BF16 => 2,
+            other => return Err(SynaptixError::Cuda(format!("flash_blocks: dtype {other:?} не поддержан"))),
+        };
+        return launch_split(
+            kernels, stream, &kernels.split[vi * 3 + ti], ti, &[q, k, v], None, table, tail_from, tail_len, out,
+            [b, nh, nkv, cap, d, nb, ratio, row_offset, groups, splits], scale, smem,
+        );
+    }
     let cfg = LaunchConfig {
         grid_dim: (b * nkv, groups, 1),
         block_dim: (BLOCK, 1, 1),
@@ -392,6 +422,56 @@ pub fn flash_blocks_mxfp8_u8(
                 "launch flash_blocks mxfp8: {e:?} (b={b} nh={nh} nkv={nkv} cap={cap} d={d} nb={nb} ratio={ratio} smem={smem} rep_tile={rep_tile})"
             ))
         })?;
+    }
+    Ok(())
+}
+
+/// Сплит по позициям и слияние частей. `scales` — масштабы K/V у MXFP8-KV.
+/// `dims` — `[b, nh, nkv, cap, d, nb, ratio, row_offset, groups, splits]`.
+#[allow(clippy::too_many_arguments)]
+fn launch_split(
+    kernels: &FlashBlocksKernels,
+    stream: &Arc<CudaStream>,
+    func: &CudaFunction,
+    ti: usize,
+    qkv: &[&CudaSlice<u8>; 3],
+    scales: Option<(&CudaSlice<u8>, &CudaSlice<u8>)>,
+    table: &CudaSlice<u8>,
+    tail_from: &CudaSlice<u8>,
+    tail_len: &CudaSlice<u8>,
+    out: &mut CudaSlice<u8>,
+    dims: [u32; 10],
+    scale: f32,
+    smem: u32,
+) -> Result<()> {
+    let [b, nh, nkv, cap, d, nb, ratio, row_offset, groups, splits] = dims;
+    let rows = (b * nh) as usize;
+    let mut part_ml = unsafe { synaptix_core::device::cuda::alloc_act_uninit::<f32>(stream, rows * splits as usize * 2) }
+        .map_err(|e| SynaptixError::Cuda(format!("flash_blocks split: буфер: {e:?}")))?;
+    let mut part_acc = unsafe { synaptix_core::device::cuda::alloc_act_uninit::<f32>(stream, rows * splits as usize * d as usize) }
+        .map_err(|e| SynaptixError::Cuda(format!("flash_blocks split: буфер: {e:?}")))?;
+    let ints = [b, nh, nkv, cap, d, nb, ratio].map(|x| x as i32);
+    let (off_i, splits_i) = (row_offset as i32, splits as i32);
+    let cfg = LaunchConfig { grid_dim: (b * nkv, groups, splits), block_dim: (BLOCK, 1, 1), shared_mem_bytes: smem };
+    let mut bld = stream.launch_builder(func);
+    bld.arg(qkv[0]).arg(qkv[1]).arg(qkv[2]);
+    if let Some((ks, vs)) = scales {
+        bld.arg(ks).arg(vs);
+    }
+    bld.arg(table).arg(tail_from).arg(tail_len);
+    for x in &ints {
+        bld.arg(x);
+    }
+    bld.arg(&scale).arg(&off_i).arg(&splits_i).arg(&mut part_ml).arg(&mut part_acc);
+    unsafe {
+        bld.launch(cfg).map_err(|e| SynaptixError::Cuda(format!("launch flash_blocks split: {e:?}")))?;
+    }
+    let rows_i = rows as i32;
+    let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (d.min(256), 1, 1), shared_mem_bytes: 0 };
+    let mut bld = stream.launch_builder(&kernels.merge[ti]);
+    bld.arg(&part_ml).arg(&part_acc).arg(out).arg(&rows_i).arg(&ints[4]).arg(&splits_i);
+    unsafe {
+        bld.launch(cfg).map_err(|e| SynaptixError::Cuda(format!("launch fb_split_merge: {e:?}")))?;
     }
     Ok(())
 }

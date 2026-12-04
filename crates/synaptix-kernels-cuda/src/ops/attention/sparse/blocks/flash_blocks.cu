@@ -88,7 +88,8 @@ __device__ __forceinline__ void flash_blocks_impl(
     const unsigned int* __restrict__ table,
     const unsigned int* __restrict__ tail_from, const unsigned int* __restrict__ tail_len,
     T* __restrict__ out,
-    int B, int NH, int NKV, int CAP, int D, int NB, int ratio, float scale, int row_offset) {
+    int B, int NH, int NKV, int CAP, int D, int NB, int ratio, float scale, int row_offset,
+    int splits = 1, float* __restrict__ part_ml = nullptr, float* __restrict__ part_acc = nullptr) {
   int row = blockIdx.x;
   int bi = row / NKV;
   int h_kv = row % NKV;
@@ -127,9 +128,15 @@ __device__ __forceinline__ void flash_blocks_impl(
     run_l[r] = 0.0f;
   }
 
+  int t_begin = 0, t_end = total;
+  if (splits > 1) {
+    int per = (total + splits - 1) / splits;
+    t_begin = blockIdx.z * per;
+    t_end = min(total, t_begin + per);
+  }
   int in_blocks = NB * ratio;
   bool r8 = (ratio == 8);
-  for (int t = warp; t < total; t += FB_WARPS) {
+  for (int t = t_begin + warp; t < t_end; t += FB_WARPS) {
     int pos;
     if (t < in_blocks) {
       int blk = r8 ? (t >> 3) : (t / ratio);
@@ -203,6 +210,21 @@ __device__ __forceinline__ void flash_blocks_impl(
       l += sh_l[w * n_rep + r] * f;
     }
     int h = h_kv * total_rep + r_base + r;
+    if (splits > 1) {
+      long pi = ((long)bi * NH + h) * splits + blockIdx.z;
+      if (lane == 0) {
+        part_ml[pi * 2] = m;
+        part_ml[pi * 2 + 1] = l;
+      }
+      #pragma unroll
+      for (int i = 0; i < vec; i++) {
+        int d = lane * vec + i;
+        float a = 0.0f;
+        for (int w = 0; w < FB_WARPS; w++) a += sh_acc[((long)w * n_rep + r) * D + d] * w_scale[w];
+        part_acc[pi * D + d] = a;
+      }
+      continue;
+    }
     #pragma unroll
     for (int i = 0; i < vec; i++) {
       int d = lane * vec + i;
@@ -506,3 +528,28 @@ FB_ENTRY_MXFP8(flash_blocks_mxfp8_bf16_h128_r8, __nv_bfloat16, 4, 8)
 FB_ENTRY_MXFP8(flash_blocks_mxfp8_f32_h256_r6, float, 8, 6)
 FB_ENTRY_MXFP8(flash_blocks_mxfp8_f16_h256_r6, __half, 8, 6)
 FB_ENTRY_MXFP8(flash_blocks_mxfp8_bf16_h256_r6, __nv_bfloat16, 8, 6)
+
+// Плотный KV, сплит по позициям: на декоде (горстка запросов) сетка
+// `b · nkv · groups` карту не занимает — позиции делятся между блоками по оси z,
+// части сливает `fb_split_merge_*`.
+#define FB_ENTRY_SPLIT(name, T, VEC, REP)                                                  \
+  extern "C" __global__ void name(                                                         \
+      const T* q, const T* k, const T* v,                                                  \
+      const unsigned int* table, const unsigned int* tail_from,                            \
+      const unsigned int* tail_len,                                                        \
+      int B, int NH, int NKV, int CAP, int D, int NB, int ratio, float scale,              \
+      int row_offset, int splits, float* part_ml, float* part_acc) {                       \
+    flash_blocks_impl<T, VEC, REP>(q, k, v, table, tail_from, tail_len, nullptr,           \
+                                   B, NH, NKV, CAP, D, NB, ratio, scale, row_offset,       \
+                                   splits, part_ml, part_acc);                             \
+  }
+
+FB_ENTRY_SPLIT(flash_blocks_split_f32, float, 0, 0)
+FB_ENTRY_SPLIT(flash_blocks_split_f16, __half, 0, 0)
+FB_ENTRY_SPLIT(flash_blocks_split_bf16, __nv_bfloat16, 0, 0)
+FB_ENTRY_SPLIT(flash_blocks_split_f32_h128_r8, float, 4, 8)
+FB_ENTRY_SPLIT(flash_blocks_split_f16_h128_r8, __half, 4, 8)
+FB_ENTRY_SPLIT(flash_blocks_split_bf16_h128_r8, __nv_bfloat16, 4, 8)
+FB_ENTRY_SPLIT(flash_blocks_split_f32_h256_r6, float, 8, 6)
+FB_ENTRY_SPLIT(flash_blocks_split_f16_h256_r6, __half, 8, 6)
+FB_ENTRY_SPLIT(flash_blocks_split_bf16_h256_r6, __nv_bfloat16, 8, 6)

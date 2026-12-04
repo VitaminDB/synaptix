@@ -89,9 +89,11 @@ fn check(dtype: DType, tol: f32) {
 }
 
 fn check_shape(dtype: DType, tol: f32, nh: usize, nkv: usize, d: usize) {
+    check_rows(dtype, tol, nh, nkv, d, 5, 6);
+}
+
+fn check_rows(dtype: DType, tol: f32, nh: usize, nkv: usize, d: usize, b: usize, nb: usize) {
     let device = Device::Cuda(0);
-    let b = 5usize;
-    let nb = 6usize;
 
     let q = Tensor::from_vec::<_, f32>(noise(1, b * nh * d), vec![b, nh, d], Device::Cpu)
         .and_then(|t| t.to_dtype(dtype))
@@ -155,6 +157,18 @@ fn blocks_match_gathered_wide_heads() {
         return;
     }
     check_shape(DType::F16, 4e-3, 24, 2, 256);
+}
+
+/// Шаг декода: один запрос и сотни блоков — ядро делит позиции между блоками
+/// сетки (сплит) и сливает части; ответ обязан совпасть со сборкой.
+#[test]
+fn blocks_split_decode_matches_gathered() {
+    if !ready() {
+        return;
+    }
+    let nb = (CAP / RATIO).min(256) - 2;
+    check_rows(DType::F16, 4e-3, 16, 2, 256, 1, nb);
+    check_rows(DType::BF16, 2e-2, 16, 2, 256, 2, nb);
 }
 
 #[test]
