@@ -16,6 +16,8 @@
 | `synaptix package-model <recipes…>` | Упаковка `.syn` / `.mfa` в пакеты `pacman` (`.pkg.tar.zst`) для `x86_64` / `aarch64` / NPU (см. [backends/model_packaging.md](backends/model_packaging.md)) |
 | `synaptix diff <a> <b>` | Сравнение тензоров двух бандлов или дампов |
 
+> **Правило квантования: GPTQ не используем.** Бандлы собираются простым округлением в наш формат (`--policy llm` или `--format …` без `--calib`); `--gptq` и калибровка под GPTQ на проверенных моделях делали результат хуже. При `--calib` ставить `--gptq off`.
+
 ## 2. Языковые и мультимодальные модели (LLM / VLM)
 
 | Команда | Назначение |
