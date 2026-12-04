@@ -1099,6 +1099,24 @@ impl Qwen4ExpModel {
         }
     }
 
+    /// Таблица эмбеддингов плотная и на карте: эмбеддинг по id с карты
+    /// берётся без поездки id на хост.
+    pub fn embed_on_device(&self) -> bool {
+        matches!(self.embed, EmbedTable::Dense(_))
+    }
+
+    /// Эмбеддинг по id, который уже лежит на карте (драфт MTP): без поездки
+    /// id на хост. `None` — таблица не плотная на карте, нужен обычный путь.
+    pub fn embed_tokens_device(&self, ids: &Tensor) -> Result<Option<Tensor>, ModelError> {
+        match &self.embed {
+            EmbedTable::Dense(t) => {
+                let ids = coerr(ids.to_dtype(DType::U32).and_then(|x| x.reshape(vec![1])))?;
+                Ok(Some(coerr(token_embedding(&ids, t))?))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn forward_hidden(
         &self,
         tokens: &[u32],

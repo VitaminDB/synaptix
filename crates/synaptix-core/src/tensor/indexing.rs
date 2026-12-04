@@ -248,6 +248,33 @@ impl Tensor {
         let inner: usize = src.dims()[dim + 1..].iter().product();
         let src_dim_size = src.dims()[dim];
 
+        // Строки 2D-вида (`outer == 1`): индексы не едут на хост — сразу
+        // ядро сбора строк по индексам на карте. Чтение индексов останавливало
+        // очередь: на декоде Qwen4 это ~20 синхронизаций на токен (позиции
+        // RoPE индексатора QSA), плюс копия на каждую строку.
+        if outer == 1
+            && matches!(src.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            && matches!(idx.dtype(), DType::U32 | DType::I64 | DType::I32)
+            && src_dim_size <= u32::MAX as usize
+            && idx_numel > 0
+        {
+            let ids = if idx.dtype() == DType::U32 { idx.clone() } else { idx.to_dtype(DType::U32)? };
+            let ids = ids.reshape(vec![idx_numel])?;
+            let table = src.reshape(vec![src_dim_size, inner])?;
+            match table.embed_gather(&ids) {
+                Ok(g) => {
+                    let mut out = g.reshape(out_shape.dims().to_vec())?;
+                    crate::grad::try_attach_grad_fn(
+                        crate::grad::GradOp::IndexSelect { input: self, indices, dim },
+                        &mut out,
+                    )?;
+                    return Ok(out);
+                }
+                Err(SynaptixError::Unsupported(_)) | Err(SynaptixError::NonContiguous) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
         let stream = crate::device::cuda::default_stream(ord)?;
 
         // Индексы → host.

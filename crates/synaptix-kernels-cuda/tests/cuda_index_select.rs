@@ -34,3 +34,23 @@ fn scattered_and_contiguous_all_axes() {
         check(vec![4 * 10 * 10], 0, (0..400).map(|k| (399 - k) as i64).collect(), dtype);
     }
 }
+
+/// Выбор строк индексами U32 и одной строкой (позиция RoPE на декоде) — путь
+/// без чтения индексов на хост.
+#[test]
+fn rows_by_u32_and_single() {
+    synaptix_kernels_cpu::ensure_registered();
+    synaptix_kernels_cuda::ensure_registered();
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let data: Vec<f32> = (0..40 * 9).map(|i| i as f32 * 0.25).collect();
+        let cpu = Tensor::from_vec(data, vec![40, 9], Device::Cpu).unwrap().to_dtype(dtype).unwrap();
+        let gpu = cpu.to_device(Device::Cuda(0)).unwrap();
+        for ids in [vec![17u32], vec![3, 39, 0, 3, 21]] {
+            let ic = Tensor::from_vec(ids.clone(), vec![ids.len()], Device::Cpu).unwrap();
+            let ig = ic.to_device(Device::Cuda(0)).unwrap();
+            let a = cpu.index_select(0, &ic).unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let b = gpu.index_select(0, &ig).unwrap().to_dtype(DType::F32).unwrap().to_device(Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(a, b, "{dtype:?} {ids:?}");
+        }
+    }
+}

@@ -695,49 +695,46 @@ impl Qwen4ExpPipeline {
         }
     }
 
-    fn argmax_and_prob(&self, logits: &Tensor) -> Result<(u32, f32), ModelError> {
-        crate::norm::stage("mtp:argmax", || -> Result<(u32, f32), ModelError> {
-            let flat = logits.flatten_all().map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
-            let best = flat
-                .argmax(0)
-                .and_then(|t| t.to_device(Device::Cpu))
-                .and_then(|t| t.to_dtype(DType::U32))
-                .and_then(|t| t.flatten_all())
-                .and_then(|t| t.to_vec1::<u32>())
-                .map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
-            let id = best
-                .first()
-                .copied()
-                .ok_or_else(|| ModelError::Forward("драфт: пустой argmax".into()))?;
-            // Вероятность top-1 без материализации softmax: 1 / sum(exp(x - max(x))).
-            let f32_l = flat.to_dtype(DType::F32).map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
-            let m = f32_l.max_keepdim(0).map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
-            let sum_exp = f32_l
-                .broadcast_sub(&m)
-                .and_then(|d| d.exp())
-                .and_then(|e| e.sum([0usize]))
-                .and_then(|s| s.to_device(Device::Cpu))
-                .and_then(|s| s.flatten_all())
-                .and_then(|s| s.to_vec1::<f32>())
-                .map_err(|e| ModelError::Forward(format!("драфт: {e}")))?;
-            let p = sum_exp.first().copied().filter(|&s| s > 0.0).map(|s| 1.0 / s).unwrap_or(0.0);
-            Ok((id, p))
-        })
+    /// Argmax и сумма `exp(x − max)` строки логитов — на карте, одним
+    /// тензором `[id, сумма]` (F32: id словаря < 2^24 представим точно).
+    fn argmax_and_sum_dev(&self, logits: &Tensor) -> Result<(Tensor, Tensor), ModelError> {
+        let e = |e: synaptix_core::error::SynaptixError| ModelError::Forward(format!("драфт: {e}"));
+        let flat = logits.flatten_all().and_then(|t| t.to_dtype(DType::F32)).map_err(e)?;
+        let id = flat.argmax(0).and_then(|t| t.reshape(vec![1])).map_err(e)?;
+        let m = flat.max_keepdim(0).map_err(e)?;
+        let sum = flat.broadcast_sub(&m).and_then(|d| d.exp()).and_then(|x| x.sum([0usize])).and_then(|x| x.reshape(vec![1])).map_err(e)?;
+        let packed = Tensor::cat(&[&id.to_dtype(DType::F32).map_err(e)?, &sum], 0).map_err(e)?;
+        Ok((id, packed))
     }
 
     /// Авторегрессионная развёртка головы MTP на `1..=max_k` драфтов с порогом
     /// накопленной уверенности. Кэш MTP после развёртки откатывается ровно к
     /// последнему реальному токену, поэтому неверные драфты его не загрязняют.
+    ///
+    /// Хост ждёт карту дважды на цепочку, а не дважды на драфт: первый драфт
+    /// читается сразу (порог 0,80 решает, разворачивать ли дальше), id
+    /// следующих остаются на карте и идут в эмбеддинг оттуда, их вероятности
+    /// читаются одним копированием в конце, и цепочка режется тем же порогом
+    /// накопленной уверенности 0,65 — драфты те же, что при поштучном чтении.
     fn draft_chain(&self, spec: &mut Speculation<'_>, max_k: usize) -> Result<Vec<u32>, ModelError> {
         let Some((stream_in, tokens_in)) = spec.take_pending()? else {
             return Ok(Vec::new());
+        };
+        let host = |t: &Tensor| -> Result<Vec<f32>, ModelError> {
+            crate::norm::stage("mtp:argmax", || {
+                t.to_device(Device::Cpu)
+                    .and_then(|x| x.to_vec1::<f32>())
+                    .map_err(|e| ModelError::Forward(format!("драфт: {e}")))
+            })
         };
         let embeds = self.model.embed_tokens(&tokens_in)?;
         let (hidden0, stream0) = spec
             .head
             .forward_with_stream(&stream_in, &embeds, &mut spec.cache, self.model.rope())?;
         let logits0 = crate::norm::stage("mtp:lm_head", || self.model.lm_head_forward(&last_row(&hidden0)?))?;
-        let (d0, p0) = self.argmax_and_prob(&logits0)?;
+        let (id0, pk0) = self.argmax_and_sum_dev(&logits0)?;
+        let v0 = host(&pk0)?;
+        let (d0, p0) = (v0[0] as u32, if v0[1] > 0.0 { 1.0 / v0[1] } else { 0.0 });
         let mut drafts = Vec::with_capacity(max_k.max(1));
         drafts.push(d0);
         // На оффлоад-MoE каждый отклонённый драфт стоит ~5.5 промахов × 48 слоёв
@@ -749,24 +746,48 @@ impl Qwen4ExpPipeline {
         // Снимок кэша MTP после реальных токенов (до спекулятивных шагов 1..max_k).
         let snap = spec.cache.snapshot()?;
         let mut cur_stream = last_row(&stream0)?;
+        let mut cur_id = id0;
         let mut cur_tok = d0;
-        let mut cum_p = p0;
         let cap_left = spec.cache.kv.capacity().saturating_sub(spec.cache.seq_len);
         let steps = (max_k - 1).min(cap_left);
+        let mut packed: Vec<Tensor> = Vec::with_capacity(steps);
+        let mut cum_p = p0;
         for _ in 0..steps {
-            let emb = self.model.embed_tokens(&[cur_tok])?;
+            let emb = match self.model.embed_tokens_device(&cur_id)? {
+                Some(e) => e,
+                None => self.model.embed_tokens(&[cur_tok])?,
+            };
             let (h, s_next) = spec
                 .head
                 .forward_with_stream(&cur_stream, &emb, &mut spec.cache, self.model.rope())?;
             let logits = crate::norm::stage("mtp:lm_head", || self.model.lm_head_forward(&h))?;
-            let (di, pi) = self.argmax_and_prob(&logits)?;
-            cum_p *= pi;
+            let (id, pk) = self.argmax_and_sum_dev(&logits)?;
+            cur_stream = s_next;
+            if self.model.embed_on_device() {
+                packed.push(pk);
+                cur_id = id;
+                continue;
+            }
+            // Таблица не на карте: id всё равно нужен хосту на каждом шаге.
+            let v = host(&pk)?;
+            cum_p *= if v[1] > 0.0 { 1.0 / v[1] } else { 0.0 };
             if cum_p < 0.65 {
                 break;
             }
-            drafts.push(di);
-            cur_stream = s_next;
-            cur_tok = di;
+            cur_tok = v[0] as u32;
+            drafts.push(cur_tok);
+            cur_id = id;
+        }
+        if !packed.is_empty() {
+            let refs: Vec<&Tensor> = packed.iter().collect();
+            let all = host(&Tensor::cat(&refs, 0).map_err(|e| ModelError::Forward(format!("драфт: {e}")))?)?;
+            for pair in all.chunks(2) {
+                cum_p *= if pair[1] > 0.0 { 1.0 / pair[1] } else { 0.0 };
+                if cum_p < 0.65 {
+                    break;
+                }
+                drafts.push(pair[0] as u32);
+            }
         }
         spec.cache.restore(&snap)?;
         Ok(drafts)
