@@ -10,6 +10,30 @@ use crate::error::{Result, TokenizerError};
 use crate::special_tokens::{SpecialTokenKind, SpecialTokens};
 use crate::tokenizer::Tokenizer;
 
+/// Теги разметки ответа, которые разбирают по тексту (размышления, вызовы
+/// инструментов). Qwen4 помечает их `special`, и декод со
+/// `skip_special_tokens` их выбрасывал: ответ целиком уходил в размышления,
+/// вызовы инструментов не находились. Как у Qwen3.x — обычные добавленные.
+const MARKUP_TAGS: &[&str] = &["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+
+fn markup_not_special(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return bytes.into() };
+    let mut changed = false;
+    if let Some(list) = v.get_mut("added_tokens").and_then(|a| a.as_array_mut()) {
+        for t in list {
+            let tag = t.get("content").and_then(|c| c.as_str()).is_some_and(|c| MARKUP_TAGS.contains(&c));
+            if tag && t.get("special").and_then(|x| x.as_bool()) == Some(true) {
+                t["special"] = serde_json::Value::Bool(false);
+                changed = true;
+            }
+        }
+    }
+    match changed {
+        true => serde_json::to_vec(&v).map(Into::into).unwrap_or_else(|_| bytes.into()),
+        false => bytes.into(),
+    }
+}
+
 #[derive(Clone)]
 pub struct HfTokenizer {
     inner: Arc<tokenizers::Tokenizer>,
@@ -33,7 +57,8 @@ impl HfTokenizer {
         if !path.exists() {
             return Err(TokenizerError::MissingFile(PathBuf::from(path)));
         }
-        let inner = tokenizers::Tokenizer::from_file(path)
+        let bytes = fs::read(path).map_err(|e| TokenizerError::io_at(path, e))?;
+        let inner = tokenizers::Tokenizer::from_bytes(markup_not_special(&bytes).as_ref())
             .map_err(|e| TokenizerError::InvalidFile {
                 path: PathBuf::from(path),
                 message: e.to_string(),
@@ -42,7 +67,7 @@ impl HfTokenizer {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let inner = tokenizers::Tokenizer::from_bytes(bytes)?;
+        let inner = tokenizers::Tokenizer::from_bytes(markup_not_special(bytes).as_ref())?;
         Ok(Self::wrap(inner))
     }
 
@@ -208,5 +233,24 @@ impl Tokenizer for HfTokenizer {
 
     fn special_tokens(&self) -> &SpecialTokens {
         &self.specials
+    }
+}
+
+#[cfg(test)]
+mod markup_tests {
+    use super::markup_not_special;
+
+    #[test]
+    fn markup_tags_become_plain_added_tokens() {
+        let src = br#"{"added_tokens":[{"id":1,"content":"<|im_end|>","special":true},{"id":2,"content":"</think>","special":true},{"id":3,"content":"<tool_call>","special":true}]}"#;
+        let v: serde_json::Value = serde_json::from_slice(&markup_not_special(src)).unwrap();
+        let sp: Vec<bool> = v["added_tokens"].as_array().unwrap().iter().map(|t| t["special"].as_bool().unwrap()).collect();
+        assert_eq!(sp, vec![true, false, false]);
+    }
+
+    #[test]
+    fn untouched_when_nothing_to_change() {
+        let src = br#"{"added_tokens":[{"id":2,"content":"</think>","special":false}]}"#;
+        assert!(matches!(markup_not_special(src), std::borrow::Cow::Borrowed(_)));
     }
 }

@@ -50,8 +50,12 @@ impl Qwen4ExpWeights {
             .map_err(|e| LoadError::Io(format!("config.json: {e}")))?;
         let config = Qwen4ExpConfig::from_hf_bytes(&config_bytes)
             .map_err(|e| LoadError::Config(e.to_string()))?;
-        let tokenizer_json = std::fs::read(path.join("tokenizer.json")).unwrap_or_default();
-        let chat_template = std::fs::read_to_string(path.join("chat_template.jinja")).ok();
+        // Qwen4 кладёт HF-токенизатор в `tokenizer-compat/` (в корне — tiktoken).
+        let aux = |name: &str| {
+            std::fs::read(path.join(name)).or_else(|_| std::fs::read(path.join("tokenizer-compat").join(name))).ok()
+        };
+        let tokenizer_json = aux("tokenizer.json").unwrap_or_default();
+        let chat_template = aux("chat_template.jinja").and_then(|b| String::from_utf8(b).ok());
         let shards = scan_shards(path).map_err(|e| LoadError::Io(e.to_string()))?;
         if shards.is_empty() {
             return Err(LoadError::Io(format!("нет .safetensors в {}", path.display())));

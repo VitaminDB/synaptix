@@ -82,7 +82,11 @@ pub fn is_model_file(path: &Path) -> bool {
 /// HF-каталога, `.syn`-бандла или `.gguf` (у GGUF — синтезированный планом).
 pub fn read_model_file(path: &Path, name: &str) -> Option<Vec<u8>> {
     if path.is_dir() {
-        return std::fs::read(path.join(name)).ok();
+        // Qwen4: HF-токенизатор и шаблон чата — в `tokenizer-compat/`
+        // (в корне свой tiktoken); бандл поднимает их в корень при упаковке.
+        return std::fs::read(path.join(name))
+            .or_else(|_| std::fs::read(path.join("tokenizer-compat").join(name)))
+            .ok();
     }
     if is_gguf_file(path) {
         let src = GgufSource::open(path).ok()?;
