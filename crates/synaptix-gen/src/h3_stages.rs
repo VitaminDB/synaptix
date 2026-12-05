@@ -324,7 +324,25 @@ impl H3Model {
     /// Денойз видео и звука. `source_video` — перерисовка ролика с силой
     /// `strength` (0..1, по умолчанию 0.6). `progress(шаг, всего)`.
     #[allow(clippy::too_many_arguments)]
+    /// Денойз с замером: время каждого шага и всего денойза — в журнал
+    /// службы (по ним видно, куда уходит время ролика).
+    #[allow(clippy::too_many_arguments)]
     pub fn sample(&self, c: &H3Cond, steps: usize, cfg_scale: f32, seed: u64, source_video: Option<&Path>, strength: Option<f32>, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> R<H3Latent> {
+        let t0 = std::time::Instant::now();
+        let last = std::sync::Mutex::new(t0);
+        let timed = |i: usize, n: usize| {
+            let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!("[h3] шаг {i}/{n}: {:.1} с", l.elapsed().as_secs_f64());
+            *l = std::time::Instant::now();
+            progress(i, n);
+        };
+        let out = self.sample_untimed(c, steps, cfg_scale, seed, source_video, strength, cancel, &timed);
+        eprintln!("[h3] денойз: {:.1} с", t0.elapsed().as_secs_f64());
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_untimed(&self, c: &H3Cond, steps: usize, cfg_scale: f32, seed: u64, source_video: Option<&Path>, strength: Option<f32>, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> R<H3Latent> {
         let mode = setup()?;
         let device = self.device;
         let quant_dit = self.quant;
@@ -459,6 +477,13 @@ impl H3Model {
     /// Латент видео → кадры `[3,H,W]` 0..1 (24 к/с). При продолжении с хвоста
     /// декодируется полный латент (для прогрева ViT VAE), затем перекрытие отрезается.
     pub fn decode_video(&self, lat: &H3Latent) -> R<Vec<Tensor>> {
+        let t0 = std::time::Instant::now();
+        let out = self.decode_video_untimed(lat);
+        eprintln!("[h3] decode_video: {:.1} с", t0.elapsed().as_secs_f64());
+        out
+    }
+
+    fn decode_video_untimed(&self, lat: &H3Latent) -> R<Vec<Tensor>> {
         setup()?;
         let device = self.device;
         let ckpt = h3::H3Checkpoint::open_source(lat.source.clone(), device, COMPUTE).map_err(err)?;
@@ -477,6 +502,13 @@ impl H3Model {
 
     /// Латент звука → перемежённые отсчёты, частота, каналы (с обрезкой перекрытия хвоста).
     pub fn decode_audio(&self, lat: &H3Latent) -> R<(Vec<f32>, u32, u16)> {
+        let t0 = std::time::Instant::now();
+        let out = self.decode_audio_untimed(lat);
+        eprintln!("[h3] decode_audio: {:.1} с", t0.elapsed().as_secs_f64());
+        out
+    }
+
+    fn decode_audio_untimed(&self, lat: &H3Latent) -> R<(Vec<f32>, u32, u16)> {
         setup()?;
         let device = self.device;
         let ckpt = h3::H3Checkpoint::open_source(lat.source.clone(), device, COMPUTE).map_err(err)?;
