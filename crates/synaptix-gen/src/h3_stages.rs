@@ -82,7 +82,6 @@ pub enum RefSize {
     Max,
 }
 
-/// Условие: закодированное описание, ключевые кадры и референсы, геометрия.
 pub struct H3Cond {
     source: h3::H3Source,
     geometry: h3::pipeline::Geometry,
@@ -90,6 +89,8 @@ pub struct H3Cond {
     negative: Option<h3::text_encoder::H3Conditioning>,
     keyframes: Vec<(usize, Tensor)>,
     ref_media: Vec<h3::refs::RefMedia>,
+    prune_masks: Option<Vec<Option<h3::codec_pruning::PruneMasks>>>,
+    codecopsd_lora: Option<PathBuf>,
     refs: usize,
     context: Option<TailLatent>,
 }
@@ -301,24 +302,73 @@ impl H3Model {
         };
         let merge = encoder.merge_size();
         let grids: Vec<h3::text_encoder::ImageGrid> = images.iter().map(|(_, g)| *g).collect();
+        let codecopsd_lora = if !ref_media.is_empty() {
+            h3::LoraWeights::auto_discover_codecopsd(&self.model, variant)
+        } else {
+            None
+        };
+        let mut prune_masks: Option<Vec<Option<h3::codec_pruning::PruneMasks>>> = None;
+        let mut vision_keep_vec: Option<Vec<bool>> = None;
         let presentation = if !ref_media.is_empty() {
             let inputs = h3::refs::encoder_inputs(&encoder, &ref_media).map_err(err)?;
             images = inputs.vision;
+            if codecopsd_lora.is_some() {
+                let masks = h3::codec_pruning::prune_ref_media(&ref_media);
+                let (kept, total): (usize, usize) = masks
+                    .iter()
+                    .flatten()
+                    .fold((0, 0), |(k, t), m| (k + m.kept_count(), t + m.total_count()));
+                if total > 0 {
+                    eprintln!(
+                        "[h3] CodecOPSD: оставлено {kept}/{total} токенов референсов (−{:.1}%)",
+                        (1.0 - kept as f64 / total as f64) * 100.0
+                    );
+                }
+                let vk = h3::codec_pruning::vision_token_keep(
+                    &ref_media,
+                    &masks,
+                    &inputs.items,
+                    merge,
+                    encoder.encoder().temporal_patch_size(),
+                );
+                if !vk.is_empty() {
+                    let vk_kept = vk.iter().filter(|&&b| b).count();
+                    eprintln!(
+                        "[h3] CodecOPSD VLM: оставлено {vk_kept}/{} vision-токенов (−{:.1}%)",
+                        vk.len(),
+                        (1.0 - vk_kept as f64 / vk.len() as f64) * 100.0
+                    );
+                    vision_keep_vec = Some(vk);
+                }
+                prune_masks = Some(masks);
+            }
             h3::text_encoder::presentation_ref2va(prompt, &inputs.items, merge)
         } else if grids.is_empty() {
             h3::text_encoder::presentation_t2va(prompt)
         } else {
             h3::text_encoder::presentation_fl2va(prompt, &grids, merge)
         };
-        let cond = encoder.encode(&presentation, &images).map_err(err)?;
-        // Негатив работает только при CFG > 1 — это решает сэмплер.
+        let cond = encoder
+            .encode_with_vision_keep(&presentation, &images, vision_keep_vec.as_deref())
+            .map_err(err)?;
         let negative = match negative.map(str::trim).filter(|n| !n.is_empty()) {
             Some(np) => Some(encoder.encode(&h3::text_encoder::presentation_t2va(np), &[]).map_err(err)?),
             None => None,
         };
         drop(encoder);
         h3::memory::trim_pool(device);
-        Ok(H3Cond { source, geometry, cond, negative, keyframes, ref_media, refs: refs.len(), context })
+        Ok(H3Cond {
+            source,
+            geometry,
+            cond,
+            negative,
+            keyframes,
+            ref_media,
+            prune_masks,
+            codecopsd_lora,
+            refs: refs.len(),
+            context,
+        })
     }
 
     /// Денойз видео и звука. `source_video` — перерисовка ролика с силой
@@ -357,6 +407,12 @@ impl H3Model {
             let lw = h3::LoraWeights::open(p, device, *s).map_err(|e| format!("LoRA {}: {e}", p.display()))?;
             ckpt = ckpt.with_lora(std::sync::Arc::new(lw));
         }
+        if let Some(cp) = &c.codecopsd_lora {
+            let clw = h3::LoraWeights::open(cp, device, 1.0)
+                .map_err(|e| format!("CodecOPSD LoRA {}: {e}", cp.display()))?;
+            eprintln!("[h3] CodecOPSD condition LoRA: {}", cp.display());
+            ckpt = ckpt.with_cond_lora(std::sync::Arc::new(clw));
+        }
         let (mut shift_v, mut shift_a) = (ckpt.config.sigma_shift_video as f64, ckpt.config.sigma_shift_audio as f64);
         if let Some((p, _)) = &self.lora {
             let fname = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -373,6 +429,7 @@ impl H3Model {
         let mut sched = h3::H3Scheduler::new(steps, shift_v, shift_a);
         let conditioning = h3::pipeline::Conditioning { context: c.cond.hidden.clone(), text_tags: c.cond.tags.clone() };
         let mut dreq = h3::pipeline::DenoiseRequest::new(geometry, &conditioning);
+        dreq.text_keep = c.cond.text_keep.clone();
         if let Some((p, _)) = &self.lora {
             let fname = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             if fname.contains("turbo") && std::env::var("H3_SAMPLER").is_err() {
@@ -414,12 +471,22 @@ impl H3Model {
             } else {
                 None
             };
-            let latents = h3::refs::encode_latents(ref_media, &enc, audio_enc.as_ref(), ckpt.config.patch_size, device, seed).map_err(err)?;
+            let latents = h3::refs::encode_latents_pruned(
+                ref_media,
+                &enc,
+                audio_enc.as_ref(),
+                ckpt.config.patch_size,
+                device,
+                seed,
+                c.prune_masks.as_deref(),
+            )
+            .map_err(err)?;
             drop(enc);
             drop(audio_enc);
             h3::memory::trim_pool(device);
             dreq.refs = latents.blocks;
             dreq.cond_rows = latents.cond_rows;
+            dreq.ref_keeps = latents.ref_keeps;
         }
         // Restyle: исходный ролик (видео + звук) → латенты, денойз с середины расписания.
         if let Some(src_path) = source_video {
@@ -455,7 +522,7 @@ impl H3Model {
             h3::memory::trim_pool(device);
             dreq.cond_rows.video = h3::pipeline::cond_rows_from_keyframe_latents(&latents, ckpt.config.patch_size, None, seed).map_err(err)?;
         }
-        h3::runtime::set_load_reserve_bytes(h3::memory::load_reserve_for(&geometry, &ckpt.config, COMPUTE, !c.keyframes.is_empty() || c.refs > 0 || c.context.is_some(), self.lora.is_some()));
+        h3::runtime::set_load_reserve_bytes(h3::memory::load_reserve_for(&geometry, &ckpt.config, COMPUTE, !c.keyframes.is_empty() || c.refs > 0 || c.context.is_some(), self.lora.is_some() || c.codecopsd_lora.is_some()));
         let dit = h3::dit::H3Dit::load(&ckpt, device, COMPUTE, quant_dit).map_err(err)?;
         let prep = h3::pipeline::prepare(&dit, &dreq, &sched).map_err(err)?;
         synaptix_core::gen_status::phase("денойз");

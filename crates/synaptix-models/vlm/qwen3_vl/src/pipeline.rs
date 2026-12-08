@@ -70,6 +70,7 @@ pub struct H3Encoder {
 pub struct H3Conditioning {
     pub hidden: Tensor,
     pub tags: Vec<u8>,
+    pub text_keep: Option<Vec<bool>>,
 }
 
 impl H3Encoder {
@@ -174,6 +175,15 @@ impl H3Encoder {
         presentation: &H3Presentation,
         images: &[(Tensor, ImageGrid)],
     ) -> Result<H3Conditioning, VisionError> {
+        self.encode_with_vision_keep(presentation, images, None)
+    }
+
+    pub fn encode_with_vision_keep(
+        &self,
+        presentation: &H3Presentation,
+        images: &[(Tensor, ImageGrid)],
+        vision_keep: Option<&[bool]>,
+    ) -> Result<H3Conditioning, VisionError> {
         let tok = &self.tokenizer;
         let tok_error = std::cell::RefCell::new(None);
         let encoded: EncodedPresentation = assemble(presentation, |s| match tok.encode(s, false) {
@@ -244,13 +254,72 @@ impl H3Encoder {
         }
 
         let positions = rope_positions(encoded.ids.len(), &spans);
+        let (hidden, positions, deepstack, tags, text_keep) = if let Some(vk) = vision_keep {
+            let total_vision: usize = encoded.vision_rows.iter().map(|r| r.len()).sum();
+            if vk.len() != total_vision {
+                return Err(VisionError::Forward(format!(
+                    "vision_keep: {} значений при {} vision-токенах",
+                    vk.len(),
+                    total_vision
+                )));
+            }
+            let mut keep_rows = vec![true; encoded.ids.len()];
+            let mut vpos = 0usize;
+            for rows in &encoded.vision_rows {
+                for &r in rows {
+                    keep_rows[r] = vk[vpos];
+                    vpos += 1;
+                }
+            }
+            let mut old_to_new = vec![usize::MAX; encoded.ids.len()];
+            let mut kept_indices: Vec<u32> = Vec::with_capacity(encoded.ids.len());
+            let mut kept_positions: Vec<[u32; 3]> = Vec::with_capacity(encoded.ids.len());
+            let mut kept_tags: Vec<u8> = Vec::with_capacity(encoded.ids.len());
+            for (old_i, &keep) in keep_rows.iter().enumerate() {
+                if keep {
+                    old_to_new[old_i] = kept_indices.len();
+                    kept_indices.push(old_i as u32);
+                    kept_positions.push(positions[old_i]);
+                    kept_tags.push(encoded.tags[old_i]);
+                }
+            }
+            let idx_t = e(Tensor::from_vec(kept_indices, vec![kept_positions.len()], self.device))?;
+            let hidden = e(hidden.index_select(0, &idx_t))?;
+            let mut kept_ds: Vec<(Tensor, Vec<usize>)> = Vec::with_capacity(deepstack.len());
+            let kept_v_idx: Vec<u32> = vk
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &k)| k.then_some(i as u32))
+                .collect();
+            let v_idx_t = if kept_v_idx.is_empty() {
+                None
+            } else {
+                Some(e(Tensor::from_vec(kept_v_idx.clone(), vec![kept_v_idx.len()], self.device))?)
+            };
+            for (feat, rows) in deepstack {
+                let new_rows: Vec<usize> = rows
+                    .into_iter()
+                    .zip(vk.iter())
+                    .filter_map(|(r, &k)| k.then(|| old_to_new[r]))
+                    .collect();
+                if let Some(ref vt) = v_idx_t {
+                    if !new_rows.is_empty() {
+                        kept_ds.push((e(feat.index_select(0, vt))?, new_rows));
+                    }
+                }
+            }
+            (hidden, kept_positions, kept_ds, kept_tags, Some(keep_rows))
+        } else {
+            (hidden, positions, deepstack, encoded.tags, None)
+        };
         let rope = build_mrope(&positions, &self.text.config, self.device)?;
         let out = self.text.forward(&hidden, &rope, &deepstack)?;
         let l = out.dims()[0];
         let d = out.dims()[1];
         Ok(H3Conditioning {
             hidden: e(out.reshape(vec![1, l, d]))?,
-            tags: encoded.tags,
+            tags,
+            text_keep,
         })
     }
 

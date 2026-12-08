@@ -46,6 +46,7 @@ pub struct H3Args {
     pub ref_mute: Vec<usize>,
     pub restyle: Option<PathBuf>,
     pub restyle_strength: f32,
+    pub no_codecopsd: bool,
 }
 
 /// Метка времени от старта команды — для разбивки по фазам.
@@ -262,9 +263,48 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let merge = encoder.merge_size();
     let grids: Vec<h3::text_encoder::ImageGrid> = images.iter().map(|(_, g)| *g).collect();
+    let codecopsd_lora = if !ref_media.is_empty() && !args.no_codecopsd {
+        h3::LoraWeights::auto_discover_codecopsd(&args.model_dir, source.variant())
+    } else {
+        None
+    };
+    let mut prune_masks: Option<Vec<Option<h3::codec_pruning::PruneMasks>>> = None;
+    let mut vision_keep_vec: Option<Vec<bool>> = None;
     let presentation = if !ref_media.is_empty() {
         let inputs = h3::refs::encoder_inputs(&encoder, &ref_media)?;
         images = inputs.vision;
+        if codecopsd_lora.is_some() {
+            let masks = h3::codec_pruning::prune_ref_media(&ref_media);
+            let (kept, total): (usize, usize) = masks
+                .iter()
+                .flatten()
+                .fold((0, 0), |(k, t), m| (k + m.kept_count(), t + m.total_count()));
+            if total > 0 {
+                eprintln!(
+                    "[h3 {}] CodecOPSD: оставлено {kept}/{total} токенов референсов (−{:.1}%)",
+                    ts(),
+                    (1.0 - kept as f64 / total as f64) * 100.0
+                );
+            }
+            let vk = h3::codec_pruning::vision_token_keep(
+                &ref_media,
+                &masks,
+                &inputs.items,
+                merge,
+                encoder.encoder().temporal_patch_size(),
+            );
+            if !vk.is_empty() {
+                let vk_kept = vk.iter().filter(|&&b| b).count();
+                eprintln!(
+                    "[h3 {}] CodecOPSD VLM: оставлено {vk_kept}/{} vision-токенов (−{:.1}%)",
+                    ts(),
+                    vk.len(),
+                    (1.0 - vk_kept as f64 / vk.len() as f64) * 100.0
+                );
+                vision_keep_vec = Some(vk);
+            }
+            prune_masks = Some(masks);
+        }
         h3::text_encoder::presentation_ref2va(&args.prompt, &inputs.items, merge)
     } else if grids.is_empty() {
         h3::text_encoder::presentation_t2va(&args.prompt)
@@ -273,7 +313,7 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     eprintln!("[h3 {}] кодирование промпта", ts());
-    let cond = encoder.encode(&presentation, &images)?;
+    let cond = encoder.encode_with_vision_keep(&presentation, &images, vision_keep_vec.as_deref())?;
     let negative = match args.negative_prompt.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         Some(np) if cfg_scale > 1.0 => Some(encoder.encode(&h3::text_encoder::presentation_t2va(np), &[])?),
         _ => {
@@ -293,6 +333,11 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
         ckpt = ckpt.with_lora(std::sync::Arc::new(lw));
         eprintln!("[h3 {}] LoRA {} (сила {})", ts(), lp.display(), args.lora_strength);
     }
+    if let Some(cp) = &codecopsd_lora {
+        let clw = h3::LoraWeights::open(cp, device, 1.0)?;
+        ckpt = ckpt.with_cond_lora(std::sync::Arc::new(clw));
+        eprintln!("[h3 {}] CodecOPSD condition LoRA: {}", ts(), cp.display());
+    }
 
     let mut sched = h3::H3Scheduler::new(
         steps,
@@ -305,6 +350,7 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
         text_tags: cond.tags,
     };
     let mut req = h3::pipeline::DenoiseRequest::new(geometry, &conditioning);
+    req.text_keep = cond.text_keep;
     let neg_cond;
     if let Some(n) = negative {
         neg_cond = h3::pipeline::Conditioning { context: n.hidden, text_tags: n.tags };
@@ -356,19 +402,21 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
-        let latents = h3::refs::encode_latents(
+        let latents = h3::refs::encode_latents_pruned(
             &ref_media,
             &enc,
             audio_enc.as_ref(),
             ckpt.config.patch_size,
             device,
             seed,
+            prune_masks.as_deref(),
         )?;
         drop(enc);
         drop(audio_enc);
         h3::memory::trim_pool(device);
         req.refs = latents.blocks;
         req.cond_rows = latents.cond_rows;
+        req.ref_keeps = latents.ref_keeps;
     }
     drop(ref_media);
 
@@ -419,7 +467,7 @@ pub fn run(args: H3Args) -> Result<(), Box<dyn std::error::Error>> {
         &ckpt.config,
         compute,
         !keyframe_paths.is_empty() || !ref_sources.is_empty(),
-        args.lora.is_some(),
+        args.lora.is_some() || codecopsd_lora.is_some(),
     ));
     let dit = h3::dit::H3Dit::load(&ckpt, device, compute, quant_dit)?;
     let prep = h3::pipeline::prepare(&dit, &req, &sched)?;

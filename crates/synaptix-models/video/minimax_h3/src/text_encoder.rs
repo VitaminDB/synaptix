@@ -113,6 +113,17 @@ impl EncoderHandle {
             .map_err(|e| H3Error::Load(e.to_string()))
     }
 
+    pub fn encode_with_vision_keep(
+        &self,
+        presentation: &H3Presentation,
+        images: &[(Tensor, ImageGrid)],
+        vision_keep: Option<&[bool]>,
+    ) -> Result<H3Conditioning, H3Error> {
+        self.inner
+            .encode_with_vision_keep(presentation, images, vision_keep)
+            .map_err(|e| H3Error::Load(e.to_string()))
+    }
+
     pub fn merge_size(&self) -> usize {
         self.inner.merge_size()
     }

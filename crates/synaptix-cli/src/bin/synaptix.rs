@@ -1431,6 +1431,8 @@ enum Commands {
         restyle: Option<PathBuf>,
         #[arg(long, default_value_t = 0.6, help = "av-restyle: доля перегенерации 0..1")]
         restyle_strength: f32,
+        #[arg(long, default_value_t = false, help = "Отключить CodecOPSD прунинг референсов и condition LoRA")]
+        no_codecopsd: bool,
     },
 }
 
@@ -1797,14 +1799,14 @@ fn main() -> ExitCode {
             quant_transformer, quant_encoder, compute_dtype, memory_mode, pipeline,
             list_pipelines, variant, device, prof, keep_wav, keyframe_fit, sampler, cfg_rescale,
             guider_skip_steps, sigma_shift_video, sigma_shift_audio, vae_tile, ref_mute, restyle,
-            restyle_strength,
+            restyle_strength, no_codecopsd,
         } => h3::run(h3::H3Args {
             model_dir, prompt, negative_prompt, output, encoder, first_frame, last_frame,
             refs, ref_mute_video, ref_image_size, width, height, duration, frames, steps, cfg_scale, seed, lora, lora_strength,
             quant_transformer, quant_encoder, compute_dtype, memory_mode, pipeline,
             list_pipelines, variant, device, prof, keep_wav, keyframe_fit, sampler, cfg_rescale,
             guider_skip_steps, sigma_shift_video, sigma_shift_audio, vae_tile, ref_mute, restyle,
-            restyle_strength,
+            restyle_strength, no_codecopsd,
         }),
     };
     match res {

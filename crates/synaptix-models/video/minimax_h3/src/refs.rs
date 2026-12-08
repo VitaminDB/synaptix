@@ -506,10 +506,10 @@ pub fn encoder_inputs(
     Ok(RefEncoderInputs { items, vision })
 }
 
-/// Латентная сторона референсов: блоки раскладки и готовые cond-строки.
 pub struct RefLatents {
     pub blocks: Vec<RefBlock>,
     pub cond_rows: CondRows,
+    pub ref_keeps: Vec<Option<Vec<bool>>>,
 }
 
 fn encode_wave(vae: &AudioVae, wave: &RefWave, device: Device) -> Result<Tensor, H3Error> {
@@ -518,11 +518,6 @@ fn encode_wave(vae: &AudioVae, wave: &RefWave, device: Device) -> Result<Tensor,
     vae.encode(&x)
 }
 
-/// Кодирует референсы: картинки и видео — видео-VAE, дорожки — аудио-VAE
-/// (нужен `AudioVae::load_full`). Визуальные строки зашумляются до уровня
-/// кондиционирования модели (`t = 0.999`), звук идёт чистым. Порядок строк —
-/// порядок сегментов раскладки: у видео звук перед кадрами, но потоки
-/// раздельные, так что внутри каждого потока это просто порядок списка.
 pub fn encode_latents(
     media: &[RefMedia],
     vae: &VaeEncoder,
@@ -531,35 +526,67 @@ pub fn encode_latents(
     device: Device,
     seed: u64,
 ) -> Result<RefLatents, H3Error> {
+    encode_latents_pruned(media, vae, audio_vae, patch, device, seed, None)
+}
+
+pub fn encode_latents_pruned(
+    media: &[RefMedia],
+    vae: &VaeEncoder,
+    audio_vae: Option<&AudioVae>,
+    patch: [usize; 3],
+    device: Device,
+    seed: u64,
+    masks: Option<&[Option<crate::codec_pruning::PruneMasks>]>,
+) -> Result<RefLatents, H3Error> {
     let need_audio = || {
         audio_vae.ok_or_else(|| H3Error::Load("для аудио-референса нужен энкодер audio VAE".into()))
     };
     let mut blocks = Vec::with_capacity(media.len());
+    let mut ref_keeps: Vec<Option<Vec<bool>>> = Vec::with_capacity(media.len());
     let mut video_rows: Vec<Tensor> = Vec::new();
     let mut audio_rows: Vec<Tensor> = Vec::new();
 
-    let push_visual = |z: &Tensor, rows: &mut Vec<Tensor>| -> Result<(), H3Error> {
+    let push_visual = |z: &Tensor,
+                       keep: Option<&[bool]>,
+                       rows: &mut Vec<Tensor>|
+     -> Result<(), H3Error> {
         let r = patchify_video(&z.to_dtype(DType::F32)?, patch)?;
         let draw = seed.wrapping_add(rows.len() as u64);
-        rows.push(apply_noise_aug(&r, VISUAL_COND_TIMESTEP, draw)?);
+        let mut noised = apply_noise_aug(&r, VISUAL_COND_TIMESTEP, draw)?;
+        if let Some(mask) = keep {
+            if mask.len() == noised.dims()[0] {
+                let kept: Vec<u32> = mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &k)| k.then_some(i as u32))
+                    .collect();
+                let idx = Tensor::from_vec(kept.clone(), vec![kept.len()], noised.device())?;
+                noised = noised.index_select(0, &idx)?;
+            }
+        }
+        rows.push(noised);
         Ok(())
     };
 
-    for m in media {
+    for (mi, m) in media.iter().enumerate() {
+        let mask_opt = masks.and_then(|ms| ms.get(mi)).and_then(|o| o.as_ref());
         match m {
             RefMedia::Image(img) => {
                 let x = rgb_to_clip(&img.rgb, 1, img.width, img.height)?;
                 let z = vae.encode(&x)?;
-                push_visual(&z, &mut video_rows)?;
+                let keep_slice = mask_opt.map(|pm| pm.keep.as_slice());
+                push_visual(&z, keep_slice, &mut video_rows)?;
                 blocks.push(RefBlock::Image {
                     latent_h: img.height / VAE_SPATIAL_RATIO,
                     latent_w: img.width / VAE_SPATIAL_RATIO,
                 });
+                ref_keeps.push(mask_opt.map(|pm| pm.keep.clone()));
             }
             RefMedia::Audio(wave) => {
                 let z = encode_wave(need_audio()?, wave, device)?;
                 blocks.push(RefBlock::Audio { latent_t: z.dims()[3] });
                 audio_rows.push(pack_audio(&z.to_dtype(DType::F32)?)?);
+                ref_keeps.push(None);
             }
             RefMedia::Video(v) => {
                 let mut audio_latent_t = 0;
@@ -573,13 +600,15 @@ pub fn encode_latents(
                 let z = vae.encode_clips(total, &mut |start, len| {
                     rgb_to_clip(&v.frames[start * frame..(start + len) * frame], len, v.width, v.height)
                 })?;
-                push_visual(&z, &mut video_rows)?;
+                let keep_slice = mask_opt.map(|pm| pm.keep.as_slice());
+                push_visual(&z, keep_slice, &mut video_rows)?;
                 blocks.push(RefBlock::Video {
                     latent_t: z.dims()[2],
                     latent_h: v.height / VAE_SPATIAL_RATIO,
                     latent_w: v.width / VAE_SPATIAL_RATIO,
                     audio_latent_t,
                 });
+                ref_keeps.push(mask_opt.map(|pm| pm.keep.clone()));
             }
         }
     }
@@ -594,5 +623,6 @@ pub fn encode_latents(
     Ok(RefLatents {
         blocks,
         cond_rows: CondRows { video: cat(&video_rows)?, audio: cat(&audio_rows)? },
+        ref_keeps,
     })
 }

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use synaptix_core::{device::Device, dtype::DType, error::SynaptixError, tensor::Tensor};
@@ -16,9 +17,52 @@ type R<T> = Result<T, SynaptixError>;
 
 const LIN_CHUNK_ROWS: usize = 16384;
 
-/// Линейный слой; `.1` — LoRA, прибавляемая при счёте (`(x·Aᵀ)·Bᵀ`, масштаб
-/// в B), а не влитая в квантованный вес.
-pub struct Lin(QuantLinear, Option<Box<(Tensor, Tensor)>>);
+thread_local! {
+    static REF_SPANS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct RefSpansGuard {
+    prev: Vec<(usize, usize)>,
+}
+
+impl RefSpansGuard {
+    pub fn new(spans: Vec<(usize, usize)>) -> Self {
+        let prev = REF_SPANS.with(|c| std::mem::replace(&mut *c.borrow_mut(), spans));
+        Self { prev }
+    }
+}
+
+impl Drop for RefSpansGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        REF_SPANS.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+fn has_active_ref_spans() -> bool {
+    REF_SPANS.with(|c| !c.borrow().is_empty())
+}
+
+fn chunk_hits_ref_spans(off: usize, n: usize) -> bool {
+    let end = off + n;
+    REF_SPANS.with(|c| c.borrow().iter().any(|&(rs, re)| off.max(rs) < end.min(re)))
+}
+
+fn active_ref_overlaps(off: usize, n: usize) -> Vec<(usize, usize)> {
+    let end = off + n;
+    REF_SPANS.with(|c| {
+        c.borrow()
+            .iter()
+            .filter_map(|&(rs, re)| {
+                let lo = off.max(rs);
+                let hi = end.min(re);
+                (lo < hi).then_some((lo - off, hi - off))
+            })
+            .collect()
+    })
+}
+
+pub struct Lin(QuantLinear, Option<Box<(Tensor, Tensor)>>, Option<Box<(Tensor, Tensor)>>);
 
 /// Подкачать с диска страницы mmap весов блока `idx` (кроме adaLN — её
 /// читает свой кэш).
@@ -44,21 +88,19 @@ impl Lin {
     ) -> Result<Self, H3Error> {
         let name = format!("{key}.weight");
         let b = if bias { Some(ckpt.get_raw(&format!("{key}.bias"))?) } else { None };
-        // Квантованный бандл: формат веса — как в файле. Без LoRA вес берётся
-        // готовым; с LoRA — деквант + дельта + квант тем же форматом.
         let stored = ckpt.quant_dtype(&name);
-        // LoRA к квантованному весу — при счёте: влитая, она тонет в кванте.
         let pair = if stored.is_some() || qdt.is_quantized() { ckpt.lora_pair(key, compute)? } else { None };
+        let cond_pair = ckpt.cond_lora_pair(key, compute)?.map(Box::new);
         let has_diff = ckpt.has_lora() && ckpt.lora_diff(key, compute)?.is_some();
         if stored.is_some() && (!ckpt.has_lora() || (pair.is_some() && !has_diff)) {
             if let Some(q) = ckpt.load_quant(&name) {
                 let bias = b.map(|t| t.to_dtype(compute)).transpose()?;
-                return Ok(Self(QuantLinear::Quant { w: q?, bias }, pair.map(Box::new)));
+                return Ok(Self(QuantLinear::Quant { w: q?, bias }, pair.map(Box::new), cond_pair));
             }
         }
         if let (Some(p), false) = (pair, has_diff) {
             let w = ckpt.get_raw(&name)?;
-            return Ok(Self(QuantLinear::build(w, b, stored.unwrap_or(qdt), compute).map_err(H3Error::from)?, Some(Box::new(p))));
+            return Ok(Self(QuantLinear::build(w, b, stored.unwrap_or(qdt), compute).map_err(H3Error::from)?, Some(Box::new(p)), cond_pair));
         }
         let mut w = ckpt.get_raw(&name)?;
         if let Some(d) = ckpt.lora_delta(key, w.dtype())? {
@@ -67,7 +109,7 @@ impl Lin {
         if let Some(d) = ckpt.lora_diff(key, w.dtype())? {
             w = w.add(&d)?;
         }
-        Ok(Self(QuantLinear::build(w, b, stored.unwrap_or(qdt), compute).map_err(H3Error::from)?, None))
+        Ok(Self(QuantLinear::build(w, b, stored.unwrap_or(qdt), compute).map_err(H3Error::from)?, None, cond_pair))
     }
 
     pub fn load_qkv(
@@ -78,17 +120,19 @@ impl Lin {
         qdt: DType,
         compute: DType,
     ) -> Result<[Self; 3], H3Error> {
-        // Квантованный бандл: qkv делится по головам из деквантованных
-        // значений и квантуется тем же форматом (MXFP8 — те же байты).
         let qdt = ckpt.quant_dtype(&format!("{key}.weight")).unwrap_or(qdt);
         let mut w = ckpt.get_raw(&format!("{key}.weight"))?;
-        // Квантованный слой — LoRA при счёте по частям q/k/v; плотный — вливается.
         let mut pairs: Vec<Option<Box<(Tensor, Tensor)>>> = vec![None, None, None];
         if qdt.is_quantized() {
             if let Some(ps) = ckpt.lora_qkv_pairs(key, compute)? {
                 pairs = ps.into_iter().map(|p| Some(Box::new(p))).collect();
             }
         }
+        let mut cond_pairs: Vec<Option<Box<(Tensor, Tensor)>>> = ckpt
+            .cond_lora_qkv_pairs(key, compute)?
+            .into_iter()
+            .map(|o| o.map(Box::new))
+            .collect();
         if pairs[0].is_none() {
             if let Some(d) = ckpt.lora_delta_qkv(key, heads, head_dim, w.dtype())? {
                 w = w.add(&d)?;
@@ -105,7 +149,11 @@ impl Lin {
                 .narrow(1, s, 1)?
                 .contiguous()?
                 .reshape(vec![heads * head_dim, k])?;
-            out.push(Self(QuantLinear::build(ws, None, qdt, compute).map_err(H3Error::from)?, pairs[s].take()));
+            out.push(Self(
+                QuantLinear::build(ws, None, qdt, compute).map_err(H3Error::from)?,
+                pairs[s].take(),
+                cond_pairs[s].take(),
+            ));
         }
         let [q, kk, v] = <[Self; 3]>::try_from(out).map_err(|_| H3Error::Layout("qkv split".into()))?;
         Ok([q, kk, v])
@@ -125,11 +173,11 @@ impl Lin {
             w = w.add(&d)?;
         }
         let b = if bias { Some(ckpt.get_as(&format!("{key}.bias"), dtype)?) } else { None };
-        Ok(Self(QuantLinear::dense(w, b).map_err(H3Error::from)?, None))
+        Ok(Self(QuantLinear::dense(w, b).map_err(H3Error::from)?, None, None))
     }
 
     pub fn from_quant(q: QuantLinear) -> Self {
-        Self(q, None)
+        Self(q, None, None)
     }
 
     fn to_device(&self, dev: Device) -> R<Self> {
@@ -137,36 +185,89 @@ impl Lin {
             Some(p) => Some(Box::new((p.0.to_device(dev)?, p.1.to_device(dev)?))),
             None => None,
         };
-        Ok(Self(self.0.to_device(dev)?, lora))
+        let cond_lora = match &self.2 {
+            Some(p) => Some(Box::new((p.0.to_device(dev)?, p.1.to_device(dev)?))),
+            None => None,
+        };
+        Ok(Self(self.0.to_device(dev)?, lora, cond_lora))
     }
 
     pub fn has_lora(&self) -> bool {
-        self.1.is_some()
+        self.1.is_some() || (self.2.is_some() && has_active_ref_spans())
     }
 
-    /// `y` (строки `off..off+n` выхода) + LoRA от уже вырезанного BF16-чанка `xc`.
-    fn lora_add_chunk(&self, y: Tensor, xc: Option<&Tensor>) -> R<Tensor> {
-        let (Some(p), Some(xc)) = (&self.1, xc) else { return Ok(y) };
-        let xc = if xc.dtype() == p.0.dtype() { xc.clone() } else { xc.to_dtype(p.0.dtype())? };
-        let lo = xc.linear(&p.0)?.linear(&p.1)?;
-        let lo = if lo.dtype() == y.dtype() { lo } else { lo.to_dtype(y.dtype())? };
-        y.add(&lo)
+    pub fn has_any_lora_in(&self, off: usize, n: usize) -> bool {
+        self.1.is_some() || (self.2.is_some() && chunk_hits_ref_spans(off, n))
     }
 
-    /// `y` (строки `off..off+n` выхода) + LoRA от BF16-входа `x` (все строки).
+    fn cond_lora_add_at(&self, y: Tensor, xc: &Tensor, off: usize) -> R<Tensor> {
+        let Some(p) = &self.2 else { return Ok(y) };
+        let n = xc.dims()[0];
+        let overlaps = active_ref_overlaps(off, n);
+        if overlaps.is_empty() {
+            return Ok(y);
+        }
+        if overlaps.len() == 1 && overlaps[0] == (0, n) {
+            let xl = if xc.dtype() == p.0.dtype() { xc.clone() } else { xc.to_dtype(p.0.dtype())? };
+            let lo = xl.linear(&p.0)?.linear(&p.1)?;
+            let lo = if lo.dtype() == y.dtype() { lo } else { lo.to_dtype(y.dtype())? };
+            return y.add(&lo);
+        }
+        let mut parts: Vec<Tensor> = Vec::with_capacity(overlaps.len() * 2 + 1);
+        let mut cur = 0usize;
+        for (lo, hi) in overlaps {
+            if lo > cur {
+                parts.push(y.narrow(0, cur, lo - cur)?.contiguous()?);
+            }
+            let len = hi - lo;
+            let sub = xc.narrow(0, lo, len)?.contiguous()?;
+            let xl = if sub.dtype() == p.0.dtype() { sub } else { sub.to_dtype(p.0.dtype())? };
+            let delta = xl.linear(&p.0)?.linear(&p.1)?;
+            let delta = if delta.dtype() == y.dtype() { delta } else { delta.to_dtype(y.dtype())? };
+            let y_sub = y.narrow(0, lo, len)?.contiguous()?.add(&delta)?;
+            parts.push(y_sub);
+            cur = hi;
+        }
+        if cur < n {
+            parts.push(y.narrow(0, cur, n - cur)?.contiguous()?);
+        }
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        Tensor::cat(&refs, 0)
+    }
+
+    fn lora_add_chunk_at(&self, mut y: Tensor, xc: Option<&Tensor>, off: usize) -> R<Tensor> {
+        let Some(xc) = xc else { return Ok(y) };
+        if let Some(p) = &self.1 {
+            let xl = if xc.dtype() == p.0.dtype() { xc.clone() } else { xc.to_dtype(p.0.dtype())? };
+            let lo = xl.linear(&p.0)?.linear(&p.1)?;
+            let lo = if lo.dtype() == y.dtype() { lo } else { lo.to_dtype(y.dtype())? };
+            y = y.add(&lo)?;
+        }
+        self.cond_lora_add_at(y, xc, off)
+    }
+
     fn lora_add(&self, y: Tensor, x: Option<&Tensor>, off: usize, n: usize) -> R<Tensor> {
-        let (Some(_), Some(x)) = (&self.1, x) else { return Ok(y) };
+        if !self.has_any_lora_in(off, n) {
+            return Ok(y);
+        }
+        let Some(x) = x else { return Ok(y) };
         let xc = x.narrow(0, off, n)?.contiguous()?;
-        self.lora_add_chunk(y, Some(&xc))
+        self.lora_add_chunk_at(y, Some(&xc), off)
+    }
+
+    pub fn forward_at(&self, x: &Tensor, off: usize) -> R<Tensor> {
+        let mut y = self.forward_base(x)?;
+        if let Some(p) = &self.1 {
+            let xl = if x.dtype() == p.0.dtype() { x.clone() } else { x.to_dtype(p.0.dtype())? };
+            let lo = xl.linear(&p.0)?.linear(&p.1)?;
+            let lo = if lo.dtype() == y.dtype() { lo } else { lo.to_dtype(y.dtype())? };
+            y = y.add(&lo)?;
+        }
+        self.cond_lora_add_at(y, x, off)
     }
 
     pub fn forward(&self, x: &Tensor) -> R<Tensor> {
-        let y = self.forward_base(x)?;
-        let Some(p) = &self.1 else { return Ok(y) };
-        let xl = if x.dtype() == p.0.dtype() { x.clone() } else { x.to_dtype(p.0.dtype())? };
-        let lo = xl.linear(&p.0)?.linear(&p.1)?;
-        let lo = if lo.dtype() == y.dtype() { lo } else { lo.to_dtype(y.dtype())? };
-        y.add(&lo)
+        self.forward_at(x, 0)
     }
 
     fn forward_base(&self, x: &Tensor) -> R<Tensor> {
@@ -282,7 +383,7 @@ impl Attention {
         while off < s {
             let n = LIN_CHUNK_ROWS.min(s - off);
             let xc = x.narrow(0, off, n)?.contiguous()?;
-            let mut p = proj.forward(&xc)?.reshape(vec![1, n, self.heads, self.head_dim])?;
+            let mut p = proj.forward_at(&xc, off)?.reshape(vec![1, n, self.heads, self.head_dim])?;
             drop(xc);
             match (norm, rt) {
                 (Some(w), Some(rt)) => p = self.norm_rope(p, w, rt, off)?,
@@ -321,7 +422,7 @@ impl Attention {
         while off < s {
             let n = LIN_CHUNK_ROWS.min(s - off);
             let xq = x.narrow(0, off, n)?.contiguous()?;
-            let q = self.q_proj.forward(&xq)?.reshape(vec![1, n, self.heads, self.head_dim])?;
+            let q = self.q_proj.forward_at(&xq, off)?.reshape(vec![1, n, self.heads, self.head_dim])?;
             drop(xq);
             let q = self.norm_rope(q, &q_norm, rt, off)?;
             let q = q.to_dtype(x.dtype())?;
@@ -332,7 +433,7 @@ impl Attention {
             let a = q.flash_attention_bshd(&k, &v, self.scale, false)?;
             drop(_sp_off);
             drop(q);
-            let y = self.out.forward(&a.reshape(vec![n, inner])?)?;
+            let y = self.out.forward_at(&a.reshape(vec![n, inner])?, off)?;
             drop(a);
             cols = y.dims()[1];
             if res.is_none() {
@@ -364,22 +465,23 @@ impl Attention {
         let mut v_full: Option<Tensor> = None;
         for (packed, scales, off, n) in chunks {
             let shape = vec![1, *n, self.heads, self.head_dim];
-            // Вырезаем чанк входа LoRA один раз на обе проекции K и V.
             let xc = match lin {
-                Some(l) if self.k_proj.has_lora() || self.v_proj.has_lora() => Some(l.narrow(0, *off, *n)?.contiguous()?),
+                Some(l) if self.k_proj.has_any_lora_in(*off, *n) || self.v_proj.has_any_lora_in(*off, *n) => {
+                    Some(l.narrow(0, *off, *n)?.contiguous()?)
+                }
                 _ => None,
             };
             let k = self.k_proj.0.forward_prequant(packed, scales, *n, attn_dt)?;
-            let k = self.k_proj.lora_add_chunk(k, xc.as_ref())?.reshape(shape.clone())?;
+            let k = self.k_proj.lora_add_chunk_at(k, xc.as_ref(), *off)?.reshape(shape.clone())?;
             let k = self.norm_rope(k, &k_norm, rt, *off)?;
             let v = if attn_dt == DType::F16 && out_dt != DType::F16 {
-                self.v_proj.lora_add_chunk(self.v_proj.0.forward_prequant(packed, scales, *n, out_dt)?, xc.as_ref())?
+                self.v_proj.lora_add_chunk_at(self.v_proj.0.forward_prequant(packed, scales, *n, out_dt)?, xc.as_ref(), *off)?
                     .mul_scalar(1.0 / 16.0)?
                     .clamp(-60000.0, 60000.0)?
                     .to_dtype(DType::F16)?
                     .reshape(shape)?
             } else {
-                self.v_proj.lora_add_chunk(self.v_proj.0.forward_prequant(packed, scales, *n, attn_dt)?, xc.as_ref())?.reshape(shape)?
+                self.v_proj.lora_add_chunk_at(self.v_proj.0.forward_prequant(packed, scales, *n, attn_dt)?, xc.as_ref(), *off)?.reshape(shape)?
             };
             drop(xc);
             if k_full.is_none() {
@@ -406,7 +508,7 @@ impl Attention {
             let a = q.flash_attention_bshd(&k_full, &v_full, self.scale, false)?;
             drop(_sp_off);
             drop(q);
-            let y = self.out.forward(&a.reshape(vec![*n, inner])?)?;
+            let y = self.out.forward_at(&a.reshape(vec![*n, inner])?, *off)?;
             drop(a);
             let y = if y.dtype() == out_dt { y } else { y.to_dtype(out_dt)? };
             let y = if attn_dt == DType::F16 && out_dt != DType::F16 {
@@ -521,14 +623,14 @@ impl Mlp {
     pub fn forward(&self, x: &Tensor) -> R<Tensor> {
         let rows = x.dims()[0];
         if rows <= LIN_CHUNK_ROWS {
-            return self.forward_chunk(x);
+            return self.forward_chunk_at(x, 0);
         }
         let mut parts = Vec::with_capacity(rows.div_ceil(LIN_CHUNK_ROWS));
         let mut off = 0;
         while off < rows {
             let n = LIN_CHUNK_ROWS.min(rows - off);
             let chunk = x.narrow(0, off, n)?.contiguous()?;
-            parts.push(self.forward_chunk(&chunk)?);
+            parts.push(self.forward_chunk_at(&chunk, off)?);
             off += n;
         }
         let refs: Vec<&Tensor> = parts.iter().collect();
@@ -540,14 +642,12 @@ impl Mlp {
         for (packed, scales, off, n) in chunks {
             let h = self.fc1.0.forward_prequant(packed, scales, *n, out_dt)?;
             let h = self.fc1.lora_add(h, lin, *off, *n)?;
-            // MXFP8: silu(gate)·up сразу в квант fc2 — без strided-копий
-            // половин h и отдельного кванта (бит-в-бит с цепочкой ниже).
-            // LoRA у fc2 нужен BF16-вход — тогда через act ниже.
-            let fused_mx = if self.fc2.0.takes_mxfp8_act() && !self.fc2.has_lora() { h.silu_mul_quant_mxfp8().ok() } else { None };
+            let fc2_lora = self.fc2.has_any_lora_in(*off, *n);
+            let fused_mx = if self.fc2.0.takes_mxfp8_act() && !fc2_lora { h.silu_mul_quant_mxfp8().ok() } else { None };
             let y = if let Some((p2, s2)) = fused_mx {
                 drop(h);
                 self.fc2.0.forward_prequant(&p2, &s2, *n, out_dt)?
-            } else if self.fc2.0.is_nvfp4() && !self.fc2.has_lora() {
+            } else if self.fc2.0.is_nvfp4() && !fc2_lora {
                 match h.silu_mul_quant_nvfp4(1.0 / 32.0) {
                     Ok((p2, s2)) => {
                         drop(h);
@@ -558,7 +658,7 @@ impl Mlp {
                         let up = h.narrow(1, self.ffn, self.ffn)?.contiguous()?;
                         drop(h);
                         let act = gate.silu_and_mul(&up)?;
-                        self.fc2.forward(&act)?
+                        self.fc2.forward_at(&act, *off)?
                     }
                 }
             } else {
@@ -568,7 +668,7 @@ impl Mlp {
                 let act = gate.silu_and_mul(&up)?;
                 drop(gate);
                 drop(up);
-                self.fc2.forward(&act)?
+                self.fc2.forward_at(&act, *off)?
             };
             if res.is_none() {
                 res = Some(Tensor::empty_uninit(vec![1, rows, y.dims()[1]], y.dtype(), y.device())?);
@@ -581,8 +681,8 @@ impl Mlp {
         res.reshape(vec![rows, cols])
     }
 
-    fn forward_chunk(&self, x: &Tensor) -> R<Tensor> {
-        let h = self.fc1.forward(x)?;
+    fn forward_chunk_at(&self, x: &Tensor, off: usize) -> R<Tensor> {
+        let h = self.fc1.forward_at(x, off)?;
         let gate = h.narrow(1, 0, self.ffn)?.contiguous()?;
         let up = h.narrow(1, self.ffn, self.ffn)?.contiguous()?;
         drop(h);
@@ -597,7 +697,7 @@ impl Mlp {
                 crate::pipeline::dump_tensor("mlp_act", &act);
             }
         }
-        self.fc2.forward(&act)
+        self.fc2.forward_at(&act, off)
     }
 }
 

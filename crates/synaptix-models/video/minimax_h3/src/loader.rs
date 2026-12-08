@@ -348,7 +348,51 @@ impl LoraWeights {
         Ok(Some([part(0)?, part(1)?, part(2)?]))
     }
 
-    /// Сколько модулей H3 эта LoRA задевает (для журнала: 0 — имена не сошлись).
+    pub fn metadata(&self, key: &str) -> Option<&str> {
+        self.loader.metadata().get(key).map(|s| s.as_str())
+    }
+
+    pub fn is_vlm_drop(&self) -> bool {
+        self.metadata("vlm_drop").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    pub fn auto_discover_codecopsd(model_path: &Path, variant: H3Variant) -> Option<PathBuf> {
+        if variant != H3Variant::Ref2va {
+            return None;
+        }
+        let dir = if model_path.is_file() { model_path.parent()? } else { model_path };
+        let names = [
+            "codecopsd_minimax_h3_ref2va.syn",
+            "codecopsd_minimax_h3_ref2va.safetensors",
+            "minimax-h3-ref2va-codecopsd.syn",
+        ];
+        let mut candidates = Vec::new();
+        for n in &names {
+            candidates.push(dir.join(n));
+        }
+        if let Some(parent) = dir.parent() {
+            let lora_dir = parent.join("lora").join("h3");
+            for n in &names {
+                candidates.push(lora_dir.join(n));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    pub fn qkv_pairs_partial(&self, model_key: &str, dtype: DType) -> Result<[Option<(Tensor, Tensor)>; 3], H3Error> {
+        if self.diffusers {
+            let base = diffusers_name(model_key.trim_end_matches(".qkv_proj"));
+            let q = self.raw_pair(&format!("{base}.to_q"), dtype)?;
+            let k = self.raw_pair(&format!("{base}.to_k"), dtype)?;
+            let v = self.raw_pair(&format!("{base}.to_v"), dtype)?;
+            return Ok([q, k, v]);
+        }
+        match self.qkv_pairs(model_key, dtype)? {
+            Some([q, k, v]) => Ok([Some(q), Some(k), Some(v)]),
+            None => Ok([None, None, None]),
+        }
+    }
+
     pub fn modules(&self) -> usize {
         self.loader.names().iter().filter(|n| n.contains("lora_A") || n.contains("lora_down")).count()
     }
@@ -381,6 +425,7 @@ pub struct H3Checkpoint {
     device: Device,
     dtype: DType,
     lora: Option<Arc<LoraWeights>>,
+    cond_lora: Option<Arc<LoraWeights>>,
 }
 
 impl H3Checkpoint {
@@ -388,12 +433,10 @@ impl H3Checkpoint {
         Self::open_source(H3Source::Dir { root: paths.root, variant: paths.variant }, device, dtype)
     }
 
-    /// Открыть DiT из каталога либо `.syn`-бандла — веса берутся из компонента
-    /// `transformer` (в бандле — zero-copy срез mmap, без распаковки).
     pub fn open_source(source: H3Source, device: Device, dtype: DType) -> Result<Self, H3Error> {
         let config = H3Config::from_source(&source)?;
         let loader = source.loader(H3Component::Transformer, device)?;
-        Ok(Self { loader, config, source, device, dtype, lora: None })
+        Ok(Self { loader, config, source, device, dtype, lora: None, cond_lora: None })
     }
 
     pub fn open_root(root: impl AsRef<Path>, device: Device, dtype: DType) -> Result<Self, H3Error> {
@@ -407,6 +450,29 @@ impl H3Checkpoint {
     pub fn with_lora(mut self, lora: Arc<LoraWeights>) -> Self {
         self.lora = Some(lora);
         self
+    }
+
+    pub fn with_cond_lora(mut self, lora: Arc<LoraWeights>) -> Self {
+        self.cond_lora = Some(lora);
+        self
+    }
+
+    pub fn has_cond_lora(&self) -> bool {
+        self.cond_lora.is_some()
+    }
+
+    pub fn cond_lora_pair(&self, key: &str, dtype: DType) -> Result<Option<(Tensor, Tensor)>, H3Error> {
+        match &self.cond_lora {
+            Some(l) => l.pair(key, dtype),
+            None => Ok(None),
+        }
+    }
+
+    pub fn cond_lora_qkv_pairs(&self, key: &str, dtype: DType) -> Result<[Option<(Tensor, Tensor)>; 3], H3Error> {
+        match &self.cond_lora {
+            Some(l) => l.qkv_pairs_partial(key, dtype),
+            None => Ok([None, None, None]),
+        }
     }
 
     pub fn has_lora(&self) -> bool {
@@ -507,6 +573,7 @@ impl H3Checkpoint {
             device,
             dtype: self.dtype,
             lora: self.lora.clone(),
+            cond_lora: self.cond_lora.clone(),
         }
     }
 

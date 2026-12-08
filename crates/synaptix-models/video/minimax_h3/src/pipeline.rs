@@ -226,12 +226,10 @@ pub struct DenoiseRequest<'a> {
     pub init_audio: Option<Tensor>,
     pub visual_cond_aug: Option<f32>,
     pub audio_cond_aug: Option<f32>,
-    /// Хвост видео-латента предыдущего ролика `[1, 24, T_ctx, H, W]`: ставится
-    /// в начало целевого видео и замораживается с ролью `VisualCond`.
     pub prefix_video: Option<Tensor>,
-    /// Хвост аудио-латента предыдущего ролика `[1, 32, 2, A_ctx]`: ставится в
-    /// начало целевого аудио и замораживается с ролью `AudioCond`.
     pub prefix_audio: Option<Tensor>,
+    pub text_keep: Option<Vec<bool>>,
+    pub ref_keeps: Vec<Option<Vec<bool>>>,
 }
 
 impl<'a> DenoiseRequest<'a> {
@@ -252,6 +250,8 @@ impl<'a> DenoiseRequest<'a> {
             audio_cond_aug: None,
             prefix_video: None,
             prefix_audio: None,
+            text_keep: None,
+            ref_keeps: Vec::new(),
         }
     }
 }
@@ -288,7 +288,9 @@ pub fn prepare(
             .with_frame_count(g.frame_count)
             .with_keyframes(req.keyframes.clone())
             .with_refs(req.refs.clone())
-            .with_prefix(prefix_vt, prefix_at),
+            .with_prefix(prefix_vt, prefix_at)
+            .with_text_keep(req.text_keep.clone())
+            .with_ref_keeps(req.ref_keeps.clone()),
     )?;
     dump_text(
         "positions",
@@ -497,6 +499,7 @@ pub fn denoise_one(
     let v_emb = dit.embed_video(&v_rows)?;
     let a_emb = dit.embed_audio(&a_rows)?;
     let hidden = assemble_hidden(prep, &prep.refined_cond, &v_emb, &a_emb)?;
+    let _ref_guard = crate::dit::RefSpansGuard::new(prep.layout.ref_img_spans());
     let (v_out, a_out) = dit.forward(
         &hidden,
         cache,
@@ -1234,7 +1237,7 @@ fn run_denoise_range(
                 eprintln!("[pre-fwd] {bytes} B × {count}");
             }
         }
-        // Нехватка видеопамяти — поднятые по ходу блоки обратно на хост и шаг заново.
+        let _ref_guard = crate::dit::RefSpansGuard::new(prep.layout.ref_img_spans());
         let _sparse = synaptix_core::precision::AttentionSparseGuard::new(sparse_cfg_for_step(step, total_steps, prep));
         let fwd = |h: &Tensor| loop {
             match dit.forward(h, cache, step, &prep.segments, &prep.rope, prep.video_seg, prep.audio_seg) {

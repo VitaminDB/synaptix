@@ -70,10 +70,10 @@ pub struct LayoutRequest {
     pub frame_count: Option<usize>,
     pub keyframes: Vec<Keyframe>,
     pub refs: Vec<RefBlock>,
-    /// Число первых латентных кадров видео, замороженных как условие (хвост предыдущего ролика).
     pub prefix_video_t: usize,
-    /// Число первых латентных кадров аудио (на канал), замороженных как условие.
     pub prefix_audio_t: usize,
+    pub text_keep: Option<Vec<bool>>,
+    pub ref_keeps: Vec<Option<Vec<bool>>>,
 }
 
 impl LayoutRequest {
@@ -95,6 +95,8 @@ impl LayoutRequest {
             refs: Vec::new(),
             prefix_video_t: 0,
             prefix_audio_t: 0,
+            text_keep: None,
+            ref_keeps: Vec::new(),
         }
     }
 
@@ -116,6 +118,16 @@ impl LayoutRequest {
     pub fn with_prefix(mut self, video_t: usize, audio_t: usize) -> Self {
         self.prefix_video_t = video_t;
         self.prefix_audio_t = audio_t;
+        self
+    }
+
+    pub fn with_text_keep(mut self, keep: Option<Vec<bool>>) -> Self {
+        self.text_keep = keep;
+        self
+    }
+
+    pub fn with_ref_keeps(mut self, keeps: Vec<Option<Vec<bool>>>) -> Self {
+        self.ref_keeps = keeps;
         self
     }
 }
@@ -178,15 +190,27 @@ impl PackedLayout {
             (start, n)
         };
 
+        let (t_pos, full_text_len) = match &req.text_keep {
+            Some(mask) => {
+                let full = text_positions(mask.len());
+                let kept: Vec<[f64; 3]> = full
+                    .into_iter()
+                    .zip(mask.iter())
+                    .filter_map(|(p, &k)| k.then_some(p))
+                    .collect();
+                (kept, mask.len())
+            }
+            None => (text_positions(req.text_len), req.text_len),
+        };
         push(
             SegmentKind::Text,
-            text_positions(req.text_len),
+            t_pos,
             &mut segments,
             &mut positions,
             &mut row,
         );
 
-        let mut cursor = req.text_len as f64;
+        let mut cursor = full_text_len as f64;
 
         for kf in &req.keyframes {
             let cond_t = if kf.resolved_frame_index == 0 {
@@ -207,12 +231,18 @@ impl PackedLayout {
             img_update.extend(std::iter::repeat_n(false, n));
         }
 
-        for blk in &req.refs {
+        for (bi, blk) in req.refs.iter().enumerate() {
+            let keep = req.ref_keeps.get(bi).and_then(|o| o.as_deref());
             match *blk {
                 RefBlock::Image { latent_h, latent_w } => {
                     let rf = FrameGrid::new(latent_h, latent_w);
-                    let pos: Vec<[f64; 3]> =
+                    let mut pos: Vec<[f64; 3]> =
                         rf.rows.iter().map(|hw| [cursor, hw[0], hw[1]]).collect();
+                    if let Some(k) = keep {
+                        if k.len() == pos.len() {
+                            pos = pos.into_iter().zip(k.iter()).filter_map(|(p, &b)| b.then_some(p)).collect();
+                        }
+                    }
                     let (start, n) =
                         push(SegmentKind::RefImg, pos, &mut segments, &mut positions, &mut row);
                     img_rows.extend(start..start + n);
@@ -250,7 +280,12 @@ impl PackedLayout {
                         audio_rows.extend(start..start + n);
                         audio_update.extend(std::iter::repeat_n(false, n));
                     }
-                    let pos = video_positions(latent_t, &rf, cursor);
+                    let mut pos = video_positions(latent_t, &rf, cursor);
+                    if let Some(k) = keep {
+                        if k.len() == pos.len() {
+                            pos = pos.into_iter().zip(k.iter()).filter_map(|(p, &b)| b.then_some(p)).collect();
+                        }
+                    }
                     let (start, n) =
                         push(SegmentKind::RefImg, pos, &mut segments, &mut positions, &mut row);
                     img_rows.extend(start..start + n);
@@ -341,5 +376,21 @@ impl PackedLayout {
 
     pub fn target_audio_rows(&self) -> usize {
         self.audio_update.iter().filter(|u| **u).count()
+    }
+
+    pub fn ref_img_spans(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for s in &self.segments {
+            if s.kind == SegmentKind::RefImg && s.stop > s.start {
+                if let Some(last) = out.last_mut() {
+                    if last.1 == s.start {
+                        last.1 = s.stop;
+                        continue;
+                    }
+                }
+                out.push((s.start, s.stop));
+            }
+        }
+        out
     }
 }
