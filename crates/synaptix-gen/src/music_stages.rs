@@ -424,6 +424,9 @@ impl YueModel {
             generation.semantic.max_tokens = frames;
             generation.semantic.min_tokens = generation.semantic.min_tokens.min(frames);
         }
+        let abc_room = CONTEXT.saturating_sub(generation.semantic.max_tokens + 1024).max(1);
+        generation.abc.max_tokens = generation.abc.max_tokens.min(abc_room);
+        generation.abc.min_tokens = generation.abc.min_tokens.min(generation.abc.max_tokens);
         generation.semantic.temperature = req.temperature;
         generation.semantic.top_p = req.top_p;
         generation.semantic.top_k = req.top_k.max(1);

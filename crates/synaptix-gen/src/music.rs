@@ -193,6 +193,9 @@ pub fn yue2(model: &Path, vae: &Path, device: Device, req: &MusicRequest, cancel
     y.abc_sampling.apply(&mut generation.abc);
     y.semantic_sampling.apply(&mut generation.semantic);
     generation.semantic.min_tokens = generation.semantic.min_tokens.min(generation.semantic.max_tokens);
+    let abc_room = CONTEXT.saturating_sub(generation.semantic.max_tokens + 1024).max(1);
+    generation.abc.max_tokens = generation.abc.max_tokens.min(abc_room);
+    generation.abc.min_tokens = generation.abc.min_tokens.min(generation.abc.max_tokens);
     let mut cot = match y.cot.as_deref() {
         None | Some("") => None,
         Some(c) => Some(Cot::parse(c).ok_or_else(|| format!("YuE2: cot «{c}» — нужно full, melody или off"))?),
@@ -256,11 +259,23 @@ pub fn yue2(model: &Path, vae: &Path, device: Device, req: &MusicRequest, cancel
                 let tags = lyric_section_tags(&req.lyrics);
                 let plan_lyrics = if tags.is_empty() { score::INSTRUMENTAL_PLAN_LYRICS.to_string() } else { tags };
                 let plan_style = if req.prompt.trim().is_empty() { "Instrumental, warm lyrical acoustic piano, no vocals, no singing, no choir".to_string() } else { req.prompt.clone() };
-                let plan_req = SongRequest { style: plan_style, lyrics: plan_lyrics, cot: plan_mode, seed, abc: None, cfg_scale: None };
-                let plan = pipe.plan(&plan_req, cb).map_err(|e| e.to_string())?;
-                if plan.truncated {
-                    return Err("YuE2: партитура оборвана на пределе abc_max_tokens — увеличьте его или повторите с другим зерном".into());
+                let mut plan = None;
+                for attempt in 0..3u64 {
+                    if is_cancelled() {
+                        return Err("отменено".into());
+                    }
+                    let attempt_seed = seed.wrapping_add(attempt);
+                    let plan_req = SongRequest { style: plan_style.clone(), lyrics: plan_lyrics.clone(), cot: plan_mode, seed: attempt_seed, abc: None, cfg_scale: None };
+                    let candidate = pipe.plan(&plan_req, cb).map_err(|e| e.to_string())?;
+                    if !candidate.truncated {
+                        if attempt > 0 {
+                            notes.push(format!("партитура сошлась с попытки {} (зерно {attempt_seed})", attempt + 1));
+                        }
+                        plan = Some(candidate);
+                        break;
+                    }
                 }
+                let plan = plan.ok_or("YuE2: партитура оборвана на пределе abc_max_tokens — увеличьте его или повторите с другим зерном")?;
                 notes.push("партитуру сочинила YuE2 (родной путь инструментала)".into());
                 plan.abc.ok_or("YuE2: модель не написала партитуру")?
             }

@@ -95,7 +95,6 @@ pub struct Sampling {
 }
 
 impl Sampling {
-    /// Дефолт фазы ABC (`yue2_generation_config.json`).
     pub fn abc() -> Self {
         Self {
             temperature: 0.7,
@@ -104,7 +103,7 @@ impl Sampling {
             repetition_penalty: 1.005,
             penalty_window: 100,
             min_tokens: 32,
-            max_tokens: 4096,
+            max_tokens: 8192,
         }
     }
 

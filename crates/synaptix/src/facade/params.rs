@@ -144,7 +144,7 @@ fn yue2_params() -> Vec<ParamSpec> {
         spec("abc_repetition_penalty", "Партитура: штраф повторов", "", float(0.5, 2.0, 0.005, 3), f(1.005)),
         spec("abc_penalty_window", "Партитура: окно штрафа", "Последних токенов", int(1, 100, 1), i(100)),
         spec("abc_min_tokens", "Партитура: не короче", "Токенов", int(0, 4096, 1), i(32)),
-        spec("abc_max_tokens", "Партитура: не длиннее", "Токенов", int(1, 8192, 1), i(4096)),
+        spec("abc_max_tokens", "Партитура: не длиннее", "Токенов", int(1, 12288, 1), i(8192)),
         spec("semantic_temperature", "Музыка: температура", "Сэмплинг семантических токенов", float(0.0, 5.0, 0.05, 2), f(1.0)),
         spec("semantic_top_p", "Музыка: top-p", "", float(0.01, 1.0, 0.01, 2), f(0.95)),
         spec("semantic_top_k", "Музыка: top-k", "", int(1, 1000, 1), i(100)),
