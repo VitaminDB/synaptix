@@ -61,12 +61,11 @@ pub struct VideoRequest {
     pub dfr: bool,
     /// H3 restyle: сила перерисовки `source_video` (0..1; по умолчанию 0.6).
     pub strength: Option<f32>,
-    /// Латент хвоста предыдущего ролика (`.safetensors`): продолжить с хвоста без PNG.
     pub context: Option<PathBuf>,
-    /// Сколько латентных кадров сохранять в хвост (0 / None — умолчание модели).
+    pub end_context: Option<PathBuf>,
     pub context_frames: Option<usize>,
-    /// Куда записать `.safetensors` латента хвоста этого ролика (до декодирования VAE).
     pub tail_out: Option<PathBuf>,
+    pub head_out: Option<PathBuf>,
     /// Идентификатор модели в службе (пишется в метаданные хвоста и сверяется при продолжении).
     pub model_id: Option<String>,
     /// H3: LoRA поверх DiT (Turbo и др.) и её сила (по умолчанию 1).
@@ -175,9 +174,8 @@ pub struct VideoOutput {
     pub frames: usize,
     pub fps: f64,
     pub label: String,
-    /// Записанный файл латента хвоста (если запрашивался `tail_out`).
     pub tail: Option<PathBuf>,
-    /// Ролик был продолжен по латенту хвоста (`context`).
+    pub head: Option<PathBuf>,
     pub continued_from_latent: bool,
 }
 
@@ -201,25 +199,51 @@ pub fn h3(model: &Path, encoder: Option<&Path>, device: Device, req: &VideoReque
         Some(p) => Some(TailLatent::load(p)?),
         None => None,
     };
+    let end_context = match &req.end_context {
+        Some(p) => Some(TailLatent::load(p)?),
+        None => None,
+    };
     let continued = context.is_some();
+    let has_end_ctx = end_context.is_some();
     let ctx_lat_frames = context.as_ref().map(|c| c.meta.context_frames).unwrap_or(0);
+    let end_ctx_lat_frames = end_context.as_ref().map(|c| c.meta.context_frames).unwrap_or(0);
     let size = st::Size { width: req.width.unwrap_or(0), height: req.height.unwrap_or(0), seconds: req.seconds.unwrap_or(0.0) };
     let steps = req.steps.filter(|&s| s > 0).or(distilled).unwrap_or(20);
     let cfg_scale = req.guidance.unwrap_or(1.0);
-    // Негатив — только при CFG > 1 (без CFG его не кодировать).
     let negative = req.negative.as_deref().filter(|_| cfg_scale > 1.0);
     let first = if continued { None } else { req.first_frame.as_deref() };
+    let last = if has_end_ctx { None } else { req.last_frame.as_deref() };
     let _status = synaptix_core::gen_status::Scope::new("кодирование текста и кадров");
-    let cond = m.encode_with_context(size, &req.prompt, negative, first, req.last_frame.as_deref(), &req.refs, st::RefSize::Match, context, req.model_id.as_deref())?;
-    let keyframes = first.is_some() as usize + req.last_frame.is_some() as usize;
+    let cond = m.encode_with_contexts(size, &req.prompt, negative, first, last, &req.refs, st::RefSize::Match, context, end_context, req.model_id.as_deref())?;
+    let keyframes = first.is_some() as usize + last.is_some() as usize;
     synaptix_core::gen_status::phase("загрузка DiT");
     let lat = m.sample(&cond, steps, cfg_scale, req.seed, req.source_video.as_deref(), req.strength, cancel, progress)?;
     drop(cond);
+    let model_name = req.model_id.as_deref().unwrap_or("minimax-h3");
+    let ctx_frames = req.context_frames.unwrap_or(0);
     let tail_path = if let Some(tp) = &req.tail_out {
-        let model_name = req.model_id.as_deref().unwrap_or("minimax-h3");
-        let tail = lat.tail(req.context_frames.unwrap_or(0), model_name)?;
+        let tail = lat.tail(ctx_frames, model_name)?;
         tail.save(tp)?;
         Some(tp.clone())
+    } else {
+        None
+    };
+    let auto_head_path = req.head_out.clone().or_else(|| {
+        req.tail_out.as_ref().map(|tp| {
+            let s = tp.to_string_lossy();
+            if let Some(stem) = s.strip_suffix(".tail.safetensors") {
+                PathBuf::from(format!("{stem}.head.safetensors"))
+            } else if let Some(stem) = s.strip_suffix("tail.safetensors") {
+                PathBuf::from(format!("{stem}head.safetensors"))
+            } else {
+                tp.with_extension("head.safetensors")
+            }
+        })
+    });
+    let head_path = if let Some(hp) = auto_head_path {
+        let head = lat.head(ctx_frames, model_name)?;
+        head.save(&hp)?;
+        Some(hp)
     } else {
         None
     };
@@ -237,13 +261,17 @@ pub fn h3(model: &Path, encoder: Option<&Path>, device: Device, req: &VideoReque
     }
     if continued {
         label += &format!(", с хвоста ({ctx_lat_frames} лат.)");
-    } else if keyframes > 0 {
+    }
+    if has_end_ctx {
+        label += &format!(", в голову ({end_ctx_lat_frames} лат.)");
+    }
+    if !continued && !has_end_ctx && keyframes > 0 {
         label += &format!(", ключевых кадров {keyframes}");
     }
     if !req.refs.is_empty() {
         label += &format!(", референсов {}", req.refs.len());
     }
-    Ok(VideoOutput { width, height, frames: n_frames, fps: st::FPS, label, tail: tail_path, continued_from_latent: continued })
+    Ok(VideoOutput { width, height, frames: n_frames, fps: st::FPS, label, tail: tail_path, head: head_path, continued_from_latent: continued })
 }
 
 /// Кадры `[3,H,W]` 0..1 и звук (перемежённые отсчёты) → mp4 через ffmpeg.
@@ -1514,7 +1542,7 @@ pub fn ltx(paths: &LtxPaths, device: Device, req: &VideoRequest, out: &Path, can
     }
     let name = if ltx_version_at_least(&ckpt.config.model_version, 2, 5) { "LTX-2.5" } else { "LTX-2.3" };
     let label = format!("{name} {}×{}, {:.1} с, {label_mode}{}", wp * 32, hp * 32, n as f64 / (fps * fps_mul), if dfr { ", DFR" } else if two_stage { ", две стадии" } else { "" });
-    Ok(VideoOutput { width: wp * 32, height: hp * 32, frames: n, fps, label, tail: tail_path, continued_from_latent: continued })
+    Ok(VideoOutput { width: wp * 32, height: hp * 32, frames: n, fps, label, tail: tail_path, head: None, continued_from_latent: continued })
 }
 
 #[cfg(test)]

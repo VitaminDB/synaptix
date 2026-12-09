@@ -72,6 +72,8 @@ pub struct LayoutRequest {
     pub refs: Vec<RefBlock>,
     pub prefix_video_t: usize,
     pub prefix_audio_t: usize,
+    pub suffix_video_t: usize,
+    pub suffix_audio_t: usize,
     pub text_keep: Option<Vec<bool>>,
     pub ref_keeps: Vec<Option<Vec<bool>>>,
 }
@@ -95,6 +97,8 @@ impl LayoutRequest {
             refs: Vec::new(),
             prefix_video_t: 0,
             prefix_audio_t: 0,
+            suffix_video_t: 0,
+            suffix_audio_t: 0,
             text_keep: None,
             ref_keeps: Vec::new(),
         }
@@ -121,6 +125,12 @@ impl LayoutRequest {
         self
     }
 
+    pub fn with_suffix(mut self, video_t: usize, audio_t: usize) -> Self {
+        self.suffix_video_t = video_t;
+        self.suffix_audio_t = audio_t;
+        self
+    }
+
     pub fn with_text_keep(mut self, keep: Option<Vec<bool>>) -> Self {
         self.text_keep = keep;
         self
@@ -143,6 +153,8 @@ pub struct LayoutSignature {
     pub refs: Vec<(u8, usize, usize, usize)>,
     pub prefix_video_t: usize,
     pub prefix_audio_t: usize,
+    pub suffix_video_t: usize,
+    pub suffix_audio_t: usize,
 }
 
 pub struct PackedLayout {
@@ -157,6 +169,8 @@ pub struct PackedLayout {
     pub audio_t: usize,
     pub prefix_video_t: usize,
     pub prefix_audio_t: usize,
+    pub suffix_video_t: usize,
+    pub suffix_audio_t: usize,
     pub signature: LayoutSignature,
 }
 
@@ -327,6 +341,8 @@ impl PackedLayout {
                 .collect(),
             prefix_video_t: req.prefix_video_t,
             prefix_audio_t: req.prefix_audio_t,
+            suffix_video_t: req.suffix_video_t,
+            suffix_audio_t: req.suffix_audio_t,
         };
 
         Ok(Self {
@@ -341,6 +357,8 @@ impl PackedLayout {
             audio_t: req.audio_t,
             prefix_video_t: req.prefix_video_t,
             prefix_audio_t: req.prefix_audio_t,
+            suffix_video_t: req.suffix_video_t,
+            suffix_audio_t: req.suffix_audio_t,
             signature,
         })
     }
@@ -351,6 +369,7 @@ impl PackedLayout {
 
     pub fn has_visual_cond(&self) -> bool {
         self.prefix_video_t > 0
+            || self.suffix_video_t > 0
             || self
                 .segments
                 .iter()
@@ -359,6 +378,7 @@ impl PackedLayout {
 
     pub fn has_audio_cond(&self) -> bool {
         self.prefix_audio_t > 0
+            || self.suffix_audio_t > 0
             || self.segments.iter().any(|s| s.kind == SegmentKind::RefAudio)
     }
 

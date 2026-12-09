@@ -132,29 +132,39 @@ pub fn mod_segments(
                 continue;
             }
         }
-        if seg.kind == SegmentKind::Video && layout.prefix_video_t > 0 {
+        if seg.kind == SegmentKind::Video && (layout.prefix_video_t > 0 || layout.suffix_video_t > 0) {
             let pref_rows = (layout.prefix_video_t * layout.frame_rows).min(seg.len());
+            let suff_rows = (layout.suffix_video_t * layout.frame_rows).min(seg.len().saturating_sub(pref_rows));
+            let cond_base = roles.index(TimeRole::VisualCond) * ADALN_MODALITIES;
             if pref_rows > 0 {
-                let cond_base = roles.index(TimeRole::VisualCond) * ADALN_MODALITIES;
                 out.push(ModSegment {
                     start: seg.start,
                     stop: seg.start + pref_rows,
                     row: cond_base + crate::config::MODALITY_VIDEO,
                 });
             }
-            if seg.start + pref_rows < seg.stop {
+            let mid_start = seg.start + pref_rows;
+            let mid_stop = seg.stop - suff_rows;
+            if mid_start < mid_stop {
                 out.push(ModSegment {
-                    start: seg.start + pref_rows,
-                    stop: seg.stop,
+                    start: mid_start,
+                    stop: mid_stop,
                     row: role_base + crate::config::MODALITY_VIDEO,
+                });
+            }
+            if suff_rows > 0 {
+                out.push(ModSegment {
+                    start: mid_stop,
+                    stop: seg.stop,
+                    row: cond_base + crate::config::MODALITY_VIDEO,
                 });
             }
             continue;
         }
-        if seg.kind == SegmentKind::Audio && layout.prefix_audio_t > 0 && layout.audio_t > 0 {
-            // Аудио упаковано поканально: [ch0: 0..audio_t, ch1: audio_t..2*audio_t].
+        if seg.kind == SegmentKind::Audio && (layout.prefix_audio_t > 0 || layout.suffix_audio_t > 0) && layout.audio_t > 0 {
             let at = layout.audio_t;
             let pa = layout.prefix_audio_t.min(at);
+            let sa = layout.suffix_audio_t.min(at.saturating_sub(pa));
             let cond_base = roles.index(TimeRole::AudioCond) * ADALN_MODALITIES;
             let channels = seg.len() / at;
             for ch in 0..channels {
@@ -166,11 +176,20 @@ pub fn mod_segments(
                         row: cond_base + crate::config::MODALITY_AUDIO,
                     });
                 }
-                if pa < at {
+                let mid_start = ch_start + pa;
+                let mid_stop = ch_start + at - sa;
+                if mid_start < mid_stop {
                     out.push(ModSegment {
-                        start: ch_start + pa,
-                        stop: ch_start + at,
+                        start: mid_start,
+                        stop: mid_stop,
                         row: role_base + crate::config::MODALITY_AUDIO,
+                    });
+                }
+                if sa > 0 {
+                    out.push(ModSegment {
+                        start: mid_stop,
+                        stop: ch_start + at,
+                        row: cond_base + crate::config::MODALITY_AUDIO,
                     });
                 }
             }

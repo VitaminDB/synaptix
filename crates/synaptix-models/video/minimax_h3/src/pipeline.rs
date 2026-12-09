@@ -228,6 +228,8 @@ pub struct DenoiseRequest<'a> {
     pub audio_cond_aug: Option<f32>,
     pub prefix_video: Option<Tensor>,
     pub prefix_audio: Option<Tensor>,
+    pub suffix_video: Option<Tensor>,
+    pub suffix_audio: Option<Tensor>,
     pub text_keep: Option<Vec<bool>>,
     pub ref_keeps: Vec<Option<Vec<bool>>>,
 }
@@ -250,6 +252,8 @@ impl<'a> DenoiseRequest<'a> {
             audio_cond_aug: None,
             prefix_video: None,
             prefix_audio: None,
+            suffix_video: None,
+            suffix_audio: None,
             text_keep: None,
             ref_keeps: Vec::new(),
         }
@@ -283,12 +287,15 @@ pub fn prepare(
     let text_len = req.cond.context.dims()[1];
     let prefix_vt = req.prefix_video.as_ref().map(|t| t.dims().get(2).copied().unwrap_or(0)).unwrap_or(0);
     let prefix_at = req.prefix_audio.as_ref().map(|t| t.dims().get(3).copied().unwrap_or(0)).unwrap_or(0);
+    let suffix_vt = req.suffix_video.as_ref().map(|t| t.dims().get(2).copied().unwrap_or(0)).unwrap_or(0);
+    let suffix_at = req.suffix_audio.as_ref().map(|t| t.dims().get(3).copied().unwrap_or(0)).unwrap_or(0);
     let layout = PackedLayout::build(
         &LayoutRequest::new(text_len, g.latent_t, g.latent_h, g.latent_w, g.audio_t)
             .with_frame_count(g.frame_count)
             .with_keyframes(req.keyframes.clone())
             .with_refs(req.refs.clone())
             .with_prefix(prefix_vt, prefix_at)
+            .with_suffix(suffix_vt, suffix_at)
             .with_text_keep(req.text_keep.clone())
             .with_ref_keeps(req.ref_keeps.clone()),
     )?;
@@ -538,7 +545,12 @@ fn sparse_cfg_for_step(
         return None;
     }
     let veda = crate::veda::is_active();
-    let dense_steps = if veda { 1 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) };
+    let base_dense = if veda { 1 } else { ((total_steps as f32 * 0.25).ceil() as usize).max(1) };
+    let dense_steps = if prep.layout.suffix_video_t > 0 && total_steps >= 4 {
+        base_dense.max(2)
+    } else {
+        base_dense
+    };
     if step < dense_steps {
         return None;
     }
@@ -808,11 +820,14 @@ fn prepare_coarse(
     let text_len = req.cond.context.dims()[1];
     let prefix_vt = req.prefix_video.as_ref().map(|t| t.dims().get(2).copied().unwrap_or(0)).unwrap_or(0);
     let prefix_at = req.prefix_audio.as_ref().map(|t| t.dims().get(3).copied().unwrap_or(0)).unwrap_or(0);
+    let suffix_vt = req.suffix_video.as_ref().map(|t| t.dims().get(2).copied().unwrap_or(0)).unwrap_or(0);
+    let suffix_at = req.suffix_audio.as_ref().map(|t| t.dims().get(3).copied().unwrap_or(0)).unwrap_or(0);
     let layout = PackedLayout::build(
         &LayoutRequest::new(text_len, coarse_geo.latent_t, coarse_geo.latent_h, coarse_geo.latent_w, coarse_geo.audio_t)
             .with_frame_count(coarse_geo.frame_count)
             .with_keyframes(req.keyframes.clone())
-            .with_prefix(prefix_vt, prefix_at),
+            .with_prefix(prefix_vt, prefix_at)
+            .with_suffix(suffix_vt, suffix_at),
     )?;
     let plan = AdalnPlan::build(&layout, sched, req.visual_cond_aug, req.audio_cond_aug);
     let segments = mod_segments(&layout, &plan.roles, Some(&req.cond.text_tags));
@@ -955,20 +970,78 @@ pub fn denoise_av(
         }
         None => None,
     };
-    let splice_v = |cur: &Tensor, pref: &Tensor, pt: usize| -> R<Tensor> {
-        let rest = cur.narrow(2, pt, g.latent_t - pt)?.contiguous()?;
-        Tensor::cat(&[pref, &rest], 2)
+    let v_suffix: Option<(Tensor, Tensor, usize)> = match &req.suffix_video {
+        Some(sv) => {
+            let d = sv.dims();
+            if d.len() != 5 || d[0] != 1 || d[1] != cfg.latents_dim || d[3] != g.latent_h || d[4] != g.latent_w {
+                return Err(H3Error::Layout(format!(
+                    "suffix_video {:?} не совпадает с целевой сеткой [1, {}, *, {}, {}]",
+                    d, cfg.latents_dim, g.latent_h, g.latent_w
+                )));
+            }
+            let st = d[2];
+            let pt = v_prefix.as_ref().map(|x| x.2).unwrap_or(0);
+            if st == 0 || pt + st >= g.latent_t {
+                return Err(H3Error::Layout(format!(
+                    "suffix_video T={st} (с prefix T={pt}) вне допустимого диапазона 1..{}",
+                    g.latent_t
+                )));
+            }
+            let exact = sv.to_device(device)?.to_dtype(compute)?;
+            let aug = req.visual_cond_aug.unwrap_or(VISUAL_COND_TIMESTEP);
+            let noisy = if aug < 1.0 {
+                let s32 = sv.to_device(device)?.to_dtype(DType::F32)?;
+                apply_noise_aug(&s32, aug, req.seed.unwrap_or(0).wrapping_add(2))?.to_dtype(compute)?
+            } else {
+                exact.clone()
+            };
+            Some((exact, noisy, st))
+        }
+        None => None,
     };
-    let splice_a = |cur: &Tensor, pref: &Tensor, pt: usize| -> R<Tensor> {
-        let rest = cur.narrow(3, pt, g.audio_t - pt)?.contiguous()?;
-        Tensor::cat(&[pref, &rest], 3)
+    let a_suffix: Option<(Tensor, Tensor, usize)> = match &req.suffix_audio {
+        Some(sa) => {
+            let d = sa.dims();
+            if d.len() != 4 || d[0] != 1 || d[1] != cfg.audio_latents_dim || d[2] != 2 {
+                return Err(H3Error::Layout(format!(
+                    "suffix_audio {:?} не совпадает с целевым форматом [1, {}, 2, *]",
+                    d, cfg.audio_latents_dim
+                )));
+            }
+            let st = d[3];
+            let pt = a_prefix.as_ref().map(|x| x.2).unwrap_or(0);
+            if st == 0 || pt + st >= g.audio_t {
+                return Err(H3Error::Layout(format!(
+                    "suffix_audio T={st} (с prefix T={pt}) вне допустимого диапазона 1..{}",
+                    g.audio_t
+                )));
+            }
+            let exact = sa.to_device(device)?.to_dtype(compute)?;
+            let aug = req.audio_cond_aug.unwrap_or(AUDIO_COND_TIMESTEP);
+            let noisy = if aug < 1.0 {
+                let s32 = sa.to_device(device)?.to_dtype(DType::F32)?;
+                apply_noise_aug(&s32, aug, req.seed.unwrap_or(0).wrapping_add(3))?.to_dtype(compute)?
+            } else {
+                exact.clone()
+            };
+            Some((exact, noisy, st))
+        }
+        None => None,
     };
-    if let Some((_, ref p_in, pt)) = v_prefix {
-        v_lat = splice_v(&v_lat, p_in, pt)?;
-    }
-    if let Some((_, ref p_in, pt)) = a_prefix {
-        a_lat = splice_a(&a_lat, p_in, pt)?;
-    }
+    v_lat = splice_axis(
+        &v_lat,
+        2,
+        g.latent_t,
+        v_prefix.as_ref().map(|x| (&x.1, x.2)),
+        v_suffix.as_ref().map(|x| (&x.1, x.2)),
+    )?;
+    a_lat = splice_axis(
+        &a_lat,
+        3,
+        g.audio_t,
+        a_prefix.as_ref().map(|x| (&x.1, x.2)),
+        a_suffix.as_ref().map(|x| (&x.1, x.2)),
+    )?;
 
     let steps = sched.steps();
     let patch = cfg.patch_size;
@@ -1009,13 +1082,28 @@ pub fn denoise_av(
             )),
             None => None,
         };
-        if let Some((_, ref p_in, pt)) = coarse_v_prefix {
-            let rest = cv_lat.narrow(2, pt, coarse_geo.latent_t - pt)?.contiguous()?;
-            cv_lat = Tensor::cat(&[p_in, &rest], 2)?;
-        }
-        if let Some((_, ref p_in, pt)) = a_prefix {
-            ca_lat = splice_a(&ca_lat, p_in, pt)?;
-        }
+        let coarse_v_suffix: Option<(Tensor, Tensor, usize)> = match &v_suffix {
+            Some((exact, noisy, st)) => Some((
+                lowpass_dct_5d(exact, coarse_geo.latent_h, coarse_geo.latent_w)?,
+                lowpass_dct_5d(noisy, coarse_geo.latent_h, coarse_geo.latent_w)?,
+                *st,
+            )),
+            None => None,
+        };
+        cv_lat = splice_axis(
+            &cv_lat,
+            2,
+            coarse_geo.latent_t,
+            coarse_v_prefix.as_ref().map(|x| (&x.1, x.2)),
+            coarse_v_suffix.as_ref().map(|x| (&x.1, x.2)),
+        )?;
+        ca_lat = splice_axis(
+            &ca_lat,
+            3,
+            coarse_geo.audio_t,
+            a_prefix.as_ref().map(|x| (&x.1, x.2)),
+            a_suffix.as_ref().map(|x| (&x.1, x.2)),
+        )?;
         let mut old_cv: Option<Tensor> = None;
         let mut old_ca: Option<Tensor> = None;
         dit.set_adapt_resident(false);
@@ -1033,6 +1121,8 @@ pub fn denoise_av(
             cond_audio.as_ref(),
             coarse_v_prefix.as_ref(),
             a_prefix.as_ref(),
+            coarse_v_suffix.as_ref(),
+            a_suffix.as_ref(),
             &mut cv_lat,
             &mut ca_lat,
             &mut old_cv,
@@ -1042,12 +1132,9 @@ pub fn denoise_av(
         drop(coarse_prep);
         drop(coarse_cond_v);
         drop(coarse_v_prefix);
+        drop(coarse_v_suffix);
         drop(old_cv);
 
-        // Переход Stage 1 → Stage 2 (Spectral Progressive Diffusion):
-        // переносим НЧ-спектр состояния `cv_lat` в 2D DCT-II полного разрешения,
-        // ВЧ-полосу заполняем шумом `q · N(0, 1)`, затем умножаем на `kappa` —
-        // баланс `(1 - next_sigma) · x0 + next_sigma · eps` сохраняется точно.
         let expanded_v = spectral_expand_5d(
             &cv_lat,
             g.latent_h,
@@ -1057,11 +1144,14 @@ pub fn denoise_av(
         )?;
         drop(cv_lat);
         v_lat = expanded_v.mul_scalar(kappa as f32)?;
-        if let Some((_, ref p_in, pt)) = v_prefix {
-            v_lat = splice_v(&v_lat, p_in, pt)?;
-        }
+        v_lat = splice_axis(
+            &v_lat,
+            2,
+            g.latent_t,
+            v_prefix.as_ref().map(|x| (&x.1, x.2)),
+            v_suffix.as_ref().map(|x| (&x.1, x.2)),
+        )?;
 
-        // Аудио `clock_reindex`: сдвигаем нативное состояние `ca_lat` с `old_sa` на `new_sa`.
         a_lat = if let Some(ref clean_a) = old_ca {
             let old_sa = sched.audio_sigma(coarse_steps);
             let new_sa = stage2_sched.audio_sigma(coarse_steps);
@@ -1078,15 +1168,16 @@ pub fn denoise_av(
         } else {
             ca_lat
         };
-        if let Some((_, ref p_in, pt)) = a_prefix {
-            a_lat = splice_a(&a_lat, p_in, pt)?;
-        }
+        a_lat = splice_axis(
+            &a_lat,
+            3,
+            g.audio_t,
+            a_prefix.as_ref().map(|x| (&x.1, x.2)),
+            a_suffix.as_ref().map(|x| (&x.1, x.2)),
+        )?;
         let mut old_denoised_v: Option<Tensor> = None;
         let mut old_denoised_a: Option<Tensor> = old_ca;
 
-        // Освобождаем кэшированные буферы от активаций Stage 1 (960×544) до
-        // замера пика на полном разрешении — иначе FreeWatch недосчитывается ~1 ГБ
-        // и поднимает на 2–3 блока меньше.
         crate::memory::trim_pool(device);
         dit.set_adapt_resident(true);
         dit.reset_free_watch();
@@ -1104,18 +1195,28 @@ pub fn denoise_av(
             cond_audio.as_ref(),
             v_prefix.as_ref(),
             a_prefix.as_ref(),
+            v_suffix.as_ref(),
+            a_suffix.as_ref(),
             &mut v_lat,
             &mut a_lat,
             &mut old_denoised_v,
             &mut old_denoised_a,
             None,
         )?;
-        if let Some((ref exact, _, pt)) = v_prefix {
-            v_lat = splice_v(&v_lat, exact, pt)?;
-        }
-        if let Some((ref exact, _, pt)) = a_prefix {
-            a_lat = splice_a(&a_lat, exact, pt)?;
-        }
+        v_lat = splice_axis(
+            &v_lat,
+            2,
+            g.latent_t,
+            v_prefix.as_ref().map(|x| (&x.0, x.2)),
+            v_suffix.as_ref().map(|x| (&x.0, x.2)),
+        )?;
+        a_lat = splice_axis(
+            &a_lat,
+            3,
+            g.audio_t,
+            a_prefix.as_ref().map(|x| (&x.0, x.2)),
+            a_suffix.as_ref().map(|x| (&x.0, x.2)),
+        )?;
         hooks.report(steps, steps, stage2_sched.video_sigma(steps));
         return Ok(DenoiseOutput { video_latent: v_lat, audio_latent: a_lat });
     }
@@ -1123,7 +1224,6 @@ pub fn denoise_av(
     let mut old_denoised_v: Option<Tensor> = None;
     let mut old_denoised_a: Option<Tensor> = None;
 
-    // Раскладка блоков подстраивается по факту (H3Dit::adapt_resident).
     dit.reset_free_watch();
     run_denoise_range(
         dit,
@@ -1139,21 +1239,56 @@ pub fn denoise_av(
         cond_audio.as_ref(),
         v_prefix.as_ref(),
         a_prefix.as_ref(),
+        v_suffix.as_ref(),
+        a_suffix.as_ref(),
         &mut v_lat,
         &mut a_lat,
         &mut old_denoised_v,
         &mut old_denoised_a,
         None,
     )?;
-    if let Some((ref exact, _, pt)) = v_prefix {
-        v_lat = splice_v(&v_lat, exact, pt)?;
-    }
-    if let Some((ref exact, _, pt)) = a_prefix {
-        a_lat = splice_a(&a_lat, exact, pt)?;
-    }
+    v_lat = splice_axis(
+        &v_lat,
+        2,
+        g.latent_t,
+        v_prefix.as_ref().map(|x| (&x.0, x.2)),
+        v_suffix.as_ref().map(|x| (&x.0, x.2)),
+    )?;
+    a_lat = splice_axis(
+        &a_lat,
+        3,
+        g.audio_t,
+        a_prefix.as_ref().map(|x| (&x.0, x.2)),
+        a_suffix.as_ref().map(|x| (&x.0, x.2)),
+    )?;
     hooks.report(steps, steps, sched.video_sigma(steps));
 
     Ok(DenoiseOutput { video_latent: v_lat, audio_latent: a_lat })
+}
+
+fn splice_axis(
+    cur: &Tensor,
+    axis: usize,
+    total_t: usize,
+    pref: Option<(&Tensor, usize)>,
+    suff: Option<(&Tensor, usize)>,
+) -> R<Tensor> {
+    if pref.is_none() && suff.is_none() {
+        return Ok(cur.clone());
+    }
+    let pt = pref.map(|x| x.1).unwrap_or(0);
+    let st = suff.map(|x| x.1).unwrap_or(0);
+    let mid_len = total_t - pt - st;
+    let mid = cur.narrow(axis, pt, mid_len)?.contiguous()?;
+    let mut parts: Vec<&Tensor> = Vec::with_capacity(3);
+    if let Some((p, _)) = pref {
+        parts.push(p);
+    }
+    parts.push(&mid);
+    if let Some((s, _)) = suff {
+        parts.push(s);
+    }
+    Tensor::cat(&parts, axis)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,6 +1306,8 @@ fn run_denoise_range(
     cond_audio: Option<&Tensor>,
     v_prefix: Option<&(Tensor, Tensor, usize)>,
     a_prefix: Option<&(Tensor, Tensor, usize)>,
+    v_suffix: Option<&(Tensor, Tensor, usize)>,
+    a_suffix: Option<&(Tensor, Tensor, usize)>,
     v_lat: &mut Tensor,
     a_lat: &mut Tensor,
     old_denoised_v: &mut Option<Tensor>,
@@ -1179,14 +1316,6 @@ fn run_denoise_range(
 ) -> Result<(), H3Error> {
     let cfg = &dit.cfg;
     let patch = cfg.patch_size;
-    let splice_v = |cur: &Tensor, pref: &Tensor, pt: usize| -> R<Tensor> {
-        let rest = cur.narrow(2, pt, g.latent_t - pt)?.contiguous()?;
-        Tensor::cat(&[pref, &rest], 2)
-    };
-    let splice_a = |cur: &Tensor, pref: &Tensor, pt: usize| -> R<Tensor> {
-        let rest = cur.narrow(3, pt, g.audio_t - pt)?.contiguous()?;
-        Tensor::cat(&[pref, &rest], 3)
-    };
     let _veda_guard = crate::veda::VedaGuard::new(crate::veda::VedaPredictor::auto_discover(
         dit.source_path(),
         dit.variant(),
@@ -1302,21 +1431,35 @@ fn run_denoise_range(
                 )?;
             }
         }
-        if let Some((_, ref p_in, pt)) = v_prefix {
-            *v_lat = splice_v(v_lat, p_in, *pt)?;
-        }
-        if let Some((_, ref p_in, pt)) = a_prefix {
-            *a_lat = splice_a(a_lat, p_in, *pt)?;
-        }
-        let denoised_v = match v_prefix {
-            Some((exact, _, pt)) => splice_v(&denoised_v, exact, *pt)?,
-            None => denoised_v,
-        };
+        *v_lat = splice_axis(
+            v_lat,
+            2,
+            g.latent_t,
+            v_prefix.map(|x| (&x.1, x.2)),
+            v_suffix.map(|x| (&x.1, x.2)),
+        )?;
+        *a_lat = splice_axis(
+            a_lat,
+            3,
+            g.audio_t,
+            a_prefix.map(|x| (&x.1, x.2)),
+            a_suffix.map(|x| (&x.1, x.2)),
+        )?;
+        let denoised_v = splice_axis(
+            &denoised_v,
+            2,
+            g.latent_t,
+            v_prefix.map(|x| (&x.0, x.2)),
+            v_suffix.map(|x| (&x.0, x.2)),
+        )?;
         crate::preview::emit(&denoised_v, step, total_steps);
-        let denoised_a = match a_prefix {
-            Some((exact, _, pt)) => splice_a(&denoised_a, exact, *pt)?,
-            None => denoised_a,
-        };
+        let denoised_a = splice_axis(
+            &denoised_a,
+            3,
+            g.audio_t,
+            a_prefix.map(|x| (&x.0, x.2)),
+            a_suffix.map(|x| (&x.0, x.2)),
+        )?;
         if let Some(dst) = last_denoised_v.as_deref_mut() {
             *dst = denoised_v.clone();
         }

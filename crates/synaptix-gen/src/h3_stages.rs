@@ -93,16 +93,23 @@ pub struct H3Cond {
     codecopsd_lora: Option<PathBuf>,
     refs: usize,
     context: Option<TailLatent>,
+    end_context: Option<TailLatent>,
 }
 
 impl H3Cond {
     pub fn label(&self) -> String {
         let g = &self.geometry;
-        let out_frames = g.frame_count.saturating_sub(self.context.as_ref().map(|t| t.meta.overlap_frames).unwrap_or(0));
+        let overlap = self.context.as_ref().map(|t| t.meta.overlap_frames).unwrap_or(0)
+            + self.end_context.as_ref().map(|t| t.meta.overlap_frames).unwrap_or(0);
+        let out_frames = g.frame_count.saturating_sub(overlap);
         let mut s = format!("{}×{}, {:.1} с", g.width, g.height, out_frames as f64 / h3::config::FPS);
         if let Some(ctx) = &self.context {
             s += &format!(", с хвоста ({} лат.)", ctx.meta.context_frames);
-        } else if !self.keyframes.is_empty() {
+        }
+        if let Some(ectx) = &self.end_context {
+            s += &format!(", в голову ({} лат.)", ectx.meta.context_frames);
+        }
+        if self.context.is_none() && self.end_context.is_none() && !self.keyframes.is_empty() {
             s += &format!(", ключевых кадров {}", self.keyframes.len());
         }
         if self.refs > 0 {
@@ -112,31 +119,34 @@ impl H3Cond {
     }
 }
 
-/// Латенты ролика после сэмплера.
 pub struct H3Latent {
     source: h3::H3Source,
     video: Tensor,
     audio: Tensor,
     pub width: usize,
     pub height: usize,
-    /// Число выходных кадров (уже без перекрытия хвоста).
     pub frames: usize,
-    /// Сколько первых пиксельных кадров — повтор хвоста предыдущего ролика (выбрасываются при декоде).
     pub overlap_frames: usize,
+    pub end_overlap_frames: usize,
+    pub start_latent_t: usize,
+    pub end_latent_t: usize,
+    pub start_audio_t: usize,
+    pub end_audio_t: usize,
     pub label: String,
 }
 
 impl H3Latent {
-    /// Извлечь латент хвоста (видео + звук) прямо из выхода денойзера до декодирования VAE.
     pub fn tail(&self, context_frames: usize, model: &str) -> R<TailLatent> {
         let vt_total = self.video.dims()[2];
         let at_total = self.audio.dims()[3];
-        let t_ctx = snap_context_frames(context_frames, vt_total);
+        let vt_own = vt_total.saturating_sub(self.end_latent_t);
+        let at_own = at_total.saturating_sub(self.end_audio_t);
+        let t_ctx = snap_context_frames(context_frames, vt_own);
         let overlap_frames = overlap_frames_for_context(t_ctx);
-        let a_ctx = audio_frames_for_context(t_ctx).min(at_total.saturating_sub(1).max(1));
+        let a_ctx = audio_frames_for_context(t_ctx).min(at_own.saturating_sub(1).max(1));
         let v_tail = self
             .video
-            .narrow(2, vt_total - t_ctx, t_ctx)
+            .narrow(2, vt_own - t_ctx, t_ctx)
             .map_err(err)?
             .contiguous()
             .map_err(err)?
@@ -146,7 +156,7 @@ impl H3Latent {
             .map_err(err)?;
         let a_tail = self
             .audio
-            .narrow(3, at_total - a_ctx, a_ctx)
+            .narrow(3, at_own - a_ctx, a_ctx)
             .map_err(err)?
             .contiguous()
             .map_err(err)?
@@ -167,6 +177,51 @@ impl H3Latent {
             },
             video: v_tail,
             audio: Some(a_tail),
+            video_stage1: None,
+        })
+    }
+
+    pub fn head(&self, context_frames: usize, model: &str) -> R<TailLatent> {
+        let vt_total = self.video.dims()[2];
+        let at_total = self.audio.dims()[3];
+        let vt_avail = vt_total.saturating_sub(self.start_latent_t + self.end_latent_t);
+        let at_avail = at_total.saturating_sub(self.start_audio_t + self.end_audio_t);
+        let t_ctx = snap_context_frames(context_frames, vt_avail);
+        let overlap_frames = overlap_frames_for_context(t_ctx);
+        let a_ctx = audio_frames_for_context(t_ctx).min(at_avail.saturating_sub(1).max(1));
+        let v_head = self
+            .video
+            .narrow(2, self.start_latent_t, t_ctx)
+            .map_err(err)?
+            .contiguous()
+            .map_err(err)?
+            .to_device(Device::Cpu)
+            .map_err(err)?
+            .to_dtype(DType::F32)
+            .map_err(err)?;
+        let a_head = self
+            .audio
+            .narrow(3, self.start_audio_t, a_ctx)
+            .map_err(err)?
+            .contiguous()
+            .map_err(err)?
+            .to_device(Device::Cpu)
+            .map_err(err)?
+            .to_dtype(DType::F32)
+            .map_err(err)?;
+        Ok(TailLatent {
+            meta: TailMeta {
+                family: "h3".into(),
+                model: model.to_string(),
+                width: self.width,
+                height: self.height,
+                fps: FPS,
+                context_frames: t_ctx,
+                overlap_frames,
+                audio_frames: a_ctx,
+            },
+            video: v_head,
+            audio: Some(a_head),
             video_stage1: None,
         })
     }
@@ -220,9 +275,6 @@ impl H3Model {
         self.encode_with_context(size, prompt, negative, first, last, refs, ref_size, None, None)
     }
 
-    /// То же с опциональным латентом хвоста `context` (продолжение ролика без PNG).
-    /// Если подан `context`: `first` игнорируется, размер берётся из хвоста (несовпадение
-    /// модели/размера — явная ошибка), а длина `size.seconds` считается без перекрытия.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_with_context(
         &self,
@@ -236,15 +288,34 @@ impl H3Model {
         context: Option<TailLatent>,
         model_id: Option<&str>,
     ) -> R<H3Cond> {
+        self.encode_with_contexts(size, prompt, negative, first, last, refs, ref_size, context, None, model_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_contexts(
+        &self,
+        size: Size,
+        prompt: &str,
+        negative: Option<&str>,
+        first: Option<&Path>,
+        last: Option<&Path>,
+        refs: &[PathBuf],
+        ref_size: RefSize,
+        context: Option<TailLatent>,
+        end_context: Option<TailLatent>,
+        model_id: Option<&str>,
+    ) -> R<H3Cond> {
         setup()?;
         let device = self.device;
-        // Кратно 32: VAE ×16 и патч DiT 2×2 (720 → 704; при 16 падало на reshape).
         let snap = |v: usize| (v / 32).max(1) * 32;
+        let req_w = (size.width > 0).then(|| snap(size.width));
+        let req_h = (size.height > 0).then(|| snap(size.height));
         let (width, height, overlap_frames) = if let Some(ref ctx) = context {
-            let req_w = (size.width > 0).then(|| snap(size.width));
-            let req_h = (size.height > 0).then(|| snap(size.height));
             ctx.meta.check_compat("h3", model_id, req_w, req_h, Some(FPS))?;
             (ctx.meta.width, ctx.meta.height, ctx.meta.overlap_frames)
+        } else if let Some(ref ectx) = end_context {
+            ectx.meta.check_compat("h3", model_id, req_w, req_h, Some(FPS))?;
+            (ectx.meta.width, ectx.meta.height, 0)
         } else {
             (
                 snap(if size.width > 0 { size.width } else { 1344 }),
@@ -252,7 +323,14 @@ impl H3Model {
                 0,
             )
         };
+        let end_overlap_frames = if let Some(ref ectx) = end_context {
+            ectx.meta.check_compat("h3", model_id, Some(width), Some(height), Some(FPS))?;
+            ectx.meta.overlap_frames
+        } else {
+            0
+        };
         let first = if context.is_some() { None } else { first };
+        let last = if end_context.is_some() { None } else { last };
         let ref_sources = refs.iter().map(|p| h3::refs::RefSource::from_path(p, true)).collect::<Result<Vec<_>, _>>().map_err(err)?;
         h3::refs::validate(&ref_sources).map_err(err)?;
         if !ref_sources.is_empty() && (first.is_some() || last.is_some()) {
@@ -261,11 +339,11 @@ impl H3Model {
         let variant = if ref_sources.is_empty() { h3::config::H3Variant::Fl2va } else { h3::config::H3Variant::Ref2va };
         let source = h3::H3Source::open(&self.model, variant).map_err(err)?;
         let audio_secs = refs.iter().filter(|p| is_audio(p)).filter_map(|p| media_seconds(p)).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))));
-        // предел ролика MiniMax-H3 — 15 с по спецификации модели (длиннее — делить на ролики с бесшовной сшивкой)
         let want_secs = audio_secs.or((size.seconds > 0.0).then_some(size.seconds)).unwrap_or(5.0).clamp(1.0, 15.0);
-        let frame_count = if overlap_frames > 0 {
+        let total_overlap = overlap_frames + end_overlap_frames;
+        let frame_count = if total_overlap > 0 {
             let want_new = (want_secs * FPS).round() as usize;
-            h3::config::snap_frame_count(overlap_frames + want_new)
+            h3::config::snap_frame_count(total_overlap + want_new)
         } else {
             h3::config::frames_for_duration(want_secs)
         };
@@ -368,6 +446,7 @@ impl H3Model {
             codecopsd_lora,
             refs: refs.len(),
             context,
+            end_context,
         })
     }
 
@@ -445,12 +524,19 @@ impl H3Model {
         }
         dreq.seed = Some(seed);
         dreq.keyframes = c.keyframes.iter().map(|(i, _)| h3::layout::Keyframe { resolved_frame_index: *i }).collect();
-        let overlap_frames = if let Some(ref ctx) = c.context {
+        let (overlap_frames, start_latent_t, start_audio_t) = if let Some(ref ctx) = c.context {
             dreq.prefix_video = Some(ctx.video.clone());
             dreq.prefix_audio = ctx.audio.clone();
-            ctx.meta.overlap_frames
+            (ctx.meta.overlap_frames, ctx.video.dims()[2], ctx.audio.as_ref().map(|a| a.dims()[3]).unwrap_or(0))
         } else {
-            0
+            (0, 0, 0)
+        };
+        let (end_overlap_frames, end_latent_t, end_audio_t) = if let Some(ref ectx) = c.end_context {
+            dreq.suffix_video = Some(ectx.video.clone());
+            dreq.suffix_audio = ectx.audio.clone();
+            (ectx.meta.overlap_frames, ectx.video.dims()[2], ectx.audio.as_ref().map(|a| a.dims()[3]).unwrap_or(0))
+        } else {
+            (0, 0, 0)
         };
 
         let ref_media = &c.ref_media;
@@ -522,7 +608,7 @@ impl H3Model {
             h3::memory::trim_pool(device);
             dreq.cond_rows.video = h3::pipeline::cond_rows_from_keyframe_latents(&latents, ckpt.config.patch_size, None, seed).map_err(err)?;
         }
-        h3::runtime::set_load_reserve_bytes(h3::memory::load_reserve_for(&geometry, &ckpt.config, COMPUTE, !c.keyframes.is_empty() || c.refs > 0 || c.context.is_some(), self.lora.is_some() || c.codecopsd_lora.is_some()));
+        h3::runtime::set_load_reserve_bytes(h3::memory::load_reserve_for(&geometry, &ckpt.config, COMPUTE, !c.keyframes.is_empty() || c.refs > 0 || c.context.is_some() || c.end_context.is_some(), self.lora.is_some() || c.codecopsd_lora.is_some()));
         let dit = h3::dit::H3Dit::load(&ckpt, device, COMPUTE, quant_dit).map_err(err)?;
         let prep = h3::pipeline::prepare(&dit, &dreq, &sched).map_err(err)?;
         synaptix_core::gen_status::phase("денойз");
@@ -537,8 +623,22 @@ impl H3Model {
         drop(dit);
         h3::memory::trim_pool(device);
         let label = format!("MiniMax-H3 {}, {steps} шагов", c.label());
-        let out_frames = geometry.frame_count.saturating_sub(overlap_frames);
-        Ok(H3Latent { source: source.clone(), video: lat.video_latent, audio: lat.audio_latent, width: geometry.width, height: geometry.height, frames: out_frames, overlap_frames, label })
+        let out_frames = geometry.frame_count.saturating_sub(overlap_frames + end_overlap_frames);
+        Ok(H3Latent {
+            source: source.clone(),
+            video: lat.video_latent,
+            audio: lat.audio_latent,
+            width: geometry.width,
+            height: geometry.height,
+            frames: out_frames,
+            overlap_frames,
+            end_overlap_frames,
+            start_latent_t,
+            end_latent_t,
+            start_audio_t,
+            end_audio_t,
+            label,
+        })
     }
 
     /// Латент видео → кадры `[3,H,W]` 0..1 (24 к/с). При продолжении с хвоста
@@ -563,6 +663,10 @@ impl H3Model {
         let mut frames = h3::vae::rgb_to_frames(&rgb).map_err(err)?;
         if lat.overlap_frames > 0 && frames.len() > lat.overlap_frames {
             frames.drain(0..lat.overlap_frames);
+        }
+        if lat.end_overlap_frames > 0 && frames.len() > lat.end_overlap_frames {
+            let keep = frames.len() - lat.end_overlap_frames;
+            frames.truncate(keep);
         }
         Ok(frames)
     }
@@ -592,6 +696,14 @@ impl H3Model {
             let cut_samples = (cut_frames * channels as usize).min(pcm.len());
             if cut_samples > 0 && cut_samples < pcm.len() {
                 pcm.drain(0..cut_samples);
+            }
+        }
+        if lat.end_overlap_frames > 0 {
+            let cut_frames = ((lat.end_overlap_frames as f64 / FPS) * sample_rate as f64).round() as usize;
+            let cut_samples = (cut_frames * channels as usize).min(pcm.len());
+            if cut_samples > 0 && cut_samples < pcm.len() {
+                let keep = pcm.len() - cut_samples;
+                pcm.truncate(keep);
             }
         }
         Ok((pcm, sample_rate, channels))
