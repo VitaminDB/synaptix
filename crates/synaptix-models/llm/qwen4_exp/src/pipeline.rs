@@ -455,6 +455,7 @@ impl Qwen4ExpPipeline {
         };
         let mut mtp = mtp;
         if let Some(pool) = zc_rt.pool() {
+            pool.set_reset_slots_on_reclaim(true);
             model.attach_zc(&pool);
             if let Some(cache) = model.expert_cache() {
                 cache.set_ceiling(zc_prefill_cache_bytes());
@@ -686,10 +687,8 @@ impl Qwen4ExpPipeline {
             .map_err(|e| PipelineError::Tokenize(e.to_string()))
     }
 
-    /// Отдать память карты, которую держат резидентные эксперты. Нужно при
-    /// выгрузке модели: кэш живёт в самой модели, но её `Drop` может
-    /// задержаться, пока кто-то держит ссылку, а память освободить надо сразу.
     pub fn release_device_caches(&self) {
+        self.zc_release_all();
         if let Some(cache) = self.model.expert_cache() {
             cache.clear();
         }
@@ -836,8 +835,10 @@ impl Qwen4ExpPipeline {
     }
 
     pub fn make_cache(&self, tokens: usize) -> Result<ModelCache, PipelineError> {
+        let cap = tokens.max(1).min(self.max_seq);
+        self.ensure_vram_for_kv(self.kv_fixed_bytes(1, cap));
         self.model
-            .make_cache(tokens.max(1).min(self.max_seq))
+            .make_cache(cap)
             .map_err(PipelineError::from)
     }
 
@@ -871,7 +872,8 @@ impl Qwen4ExpPipeline {
     fn small_card_chunk(&self) -> Option<usize> {
         let Device::Cuda(ord) = self.model.device else { return None };
         let free = synaptix_core::device::cuda::mem_info(ord).ok()?.0;
-        let held = self.model.expert_cache().map(|c| c.used_bytes()).unwrap_or(0);
+        let held = self.model.expert_cache().map(|c| c.used_bytes()).unwrap_or(0)
+            + self.zc.pool().map(|p| p.held_bytes()).unwrap_or(0);
         (free + held < (7usize << 29)).then(|| {
             eprintln!(
                 "[qwen4_exp] малая карта: доступно {:.1} ГБ — чанк префилла 256 токенов",
@@ -976,11 +978,11 @@ impl Qwen4ExpPipeline {
         Ok(s)
     }
 
-    /// Расширить кэш сессии до `ctx_tokens` (не выше окна модели), сохранив
-    /// посчитанный префикс и точку возврата. Ошибка — памяти на рост не
-    /// нашлось; сессия при этом остаётся прежней и годной.
     pub fn grow_session(&self, session: &mut Qwen4ExpSession, ctx_tokens: usize) -> Result<(), PipelineError> {
-        Ok(session.cache.grow(ctx_tokens.min(self.max_seq))?)
+        let cap = ctx_tokens.min(self.max_seq);
+        let extra = cap.saturating_sub(session.cache.max_seq).saturating_mul(self.kv_bytes_per_token());
+        self.ensure_vram_for_kv(extra);
+        Ok(session.cache.grow(cap)?)
     }
 
     /// Как [`Self::generate_streaming`], но с префикс-KV: всё, что уже лежит
@@ -1726,17 +1728,36 @@ fn zc_prefill_cache_bytes() -> usize {
 }
 
 impl Qwen4ExpPipeline {
-    /// Перед префиллом длиннее `SYN_QWEN4EXP_ZC_RELEASE` (1024) токенов —
-    /// отдать слоты zero-copy под активации; частоты остаются затравкой.
+    fn zc_release_all(&self) {
+        let Some(pool) = self.zc.pool() else { return };
+        if pool.slots_per_layer() == 0 && pool.held_bytes() == 0 {
+            return;
+        }
+        pool.release_all();
+        if let Device::Cuda(ord) = self.model.device {
+            let _ = synaptix_core::device::cuda::synchronize_all(ord);
+            let _ = synaptix_core::device::cuda::trim_activations_pool(ord);
+        }
+    }
+
+    fn ensure_vram_for_kv(&self, extra_bytes: usize) {
+        let Some(pool) = self.zc.pool() else { return };
+        if pool.slots_per_layer() == 0 && pool.held_bytes() == 0 {
+            return;
+        }
+        let Device::Cuda(ord) = self.model.device else { return };
+        let Ok((free, _)) = synaptix_core::device::cuda::mem_info(ord) else { return };
+        if free < extra_bytes.saturating_add(decode_reserve(&self.config)) {
+            self.zc_release_all();
+        }
+    }
+
     fn zc_release_for_prefill(&self, new_tokens: usize) {
         let Some(pool) = self.zc.pool() else { return };
         let limit = std::env::var("SYN_QWEN4EXP_ZC_RELEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024usize);
-        if pool.slots_per_layer() == 0 {
+        if pool.slots_per_layer() == 0 && pool.held_bytes() == 0 {
             return;
         }
-        // Короткий префилл слоты не трогает, пока под его активации есть место. Слоты занимают всю свободную
-        // VRAM, кроме запаса на декод; если запас между ходами съела соседняя модель службы (TTS, ASR),
-        // слоты отдаются и на коротком префилле — иначе ход падает по OOM.
         let tight = new_tokens > DECODE_TOKENS
             && match self.model.device {
                 Device::Cuda(ord) => {
@@ -1756,15 +1777,7 @@ impl Qwen4ExpPipeline {
         if new_tokens <= limit && !tight {
             return;
         }
-        self.model.zc_release();
-        if let Some(h) = &self.mtp {
-            h.zc_release();
-        }
-        pool.set_slots_per_layer(0);
-        if let Device::Cuda(ord) = self.model.device {
-            let _ = synaptix_core::device::cuda::synchronize_all(ord);
-            let _ = synaptix_core::device::cuda::trim_activations_pool(ord);
-        }
+        self.zc_release_all();
     }
 
     /// Уплотнить VRAM сессии перед раздачей слотов: KV рос на префилле

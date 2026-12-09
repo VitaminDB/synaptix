@@ -1044,15 +1044,8 @@ pub struct MoeFfn {
     shared: Option<SharedExpert>,
     device: Device,
     compute: DType,
-    /// Декод без синхронизации с хостом (см. `moe_zc`): пул и состояние слоя.
     zc_pool: Option<Arc<crate::moe_zc::ZcPool>>,
-    zc: Mutex<Option<crate::moe_zc::ZcLayer>>,
-    /// Частоты выбора экспертов на префилле — затравка слотов.
-    zc_seed: Mutex<Vec<f32>>,
-    /// Сколько вызовов подряд слой не собрался (зеркало не готово) — пауза.
-    zc_retry: AtomicUsize,
-    /// Поправка выбора sigmoid-роутера на карте (`ext.select_bias`) — для
-    /// роутинга zero-copy без хоста.
+    zc: Arc<crate::moe_zc::ZcSlot>,
     zc_select_bias: std::sync::OnceLock<Tensor>,
 }
 
@@ -1189,9 +1182,7 @@ impl MoeFfn {
         Ok(Self {
             prefix: weights.source_key(prefix),
             zc_pool: None,
-            zc: Mutex::new(None),
-            zc_seed: Mutex::new(Vec::new()),
-            zc_retry: AtomicUsize::new(0),
+            zc: crate::moe_zc::ZcSlot::new(),
             zc_select_bias: std::sync::OnceLock::new(),
             offload_tables: Mutex::new(None),
             cfg,
@@ -1973,13 +1964,11 @@ impl MoeFfn {
         Ok((experts, weights))
     }
 
-    /// Включить декод без синхронизации с хостом (zero-copy, см. `moe_zc`).
     pub fn attach_zc(&mut self, pool: Arc<crate::moe_zc::ZcPool>) {
+        self.zc = pool.register_slot();
         self.zc_pool = Some(pool);
     }
 
-    /// Упреждающая подкачка экспертов ЭТОГО слоя по входу MoE предыдущего
-    /// (`x: [T ≤ 4, H]`): см. `ZcLayer::prefetch`. Без zero-copy — no-op.
     pub fn zc_prefetch(&self, x: &Tensor) -> Result<(), ModelError> {
         let (kpf, budget) = zc_prefetch_cfg();
         if kpf == 0 {
@@ -1989,52 +1978,35 @@ impl MoeFfn {
         if x.rank() != 2 || x.dims()[0] > 4 || !matches!(x.dtype(), DType::F16 | DType::BF16) || !x.is_contiguous() || self.router.dtype() != DType::F32 {
             return Ok(());
         }
-        let guard = self.zc.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
+        let guard = self.zc.layer.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
         let Some(layer) = guard.as_ref() else { return Ok(()) };
         layer.prefetch(pool, &self.router, x, kpf, budget * x.dims()[0])
     }
 
-    /// Освободить слоты слоя (перед длинным префиллом); частоты остаются
-    /// затравкой следующей сборки.
-    /// Слой zero-copy собран (слоты и таблицы на карте): шаг декода идёт без
-    /// хостовых веток.
     pub fn zc_built(&self) -> bool {
-        self.zc.lock().map(|g| g.is_some()).unwrap_or(false)
+        self.zc.layer.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
-    /// Флаги отладки и упреждения, при которых шаг декода ходит на хост.
     pub fn zc_host_flags() -> bool {
         zc_check() || zc_prefetch_cfg().0 > 0 || std::env::var("SYN_ZC_SYNC").as_deref() == Ok("1")
     }
 
     pub fn zc_release(&self) {
-        let Ok(mut g) = self.zc.lock() else { return };
-        crate::moe_zc::ZC_GENERATION.fetch_add(1, Ordering::Relaxed);
-        if let Some(l) = g.take() {
-            if let Ok(mut seed) = self.zc_seed.lock() {
-                *seed = l.counts().to_vec();
-            }
-        }
-        self.zc_retry.store(0, Ordering::Relaxed);
+        self.zc.release();
     }
 
-    /// Доля выборов, попавших в слоты VRAM, и число резидентов (для логов).
     pub fn zc_stats(&self) -> Option<(u64, u64, usize)> {
-        let g = self.zc.lock().ok()?;
+        let g = self.zc.layer.lock().ok()?;
         g.as_ref().map(|l| {
             let (h, p) = l.stats();
             (h, p, l.slots())
         })
     }
 
-    /// Префилл MoE через слоты zero-copy: уникальные эксперты чанка
-    /// поднимаются в слоты тем же ядром «часов» (не влезшие читаются из RAM
-    /// прямо в GEMM), затем групповой GEMM gate_up / down по таблице адресов
-    /// и сборка выхода. `None` — слой zero-copy не собран (тогда прежний путь).
     fn forward_zc_prefill(&self, x: &Tensor, experts: &[u32], weights: &[f32]) -> Result<Option<Tensor>, ModelError> {
         use crate::profile::stage;
         let Some(pool) = &self.zc_pool else { return Ok(None) };
-        let guard = self.zc.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
+        let guard = self.zc.layer.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
         let Some(layer) = guard.as_ref() else { return Ok(None) };
         if layer.is_shuffled() || !matches!(x.dtype(), DType::F16 | DType::BF16) || moe_grouped_dense_off() {
             return Ok(None);
@@ -2099,25 +2071,25 @@ impl MoeFfn {
         {
             return Ok(None);
         }
-        let mut guard = self.zc.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
+        let mut guard = self.zc.layer.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
         if guard.is_none() {
             if synaptix_core::device::cuda::graph_capturing() {
                 return Err(ModelError::Forward("MoE zero-copy: сборка слоя под захватом CUDA-графа запрещена".into()));
             }
-            // Повторная попытка не на каждом вызове: пока зеркало заполняется,
-            // сборка таблицы стоила бы 512 поисков на слой.
-            let tries = self.zc_retry.fetch_add(1, Ordering::Relaxed);
+            if pool.slots_per_layer().min(*count) < pool.min_slots().min(*count) {
+                return Ok(None);
+            }
+            let tries = self.zc.retry.fetch_add(1, Ordering::Relaxed);
             if tries % 64 != 0 {
                 return Ok(None);
             }
-            // Формат и формы — по эксперту 0 (источник отдаёт срез стопки).
             let probe = source.fetch(self.layer_id, 0, Device::Cpu)?;
             let (Some(gq), Some(dq)) = (probe.0.quant_weight(), probe.1.quant_weight()) else { return Ok(None) };
             let dtype = gq.dtype();
             if !crate::moe_zc::zc_format(dtype) || dq.dtype() != dtype {
                 return Ok(None);
             }
-            let seed = self.zc_seed.lock().ok().map(|s| s.clone()).filter(|s| s.len() == *count);
+            let seed = self.zc.seed.lock().ok().map(|s| s.clone()).filter(|s| s.len() == *count);
             let built = crate::moe_zc::ZcLayer::build(
                 source.as_ref(),
                 self.layer_id,
@@ -2129,10 +2101,7 @@ impl MoeFfn {
                 seed.as_deref(),
             )?;
             match built {
-                Some(l) => {
-                    *guard = Some(l);
-                    crate::moe_zc::ZC_GENERATION.fetch_add(1, Ordering::Relaxed);
-                }
+                Some(l) => self.zc.store_layer(&mut guard, l),
                 None => return Ok(None),
             }
         }
@@ -2511,7 +2480,7 @@ impl MoeFfn {
         }
         let (experts, weights) = stage("moe:route", || self.route(routed))?;
         if self.zc_pool.is_some() && t > zc_rows {
-            if let Ok(mut seed) = self.zc_seed.lock() {
+            if let Ok(mut seed) = self.zc.seed.lock() {
                 if seed.len() != self.cfg.num_experts {
                     *seed = vec![0.0; self.cfg.num_experts];
                 }

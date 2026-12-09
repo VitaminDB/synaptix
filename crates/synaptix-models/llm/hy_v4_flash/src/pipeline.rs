@@ -205,6 +205,7 @@ impl Hy4Pipeline {
         let has_vision_weights = w.config.image_token_id.is_some() && synaptix_llm_common::WeightSource::contains(&w, "vit.embeddings.patch_embedding.weight");
         let dfly = None;
         if let Some(pool) = zc_rt.pool() {
+            pool.set_reset_slots_on_reclaim(true);
             model.attach_zc(&pool);
             if let Some(cache) = model.expert_cache() {
                 cache.set_ceiling(zc_prefill_cache_bytes());
@@ -445,13 +446,42 @@ impl Hy4Pipeline {
         self.model.kv_bytes_per_token()
     }
 
-    pub fn new_session(&self, ctx: usize) -> Result<Hy4Session, PipelineError> {
-        Ok(Hy4Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false, device: self.model.device, images: Vec::new() })
+    pub fn release_device_caches(&self) {
+        if let Some(pool) = self.zc.pool() {
+            pool.release_all();
+        }
+        if let Some(cache) = self.model.expert_cache() {
+            cache.clear();
+        }
+        if let Device::Cuda(ord) = self.model.device {
+            let _ = synaptix_core::device::cuda::synchronize_all(ord);
+            let _ = synaptix_core::device::cuda::trim_activations_pool(ord);
+        }
     }
 
-    /// Дорастить сессию: кэш пересоздаётся, посчитанное пересчитается в следующем ходе.
+    fn ensure_vram_for_kv(&self, extra_bytes: usize) {
+        let Some(pool) = self.zc.pool() else { return };
+        if pool.slots_per_layer() == 0 && pool.held_bytes() == 0 {
+            return;
+        }
+        let Device::Cuda(ord) = self.model.device else { return };
+        let Ok((free, _)) = synaptix_core::device::cuda::mem_info(ord) else { return };
+        if free < extra_bytes.saturating_add(768usize << 20) {
+            pool.release_all();
+            let _ = synaptix_core::device::cuda::synchronize_all(ord);
+            let _ = synaptix_core::device::cuda::trim_activations_pool(ord);
+        }
+    }
+
+    pub fn new_session(&self, ctx: usize) -> Result<Hy4Session, PipelineError> {
+        let cap = ctx.max(2);
+        self.ensure_vram_for_kv(cap.saturating_mul(self.kv_bytes_per_token()));
+        Ok(Hy4Session { cache: self.model.make_cache(cap)?, resume_at: None, parked: false, device: self.model.device, images: Vec::new() })
+    }
+
     pub fn grow_session(&self, s: &mut Hy4Session, ctx: usize) -> Result<(), PipelineError> {
         if ctx > s.cache.max_seq {
+            self.ensure_vram_for_kv(ctx.saturating_mul(self.kv_bytes_per_token()));
             s.cache = self.model.make_cache(ctx)?;
         }
         Ok(())
@@ -472,12 +502,9 @@ impl Hy4Pipeline {
         }
         let reuse = s.reusable(prompt_ids);
         s.cache.truncate(reuse);
-        // Длинный префилл: слоты zero-copy отдать под активации (частоты
-        // выбора остаются затравкой следующего декода).
         let zc_release = std::env::var("SYN_HY4_ZC_RELEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024usize);
         if let Some(pool) = self.zc.pool().filter(|_| prompt_ids.len() - reuse > zc_release) {
-            self.model.zc_release();
-            pool.set_slots_per_layer(0);
+            pool.release_all();
             if let Some(cache) = self.model.expert_cache() {
                 cache.set_capacity(zc_prefill_cache_bytes().min(cache.ceiling_bytes()));
             }

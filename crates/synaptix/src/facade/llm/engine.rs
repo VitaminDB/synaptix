@@ -591,11 +591,12 @@ impl LlmPipeline {
         }
     }
 
-    /// Отдать память карты, которую держат кэши модели (у Qwen4Exp это
-    /// резидентные эксперты). Вызывается перед выгрузкой.
     fn release_device_caches(&self) {
-        if let Self::Qwen4Exp(p) = self {
-            p.release_device_caches();
+        match self {
+            Self::Qwen4Exp(p) => p.release_device_caches(),
+            Self::Hy4(p) => p.release_device_caches(),
+            Self::GptOss(p) => p.model.drop_zc_layers(),
+            _ => {}
         }
     }
 

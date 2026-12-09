@@ -13,7 +13,7 @@ use synaptix_llm_common::ablit::AblitDirs;
 use synaptix_llm_common::config::Activation;
 use synaptix_llm_common::kv_head::{KvHeadBundle, TensorBlob};
 use synaptix_llm_common::moe::ExpertSource;
-use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool, ZC_GENERATION};
+use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool, ZcSlot, ZC_GENERATION};
 use synaptix_llm_common::rope_scaling;
 use synaptix_llm_common::ModelError;
 use synaptix_ops::norm::rms_norm::rms_norm;
@@ -65,8 +65,8 @@ struct MoeLayer {
     router_w: Tensor,     // [E, H] F32 (через linear)
     router_b: Tensor,     // [E] F32
     gate_up_bias: Tensor, // [E, 2*I] BF16 (раскладка [gate | up])
-    down_bias: Tensor,    // [E, H] BF16
-    zc: Mutex<Option<ZcLayer>>,
+    down_bias: Tensor,
+    zc: Arc<ZcSlot>,
     counts: Mutex<Vec<f32>>,
 }
 
@@ -336,7 +336,7 @@ impl GptOssModel {
                     router_b,
                     gate_up_bias,
                     down_bias,
-                    zc: Mutex::new(None),
+                    zc: zc_pool.as_ref().map(|p| p.register_slot()).unwrap_or_else(ZcSlot::new),
                     counts: Mutex::new(vec![0.0f32; cfg.num_local_experts]),
                 },
             });
@@ -394,20 +394,20 @@ impl GptOssModel {
 
     pub fn drop_zc_layers(&self) {
         for l in &self.layers {
-            *l.moe.zc.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            l.moe.zc.release();
         }
     }
 
     pub fn zc_active_layers(&self) -> usize {
         self.layers
             .iter()
-            .filter(|l| l.moe.zc.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .filter(|l| l.moe.zc.layer.lock().unwrap_or_else(|e| e.into_inner()).is_some())
             .count()
     }
 
     fn ensure_zc(&self, moe: &MoeLayer) -> R<bool> {
         let Some(pool) = &self.zc_pool else { return Ok(false) };
-        let mut guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = moe.zc.layer.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
             return Ok(true);
         }
@@ -430,9 +430,13 @@ impl GptOssModel {
             pool,
             seed,
         )?;
-        let ok = built.is_some();
-        *guard = built;
-        Ok(ok)
+        match built {
+            Some(l) => {
+                moe.zc.store_layer(&mut guard, l);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Прогон последовательности токенов `ids` начиная с позиции `p0`.
@@ -629,30 +633,30 @@ impl GptOssModel {
         let logits = hn_f32.linear(&moe.router_w).map_err(fe)?;
         let (idx_gpu, w_gpu) = kern::router_topk(&logits, &moe.router_b, k)?;
 
-        // Быстрый zero-copy путь для декода (T <= 4): 0 синхронизаций с хостом, пригоден для CUDA-графа!
         if t <= 4 && self.ensure_zc(moe)? {
             let pool = self.zc_pool.as_ref().unwrap();
-            let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
-            let zc = guard.as_ref().unwrap();
-            let (gu_t, dn_t, iota) = zc.stage(pool, &idx_gpu)?;
-            let x_f16 = kern::to(hn, DType::F16)?;
-            let x_rows = if t == 1 {
-                kern::gather_u16(&x_f16, &self.rep_ids_1)?
-            } else {
-                let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
-                let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
-                kern::gather_u16(&x_f16, &rep_t)?
-            };
-            let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, true).map_err(fe)?; // [T*K, 2*I] F16
-            let act = kern::bias_swiglu_oai(
-                &gu,
-                &moe.gate_up_bias,
-                &idx_gpu,
-                Activation::SWIGLU_OAI_ALPHA,
-                self.config.swiglu_limit,
-            )?;
-            let dn = dn_t.gemv_indexed_dense(&iota, &act, true).map_err(fe)?; // [T*K, H] F16
-            return kern::down_bias_weighted_sum(&dn, &moe.down_bias, &idx_gpu, &w_gpu, t, k);
+            let guard = moe.zc.layer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(zc) = guard.as_ref() {
+                let (gu_t, dn_t, iota) = zc.stage(pool, &idx_gpu)?;
+                let x_f16 = kern::to(hn, DType::F16)?;
+                let x_rows = if t == 1 {
+                    kern::gather_u16(&x_f16, &self.rep_ids_1)?
+                } else {
+                    let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
+                    let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
+                    kern::gather_u16(&x_f16, &rep_t)?
+                };
+                let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, true).map_err(fe)?;
+                let act = kern::bias_swiglu_oai(
+                    &gu,
+                    &moe.gate_up_bias,
+                    &idx_gpu,
+                    Activation::SWIGLU_OAI_ALPHA,
+                    self.config.swiglu_limit,
+                )?;
+                let dn = dn_t.gemv_indexed_dense(&iota, &act, true).map_err(fe)?;
+                return kern::down_bias_weighted_sum(&dn, &moe.down_bias, &idx_gpu, &w_gpu, t, k);
+            }
         }
 
         // Групповой префилл на GPU (без D2H-копий весов/активаций!):

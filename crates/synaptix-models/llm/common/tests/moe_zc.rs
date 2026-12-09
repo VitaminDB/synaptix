@@ -373,3 +373,61 @@ fn zc_split_grouped_gemm_matches() {
         }
     }
 }
+
+#[test]
+fn zc_pool_reclaimable_frees_vram_and_keeps_seed() {
+    if !setup() {
+        eprintln!("CUDA нет — пропуск");
+        return;
+    }
+    let dev = Device::Cuda(0);
+    let dtype = DType::MXFP8;
+    let gu = Stack::build(dtype, 2 * I, H, 11);
+    let dn = Stack::build(dtype, H, I, 12);
+    let blobs: Vec<ExpertBlobs> = (0..E)
+        .map(|e| {
+            let (g, gs) = gu.addr(e);
+            let (d, ds) = dn.addr(e);
+            ExpertBlobs { gu: g, gu_s: gs, dn: d, dn_s: ds }
+        })
+        .collect();
+    let pool = ZcPool::new(dev);
+    pool.set_min_slots(16);
+    pool.set_slots_per_layer(64);
+    pool.set_reset_slots_on_reclaim(true);
+    let slot_a = pool.register_slot();
+    let slot_b = pool.register_slot();
+    let mut seed = vec![0.0f32; E];
+    seed[3] = 42.0;
+    seed[7] = 19.0;
+    {
+        let mut ga = slot_a.layer.lock().unwrap();
+        let la = ZcLayer::build_from_blobs(&blobs, dtype, (2 * I, H), (H, I), &pool, Some(&seed))
+            .unwrap()
+            .unwrap();
+        slot_a.store_layer(&mut ga, la);
+        let mut gb = slot_b.layer.lock().unwrap();
+        let lb = ZcLayer::build_from_blobs(&blobs, dtype, (2 * I, H), (H, I), &pool, Some(&seed))
+            .unwrap()
+            .unwrap();
+        slot_b.store_layer(&mut gb, lb);
+    }
+    let held = pool.held_bytes();
+    assert!(held > 0);
+    assert!(synaptix_core::memory::reclaim::reclaimable(dev) >= held);
+    {
+        let _locked = slot_b.layer.lock().unwrap();
+        let freed = synaptix_core::memory::reclaim::reclaim(dev, slot_a.held_bytes());
+        assert!(freed >= slot_a.held_bytes());
+        assert_eq!(slot_a.held_bytes(), 0);
+        assert!(slot_b.held_bytes() > 0);
+        assert_eq!(pool.slots_per_layer(), 0);
+        let kept = slot_a.seed.lock().unwrap().clone();
+        assert_eq!(kept.len(), E);
+        assert_eq!(kept[3], 42.0);
+        assert_eq!(kept[7], 19.0);
+    }
+    let rest = synaptix_core::memory::reclaim::reclaim(dev, usize::MAX);
+    assert!(rest > 0);
+    assert_eq!(pool.held_bytes(), 0);
+}

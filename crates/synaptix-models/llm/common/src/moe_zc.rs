@@ -107,23 +107,169 @@ impl ExpertBlobs {
 /// пока поколение то же.
 pub static ZC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+pub struct ZcSlot {
+    pub layer: Mutex<Option<ZcLayer>>,
+    pub seed: Mutex<Vec<f32>>,
+    pub retry: std::sync::atomic::AtomicUsize,
+    held_bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl ZcSlot {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            layer: Mutex::new(None),
+            seed: Mutex::new(Vec::new()),
+            retry: std::sync::atomic::AtomicUsize::new(0),
+            held_bytes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn store_layer(&self, guard: &mut Option<ZcLayer>, built: ZcLayer) {
+        self.held_bytes.store(built.device_bytes(), std::sync::atomic::Ordering::Relaxed);
+        *guard = Some(built);
+        ZC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn release(&self) -> usize {
+        let Ok(mut g) = self.layer.lock() else { return 0 };
+        let taken = g.take();
+        let freed = if let Some(l) = &taken {
+            let bytes = self.held_bytes.swap(0, std::sync::atomic::Ordering::Relaxed);
+            ZC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut seed) = self.seed.lock() {
+                *seed = l.counts().to_vec();
+            }
+            bytes
+        } else {
+            0
+        };
+        self.retry.store(0, std::sync::atomic::Ordering::Relaxed);
+        drop(g);
+        drop(taken);
+        freed
+    }
+
+    pub fn try_release(&self) -> usize {
+        let Ok(mut g) = self.layer.try_lock() else { return 0 };
+        let taken = g.take();
+        let freed = if let Some(l) = &taken {
+            let bytes = self.held_bytes.swap(0, std::sync::atomic::Ordering::Relaxed);
+            ZC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut seed) = self.seed.try_lock() {
+                *seed = l.counts().to_vec();
+            }
+            bytes
+        } else {
+            0
+        };
+        self.retry.store(0, std::sync::atomic::Ordering::Relaxed);
+        drop(g);
+        drop(taken);
+        freed
+    }
+}
+
 pub struct ZcPool {
     pub device: Device,
     slots_per_layer: std::sync::atomic::AtomicUsize,
     min_slots: std::sync::atomic::AtomicUsize,
+    reset_slots_on_reclaim: std::sync::atomic::AtomicBool,
     iota: Mutex<Vec<Option<Tensor>>>,
     prefill_staging: Mutex<Option<Tensor>>,
+    slots: Mutex<Vec<std::sync::Weak<ZcSlot>>>,
 }
 
 impl ZcPool {
     pub fn new(device: Device) -> Arc<Self> {
-        Arc::new(Self {
+        let me = Arc::new(Self {
             device,
             slots_per_layer: Default::default(),
             min_slots: 64.into(),
+            reset_slots_on_reclaim: std::sync::atomic::AtomicBool::new(false),
             iota: Mutex::new(Vec::new()),
             prefill_staging: Mutex::new(None),
-        })
+            slots: Mutex::new(Vec::new()),
+        });
+        if device.is_cuda() {
+            let dyn_ref: Arc<dyn synaptix_core::memory::reclaim::Reclaimable> = me.clone();
+            synaptix_core::memory::reclaim::register(&dyn_ref);
+        }
+        me
+    }
+
+    pub fn set_reset_slots_on_reclaim(&self, v: bool) {
+        self.reset_slots_on_reclaim.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn register_slot(&self) -> Arc<ZcSlot> {
+        let slot = ZcSlot::new();
+        if let Ok(mut g) = self.slots.lock() {
+            g.retain(|w| w.strong_count() > 0);
+            g.push(Arc::downgrade(&slot));
+        }
+        slot
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        let slots_bytes: usize = match self.slots.try_lock() {
+            Ok(g) => g.iter().filter_map(|w| w.upgrade()).map(|s| s.held_bytes()).sum(),
+            Err(_) => 0,
+        };
+        let staging_bytes = match self.prefill_staging.try_lock() {
+            Ok(g) => g.as_ref().map(|t| t.numel()).unwrap_or(0),
+            Err(_) => 0,
+        };
+        slots_bytes + staging_bytes
+    }
+
+    pub fn release_all(&self) -> usize {
+        let live: Vec<Arc<ZcSlot>> = match self.slots.lock() {
+            Ok(mut g) => {
+                g.retain(|w| w.strong_count() > 0);
+                g.iter().filter_map(|w| w.upgrade()).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        let mut freed = 0usize;
+        for s in live {
+            freed += s.release();
+        }
+        if let Ok(mut st) = self.prefill_staging.lock() {
+            if let Some(t) = st.take() {
+                freed += t.numel();
+            }
+        }
+        if self.reset_slots_on_reclaim.load(std::sync::atomic::Ordering::Relaxed) {
+            self.set_slots_per_layer(0);
+        }
+        freed
+    }
+
+    pub fn try_release_all(&self) -> usize {
+        let live: Vec<Arc<ZcSlot>> = match self.slots.try_lock() {
+            Ok(mut g) => {
+                g.retain(|w| w.strong_count() > 0);
+                g.iter().filter_map(|w| w.upgrade()).collect()
+            }
+            Err(_) => return 0,
+        };
+        let mut freed = 0usize;
+        for s in live {
+            freed += s.try_release();
+        }
+        if let Ok(mut st) = self.prefill_staging.try_lock() {
+            if let Some(t) = st.take() {
+                freed += t.numel();
+            }
+        }
+        if freed > 0 && self.reset_slots_on_reclaim.load(std::sync::atomic::Ordering::Relaxed) {
+            self.set_slots_per_layer(0);
+        }
+        freed
     }
 
     pub fn prefill_staging(&self, bytes: usize) -> Result<Tensor, ModelError> {
@@ -183,6 +329,22 @@ impl ZcPool {
         let t = Tensor::from_vec::<_, u32>((0..pairs as u32).collect(), vec![pairs], self.device).map_err(zerr)?;
         g[pairs] = Some(t.clone());
         Ok(t)
+    }
+}
+
+impl synaptix_core::memory::reclaim::Reclaimable for ZcPool {
+    fn reclaim(&self, device: Device, want: usize) -> usize {
+        if want == 0 || device != self.device || synaptix_core::device::cuda::graph_capturing() {
+            return 0;
+        }
+        self.try_release_all()
+    }
+
+    fn reclaimable_bytes(&self, device: Device) -> usize {
+        if device != self.device {
+            return 0;
+        }
+        self.held_bytes()
     }
 }
 
@@ -671,6 +833,13 @@ impl ZcLayer {
 
     pub fn slots(&self) -> usize {
         self.n_slots
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        let tables = self.experts * (8 * 4 + if self.host_s.is_some() { 8 * 2 } else { 0 })
+            + self.n_slots * 5
+            + 20;
+        self._slots.numel() + tables
     }
 
     pub fn host_blobs(&self) -> &[ExpertBlobs] {

@@ -10,7 +10,7 @@ use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
 use synaptix_llm_common::kv_head::{KvHeadBundle, TensorBlob};
 use synaptix_llm_common::moe::ExpertSource;
-use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool};
+use synaptix_llm_common::moe_zc::{ZcLayer, ZcPool, ZcSlot};
 use synaptix_llm_common::{ModelError, QLinear};
 use synaptix_ops::norm::rms_norm;
 
@@ -436,7 +436,7 @@ struct MoeBlock {
     alpha_dn_dev: Tensor,   // [512] F32
     expert_limit: f32,
     shared: DenseMlp,
-    zc: Mutex<Option<ZcLayer>>,
+    zc: Arc<ZcSlot>,
     counts: Mutex<Vec<f32>>,
 }
 
@@ -599,7 +599,7 @@ impl Ling32Model {
                     alpha_dn_dev,
                     expert_limit: cfg.expert_swiglu_limit(l),
                     shared,
-                    zc: Mutex::new(None),
+                    zc: zc_pool.as_ref().map(|p| p.register_slot()).unwrap_or_else(ZcSlot::new),
                     counts: Mutex::new(vec![0.0f32; t.num_experts]),
                 })
             } else {
@@ -636,7 +636,7 @@ impl Ling32Model {
         self.layers
             .iter()
             .filter(|l| match &l.mlp {
-                MlpBlock::Moe(m) => m.zc.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                MlpBlock::Moe(m) => m.zc.layer.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
                 MlpBlock::Dense(_) => false,
             })
             .count()
@@ -652,7 +652,7 @@ impl Ling32Model {
 
     fn ensure_zc(&self, moe: &MoeBlock) -> R<bool> {
         let Some(pool) = &self.zc_pool else { return Ok(false) };
-        let mut guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = moe.zc.layer.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
             return Ok(true);
         }
@@ -677,9 +677,13 @@ impl Ling32Model {
             pool,
             seed,
         )?;
-        let ok = built.is_some();
-        *guard = built;
-        Ok(ok)
+        match built {
+            Some(l) => {
+                moe.zc.store_layer(&mut guard, l);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn graph_stamp(&self) -> u64 {
@@ -982,21 +986,22 @@ impl Ling32Model {
 
         if !cal && t <= 4 && self.ensure_zc(moe)? {
             let pool = self.zc_pool.as_ref().unwrap();
-            let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
-            let zc = guard.as_ref().unwrap();
-            let (gu_t, dn_t, iota) = zc.stage(pool, &idx_gpu)?;
-            let gu = if t == 1 {
-                gu_t.gemv_indexed_dense(&iota, hn, false).map_err(fe)?
-            } else {
-                let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
-                let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
-                let x_rows = kern::gather_u16(hn, &rep_t)?;
-                gu_t.gemv_indexed_dense(&iota, &x_rows, true).map_err(fe)?
-            };
-            let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&idx_gpu), moe.expert_limit)?;
-            let dn = dn_t.gemv_indexed_dense(&iota, &act, true).map_err(fe)?;
-            let routed = kern::weighted_sum_alpha(&dn, &moe.alpha_dn_dev, &idx_gpu, &w_gpu, t, k)?;
-            return routed.add(&shared_out).map_err(fe);
+            let guard = moe.zc.layer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(zc) = guard.as_ref() {
+                let (gu_t, dn_t, iota) = zc.stage(pool, &idx_gpu)?;
+                let gu = if t == 1 {
+                    gu_t.gemv_indexed_dense(&iota, hn, false).map_err(fe)?
+                } else {
+                    let rep_ids: Vec<u32> = (0..t as u32).flat_map(|i| std::iter::repeat_n(i, k)).collect();
+                    let rep_t = Tensor::from_slice(&rep_ids, &[t * k], self.device).map_err(fe)?;
+                    let x_rows = kern::gather_u16(hn, &rep_t)?;
+                    gu_t.gemv_indexed_dense(&iota, &x_rows, true).map_err(fe)?
+                };
+                let act = kern::swiglu_alpha_limit(&gu, Some(&moe.alpha_gu_dev), Some(&idx_gpu), moe.expert_limit)?;
+                let dn = dn_t.gemv_indexed_dense(&iota, &act, true).map_err(fe)?;
+                let routed = kern::weighted_sum_alpha(&dn, &moe.alpha_dn_dev, &idx_gpu, &w_gpu, t, k)?;
+                return routed.add(&shared_out).map_err(fe);
+            }
         }
 
         let idx_host: Vec<u32> = idx_gpu.to_vec1::<u32>().map_err(fe)?;
@@ -1015,7 +1020,7 @@ impl Ling32Model {
 
         if self.ensure_zc(moe)? {
             let pool = self.zc_pool.as_ref().unwrap();
-            let guard = moe.zc.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = moe.zc.layer.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(zc) = guard.as_ref() {
                 self.forward_moe_zc_pipelined(moe, zc, pool, hn, &idx_host, &w_host, &acc, cal)?;
                 drop(guard);
