@@ -2238,10 +2238,6 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("snake не поддержан этим backend"))
     }
 
-    /// nearest-2x upsample: `input[B,C,H,W]` (contiguous) → `out[B,C,2H,2W]`.
-    /// `out[b,c,ho,wo] = input[b,c,ho/2,wo/2]`. Один launch (заменяет медленный
-    /// cat-based upsample). `B/C/H/W` из `input` layout; `out` аллоцирует caller.
-    /// Default `Unsupported`.
     fn upsample_nearest2x(
         &self,
         _input: (&Storage, &Layout),
@@ -2249,6 +2245,29 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("upsample_nearest2x не поддержан этим backend"))
+    }
+
+    fn upsample_nearest2d(
+        &self,
+        _input: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _stride: (usize, usize),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("upsample_nearest2d не поддержан этим backend"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pixel_shuffle_crop_bias(
+        &self,
+        _input: (&Storage, &Layout),
+        _bias: Option<(&Storage, &Layout)>,
+        _out: (&mut Storage, &Layout),
+        _stride: (usize, usize),
+        _pad: (usize, usize),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("pixel_shuffle_crop_bias не поддержан этим backend"))
     }
 
     fn reduce(

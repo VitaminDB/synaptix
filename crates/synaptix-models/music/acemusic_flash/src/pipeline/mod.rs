@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use synaptix_core::{device::Device, dtype::DType, tensor::Tensor};
@@ -69,11 +70,19 @@ pub struct FlashOutput {
     pub decode_seconds: f64,
 }
 
+struct LoadedModules {
+    lm: LoopedLm,
+    lm_depth: Option<usize>,
+    dit: FlashDit,
+    decoder: FlashAudioDecoder,
+}
+
 pub struct AceMusicFlash {
     bundle: PathBuf,
     device: Device,
     config: FlashConfig,
     compute_dtype: DType,
+    loaded: Mutex<Option<LoadedModules>>,
 }
 
 impl AceMusicFlash {
@@ -101,6 +110,7 @@ impl AceMusicFlash {
             device,
             config,
             compute_dtype,
+            loaded: Mutex::new(None),
         })
     }
 
@@ -108,57 +118,85 @@ impl AceMusicFlash {
         &self.config
     }
 
+    fn load_lm(&self, depth_override: Option<usize>) -> R<LoopedLm> {
+        let lm_tok = read_file(&self.bundle, "lm/tokenizer.json")?;
+        let lm_comp = Comp::open(&self.bundle, "lm", self.device)?;
+        let loop_comp = Comp::open(&self.bundle, "loop", self.device)?;
+        let drafter_comp = self
+            .config
+            .drafter
+            .as_ref()
+            .and_then(|_| Comp::open(&self.bundle, "drafter", self.device).ok())
+            .filter(|c| c.has("fc.weight"));
+        let drafter_arg = drafter_comp
+            .as_ref()
+            .zip(self.config.drafter.as_ref());
+        LoopedLm::load(
+            &lm_comp,
+            &loop_comp,
+            drafter_arg,
+            &self.config.lm,
+            &self.config.loop_cfg,
+            &lm_tok,
+            depth_override,
+            self.compute_dtype,
+        )
+    }
+
     pub fn generate(
         &self,
         req: &FlashRequest,
         on_progress: &mut dyn FnMut(&str, usize, usize) -> bool,
     ) -> R<FlashOutput> {
-        let t0 = Instant::now();
-        let lm_out = {
-            let lm_tok = read_file(&self.bundle, "lm/tokenizer.json")?;
-            let lm_comp = Comp::open(&self.bundle, "lm", self.device)?;
-            let loop_comp = Comp::open(&self.bundle, "loop", self.device)?;
-            let drafter_comp = self
-                .config
-                .drafter
-                .as_ref()
-                .and_then(|_| Comp::open(&self.bundle, "drafter", self.device).ok())
-                .filter(|c| c.has("fc.weight"));
-            let drafter_arg = drafter_comp
-                .as_ref()
-                .zip(self.config.drafter.as_ref());
-            let mut lm = LoopedLm::load(
-                &lm_comp,
-                &loop_comp,
-                drafter_arg,
-                &self.config.lm,
-                &self.config.loop_cfg,
-                &lm_tok,
-                req.loop_depth,
-                self.compute_dtype,
-            )?;
-            let lm_req = LmRequest {
-                caption: req.caption.clone(),
-                lyrics: req.lyrics.clone(),
-                duration: req.duration,
-                max_duration: req.max_duration,
-                bpm: req.bpm,
-                keyscale: req.keyscale.clone(),
-                timesignature: req.timesignature.clone(),
-                use_abc: req.use_abc,
-                seed: req.seed,
-                sampling: req.sampling.clone(),
+        let mut guard = self
+            .loaded
+            .lock()
+            .map_err(|_| FlashError::Load("pipeline lock poisoned".into()))?;
+        if guard.is_none() {
+            let lm = self.load_lm(req.loop_depth)?;
+            let dit_tok = read_file(&self.bundle, "dit/tokenizer/tokenizer.json")?;
+            let dit_comp = Comp::open(&self.bundle, "dit", self.device)?;
+            let dit = FlashDit::load(&dit_comp, &self.config.dit, &dit_tok, self.compute_dtype)?;
+            let dec_dtype = if self.device.is_cuda() {
+                DType::F16
+            } else {
+                DType::F32
             };
-            lm.generate(&lm_req, on_progress)?
+            let dec_comp = Comp::open(&self.bundle, "decoder", self.device)?;
+            let decoder = FlashAudioDecoder::load(&dec_comp, &self.config.decoder, dec_dtype)?;
+            *guard = Some(LoadedModules {
+                lm,
+                lm_depth: req.loop_depth,
+                dit,
+                decoder,
+            });
+        }
+        let mods = guard.as_mut().unwrap();
+        if mods.lm_depth != req.loop_depth {
+            mods.lm = self.load_lm(req.loop_depth)?;
+            mods.lm_depth = req.loop_depth;
+        }
+
+        let t0 = Instant::now();
+        let lm_req = LmRequest {
+            caption: req.caption.clone(),
+            lyrics: req.lyrics.clone(),
+            duration: req.duration,
+            max_duration: req.max_duration,
+            bpm: req.bpm,
+            keyscale: req.keyscale.clone(),
+            timesignature: req.timesignature.clone(),
+            use_abc: req.use_abc,
+            seed: req.seed,
+            sampling: req.sampling.clone(),
         };
+        let lm_out = mods.lm.generate(&lm_req, on_progress)?;
         let lm_seconds = t0.elapsed().as_secs_f64();
 
         let total_frames = lm_out.music_tokens.len();
         let t1 = Instant::now();
         let windows_latents: Vec<(usize, usize, usize, Tensor)> = {
-            let dit_tok = read_file(&self.bundle, "dit/tokenizer/tokenizer.json")?;
-            let dit_comp = Comp::open(&self.bundle, "dit", self.device)?;
-            let mut dit = FlashDit::load(&dit_comp, &self.config.dit, &dit_tok, self.compute_dtype)?;
+            let dit = &mut mods.dit;
             let encoded = dit.encode_condition(&lm_out.condition)?;
             if req.full_context || total_frames <= WINDOW_FRAMES {
                 let lat = dit.generate_window(
@@ -221,13 +259,7 @@ impl AceMusicFlash {
         let dit_seconds = t1.elapsed().as_secs_f64();
 
         let t2 = Instant::now();
-        let dec_dtype = if self.device.is_cuda() {
-            DType::F16
-        } else {
-            DType::F32
-        };
-        let dec_comp = Comp::open(&self.bundle, "decoder", self.device)?;
-        let decoder = FlashAudioDecoder::load(&dec_comp, &self.config.decoder, dec_dtype)?;
+        let decoder = &mods.decoder;
 
         let mut committed: Vec<[f32; 2]> = Vec::with_capacity(total_frames * SAMPLES_PER_FRAME);
         let mut pending: Vec<[f32; 2]> = Vec::new();

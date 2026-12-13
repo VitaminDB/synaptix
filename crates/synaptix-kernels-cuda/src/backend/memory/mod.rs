@@ -853,6 +853,119 @@ impl CudaBackend {
         )
     }
 
+    pub(super) fn upsample_nearest2d_impl(
+        &self,
+        input: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        stride: (usize, usize),
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (in_st, in_lo) = input;
+        let (out_st, _out_lo) = out;
+        let dtype = in_lo.dtype();
+        if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(SynaptixError::Unsupported("cuda upsample2d: dtype"));
+        }
+        if in_lo.dims().len() != 4 || !in_lo.is_contiguous() {
+            return Err(SynaptixError::Unsupported("cuda upsample2d: layout"));
+        }
+        let d = in_lo.dims();
+        let (b, c, h, w) = (d[0], d[1], d[2], d[3]);
+        let in_buf = in_st
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("cuda upsample2d: in non-cuda"))?;
+        let ctx = in_buf.device().clone();
+        let ord = in_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let kernels = crate::ops::conv::layout::upsample::Upsample2xKernels::for_context(&ctx)?;
+        let in_slice = in_buf.slice();
+        let in_off = in_lo.byte_offset();
+        let out_buf = out_st
+            .as_cuda_mut()
+            .ok_or(SynaptixError::Unsupported("cuda upsample2d: out non-cuda"))?;
+        crate::ops::conv::layout::upsample::run_upsample2d_u8(
+            &kernels,
+            &stream,
+            in_slice,
+            in_off,
+            out_buf.slice_mut(),
+            0,
+            b as u32,
+            c as u32,
+            h as u32,
+            w as u32,
+            stride.0 as u32,
+            stride.1 as u32,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pixel_shuffle_crop_bias_impl(
+        &self,
+        input: (&Storage, &Layout),
+        bias: Option<(&Storage, &Layout)>,
+        out: (&mut Storage, &Layout),
+        stride: (usize, usize),
+        pad: (usize, usize),
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (in_st, in_lo) = input;
+        let (out_st, out_lo) = out;
+        let dtype = in_lo.dtype();
+        if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(SynaptixError::Unsupported("cuda pixel_shuffle: dtype"));
+        }
+        if in_lo.dims().len() != 4 || !in_lo.is_contiguous() {
+            return Err(SynaptixError::Unsupported("cuda pixel_shuffle: layout"));
+        }
+        let d = in_lo.dims();
+        let od = out_lo.dims();
+        let (b, h_q, w_q) = (d[0], d[2], d[3]);
+        let (c_out, out_h, out_w) = (od[1], od[2], od[3]);
+        let in_buf = in_st
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("cuda pixel_shuffle: in non-cuda"))?;
+        let ctx = in_buf.device().clone();
+        let ord = in_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let kernels = crate::ops::conv::layout::upsample::Upsample2xKernels::for_context(&ctx)?;
+        let in_slice = in_buf.slice();
+        let in_off = in_lo.byte_offset();
+        let bias_arg = match bias {
+            Some((b_st, b_lo)) => {
+                let b_buf = b_st
+                    .as_cuda()
+                    .ok_or(SynaptixError::Unsupported("cuda pixel_shuffle: bias non-cuda"))?;
+                Some((b_buf.slice(), b_lo.byte_offset()))
+            }
+            None => None,
+        };
+        let out_buf = out_st
+            .as_cuda_mut()
+            .ok_or(SynaptixError::Unsupported("cuda pixel_shuffle: out non-cuda"))?;
+        crate::ops::conv::layout::upsample::run_pixel_shuffle_crop_bias_u8(
+            &kernels,
+            &stream,
+            in_slice,
+            in_off,
+            bias_arg,
+            out_buf.slice_mut(),
+            0,
+            b as u32,
+            c_out as u32,
+            stride.0 as u32,
+            stride.1 as u32,
+            h_q as u32,
+            w_q as u32,
+            pad.0 as u32,
+            pad.1 as u32,
+            out_h as u32,
+            out_w as u32,
+            dtype,
+        )
+    }
+
     pub(super) fn reduce_impl(
         &self,
         op: ReduceOp,

@@ -206,19 +206,19 @@ impl Qwen35Layer {
         hidden: &Tensor,
         rope: &RopeTable,
         cache: &mut LayerCache,
-    ) -> R<(Tensor, Option<Vec<GdnState>>)> {
+        snaps: Option<&mut [GdnState]>,
+    ) -> R<Tensor> {
         let norm = self.input_layernorm.forward(hidden)?;
-        let (mixed, snaps) = match (&self.mixer, cache) {
-            (Mixer::Full(a), LayerCache::Full(kv)) => (a.forward_cached(&norm, rope, kv)?, None),
+        let mixed = match (&self.mixer, cache) {
+            (Mixer::Full(a), LayerCache::Full(kv)) => a.forward_cached(&norm, rope, kv)?,
             (Mixer::Linear(g), LayerCache::Linear(st)) => {
-                let (m, s) = g.forward_verify_steps(&norm, st)?;
-                (m, Some(s))
+                g.forward_verify_steps(&norm, st, snaps.unwrap())?
             }
             _ => unreachable!(),
         };
         let residual = hidden.add(&mixed)?;
         let post = self.post_attention_layernorm.forward(&residual)?;
-        Ok((residual.add(&self.mlp.forward(&post)?)?, snaps))
+        Ok(residual.add(&self.mlp.forward(&post)?)?)
     }
 
     pub fn forward_full(

@@ -143,10 +143,8 @@ impl DecoderBlock {
     }
 
     fn upsample_nearest_2d(x: &Tensor, stride: (usize, usize)) -> R<Tensor> {
-        if stride == (2, 2) {
-            if let Ok(y) = x.upsample_nearest2x() {
-                return Ok(y);
-            }
+        if let Ok(y) = x.upsample_nearest2d(stride) {
+            return Ok(y);
         }
         let (st, sf) = stride;
         let mut out = x.clone();
@@ -363,9 +361,10 @@ impl FlashAudioDecoder {
         let z = self.pre_split.forward(&z)?;
         let z_left = z.narrow(1, 0, 8 * self.c0)?.contiguous()?;
         let z_right = z.narrow(1, 8 * self.c0, 8 * self.c0)?.contiguous()?;
-
-        let spec_l = self.run_branch(&z_left)?;
-        let spec_r = self.run_branch(&z_right)?;
+        let z_stereo = Tensor::cat(&[&z_left, &z_right], 0)?;
+        let spec_stereo = self.run_branch(&z_stereo)?;
+        let spec_l = spec_stereo.narrow(0, 0, 1)?.contiguous()?;
+        let spec_r = spec_stereo.narrow(0, 1, 1)?.contiguous()?;
         let orig_len = frames * self.samples_per_latent;
         let wav_l = self.spec_to_wav(&spec_l, orig_len)?;
         let wav_r = self.spec_to_wav(&spec_r, orig_len)?;

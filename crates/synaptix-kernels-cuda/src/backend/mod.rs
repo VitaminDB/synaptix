@@ -1615,6 +1615,26 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.upsample_nearest2x_impl(input, out, _stream)
     }
+    fn upsample_nearest2d(
+        &self,
+        input: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        stride: (usize, usize),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.upsample_nearest2d_impl(input, out, stride, _stream)
+    }
+    fn pixel_shuffle_crop_bias(
+        &self,
+        input: (&Storage, &Layout),
+        bias: Option<(&Storage, &Layout)>,
+        out: (&mut Storage, &Layout),
+        stride: (usize, usize),
+        pad: (usize, usize),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.pixel_shuffle_crop_bias_impl(input, bias, out, stride, pad, _stream)
+    }
     fn reduce(
         &self,
         op: ReduceOp,

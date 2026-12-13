@@ -101,6 +101,9 @@ pub fn conv_transpose2d_packed(
         (k_sub_h - 1, k_sub_w - 1),
         (1, 1),
     )?;
+    if let Ok(fast) = y.pixel_shuffle_crop_bias(bias, (sh, sw), (ph, pw), (out_h, out_w)) {
+        return Ok(fast);
+    }
     let h_q = y.dims()[2];
     let w_q = y.dims()[3];
     let mut out = if sh == 1 && sw == 1 {

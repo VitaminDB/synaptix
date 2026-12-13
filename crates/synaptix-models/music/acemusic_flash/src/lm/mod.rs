@@ -318,8 +318,9 @@ impl LoopedLm {
         tokens: &[u32],
         start_pos: usize,
         caches: &mut [LayerCache],
+        step_snaps: &mut [Option<Vec<GdnState>>],
         tap_layers: &[usize],
-    ) -> R<(Tensor, Tensor, Vec<Option<Vec<GdnState>>>)> {
+    ) -> R<(Tensor, Tensor)> {
         let len = tokens.len();
         self.rope.ensure_len(start_pos + len)?;
         self.loop_boundary.ensure_len(start_pos + len)?;
@@ -328,7 +329,6 @@ impl LoopedLm {
         let mut hidden = self.embed_tokens.index_select(0, &idx)?.unsqueeze(0)?;
 
         let mut captured: Vec<Option<Tensor>> = vec![None; tap_layers.len()];
-        let mut step_snaps: Vec<Option<Vec<GdnState>>> = Vec::with_capacity(caches.len());
         let mut maybe_capture = |lidx: usize, h: &Tensor| {
             for (slot, &want) in tap_layers.iter().enumerate() {
                 if want == lidx {
@@ -339,10 +339,12 @@ impl LoopedLm {
 
         let mut logical_idx = 0usize;
         for phys in 0..self.prelude_len {
-            let (h, s) =
-                self.layers[phys].forward_verify(&hidden, &self.rope, &mut caches[logical_idx])?;
-            hidden = h;
-            step_snaps.push(s);
+            hidden = self.layers[phys].forward_verify(
+                &hidden,
+                &self.rope,
+                &mut caches[logical_idx],
+                step_snaps[logical_idx].as_deref_mut(),
+            )?;
             maybe_capture(logical_idx, &hidden);
             logical_idx += 1;
         }
@@ -354,19 +356,23 @@ impl LoopedLm {
                 self.loop_boundary.inject_next(&hidden, &write)?
             };
             for phys in self.prelude_len..self.prelude_len + self.core_len {
-                let (h, s) = self.layers[phys]
-                    .forward_verify(&hidden, &self.rope, &mut caches[logical_idx])?;
-                hidden = h;
-                step_snaps.push(s);
+                hidden = self.layers[phys].forward_verify(
+                    &hidden,
+                    &self.rope,
+                    &mut caches[logical_idx],
+                    step_snaps[logical_idx].as_deref_mut(),
+                )?;
                 maybe_capture(logical_idx, &hidden);
                 logical_idx += 1;
             }
         }
         for phys in self.prelude_len + self.core_len..self.layers.len() {
-            let (h, s) =
-                self.layers[phys].forward_verify(&hidden, &self.rope, &mut caches[logical_idx])?;
-            hidden = h;
-            step_snaps.push(s);
+            hidden = self.layers[phys].forward_verify(
+                &hidden,
+                &self.rope,
+                &mut caches[logical_idx],
+                step_snaps[logical_idx].as_deref_mut(),
+            )?;
             maybe_capture(logical_idx, &hidden);
             logical_idx += 1;
         }
@@ -378,7 +384,7 @@ impl LoopedLm {
         let refs: Vec<&Tensor> = parts.iter().collect();
         let tap_cat = Tensor::cat(&refs, 2)?;
         let normed = self.norm.forward(&hidden)?;
-        Ok((normed, tap_cat, step_snaps))
+        Ok((normed, tap_cat))
     }
 
     pub fn forward_tokens(
@@ -554,6 +560,25 @@ impl LoopedLm {
         let taps_order = drafter.taps().to_vec();
         let block_size = drafter.block_size();
         let mut caches = self.new_caches((prefix_ids.len() + limit + block_size + 2).max(4096))?;
+        let mut step_snaps: Vec<Option<Vec<GdnState>>> = Vec::with_capacity(caches.len());
+        for c in &caches {
+            match c {
+                LayerCache::Linear(g) => {
+                    let mut v = Vec::with_capacity(block_size);
+                    for _ in 0..block_size {
+                        v.push(g.snapshot()?);
+                    }
+                    step_snaps.push(Some(v));
+                }
+                LayerCache::Full(_) => step_snaps.push(None),
+            }
+        }
+        let full_valid_rows = Tensor::from_vec(
+            vec![(MUSIC_TOKEN_VOCAB + 1) as u32; block_size + 1],
+            vec![block_size + 1],
+            self.device,
+        )?;
+        let cand_k = (cfg.top_k.max(256)).min(MUSIC_TOKEN_VOCAB + 1);
 
         let (prefill_h, prefill_taps) =
             self.forward_tokens_inner(prefix_ids, 0, &mut caches, Some(&taps_order), false)?;
@@ -623,29 +648,43 @@ impl LoopedLm {
             verify_ids.push(anchor_id);
             verify_ids.extend_from_slice(&draft_ids);
 
-            let (verify_h, taps_t, step_snaps) = self.forward_verify_with_taps(
+            let (verify_h, taps_t) = self.forward_verify_with_taps(
                 &verify_ids,
                 pos,
                 &mut caches,
+                &mut step_snaps,
                 &taps_order,
             )?;
             let verify_h2 = verify_h.squeeze(0)?.contiguous()?;
             let target_logits = verify_h2.linear(&self.music_head)?.to_dtype(DType::F32)?;
             let n_rows = verify_ids.len();
-            let valid_rows =
-                Tensor::from_vec(vec![(MUSIC_TOKEN_VOCAB + 1) as u32; n_rows], vec![n_rows], self.device)?;
-            let cand_k = (cfg.top_k.max(256)).min(MUSIC_TOKEN_VOCAB + 1);
+            let valid_rows = if n_rows == block_size + 1 {
+                full_valid_rows.clone()
+            } else {
+                full_valid_rows.narrow(0, 0, n_rows)?.contiguous()?
+            };
             let top_idx_all = target_logits.topk_wide(&valid_rows, cand_k)?;
+            let mut val_rows: Vec<Tensor> = Vec::with_capacity(n_rows);
+            for r in 0..n_rows {
+                let idx_1d = top_idx_all.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+                let row_1d = target_logits.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+                val_rows.push(row_1d.index_select(0, &idx_1d)?.unsqueeze(0)?);
+            }
+            let val_refs: Vec<&Tensor> = val_rows.iter().collect();
+            let top_val_all = Tensor::cat(&val_refs, 0)?;
+            let all_idx_v: Vec<u32> = top_idx_all.flatten_all()?.to_vec1()?;
+            let all_val_v: Vec<f32> = top_val_all.flatten_all()?.to_vec1()?;
 
             let mut target_dists: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n_rows);
             let mut check_recent = recent.clone();
             for r in 0..n_rows {
-                let idx_1d = top_idx_all.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
-                let row_1d = target_logits.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
-                let val_1d = row_1d.index_select(0, &idx_1d)?;
-                let idx_v: Vec<u32> = idx_1d.to_vec1()?;
-                let val_v: Vec<f32> = val_1d.to_vec1()?;
-                let dist = truncated_distribution(&idx_v, &val_v, &check_recent, cfg);
+                let off = r * cand_k;
+                let dist = truncated_distribution(
+                    &all_idx_v[off..off + cand_k],
+                    &all_val_v[off..off + cand_k],
+                    &check_recent,
+                    cfg,
+                );
                 target_dists.push(dist);
                 if r < draft_k {
                     check_recent.push(draft_rows[r]);

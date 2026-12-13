@@ -36,6 +36,12 @@ impl GdnState {
         Ok(Self { conv_state: cs, ssm_state: ss })
     }
 
+    pub fn snapshot_into(&self, dst: &mut Self) -> R<()> {
+        dst.conv_state.copy_from(&self.conv_state)?;
+        dst.ssm_state.copy_from(&self.ssm_state)?;
+        Ok(())
+    }
+
     pub fn restore(&mut self, snap: &Self) -> R<()> {
         self.conv_state.copy_from(&snap.conv_state)?;
         self.ssm_state.copy_from(&snap.ssm_state)?;
@@ -193,11 +199,11 @@ impl GatedDeltaNet {
         &self,
         h: &Tensor,
         state: &mut GdnState,
-    ) -> R<(Tensor, Vec<GdnState>)> {
+        snaps: &mut [GdnState],
+    ) -> R<Tensor> {
         let s = h.dims()[1];
         let all = self.in_proj_all.forward(h)?;
         let mut outs: Vec<Tensor> = Vec::with_capacity(s);
-        let mut snaps: Vec<GdnState> = Vec::with_capacity(s);
         for t in 0..s {
             let row = all.narrow(1, t, 1)?.squeeze(0)?;
             let qkv = row.narrow(1, 0, self.conv_dim)?;
@@ -224,11 +230,13 @@ impl GatedDeltaNet {
                 false,
             )?;
             outs.push(out);
-            snaps.push(state.snapshot()?);
+            if t + 1 < s {
+                state.snapshot_into(&mut snaps[t])?;
+            }
         }
         let refs: Vec<&Tensor> = outs.iter().collect();
         let cat = Tensor::cat(&refs, 0)?.reshape(vec![1, s, self.value_dim])?;
-        Ok((self.out_proj.forward(&cat)?, snaps))
+        self.out_proj.forward(&cat)
     }
 
     pub fn forward_full(&self, h: &Tensor) -> R<Tensor> {

@@ -2002,9 +2002,6 @@ impl Tensor {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
-    /// nearest-2x upsample через backend: `self[B,C,H,W]` → `[B,C,2H,2W]`,
-    /// `out[b,c,ho,wo]=self[b,c,ho/2,wo/2]`. `Unsupported` на CPU (caller падает
-    /// в cat-based reshape).
     pub fn upsample_nearest2x(&self) -> Result<Self> {
         if self.rank() != 4 {
             return Err(SynaptixError::Unsupported("upsample_nearest2x: rank != 4"));
@@ -2016,11 +2013,84 @@ impl Tensor {
             Layout::contiguous(Shape::new(vec![b, c, h * 2, w * 2]), self.dtype());
         let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
         let backend = registry::backend_for(self.device())?;
-        let mut storage = backend.alloc_zeros(out_bytes, self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
         let stream = Stream::default_for(self.device())?;
         backend.upsample_nearest2x(
             (&x.storage, &x.layout),
             (&mut storage, &out_layout),
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
+    pub fn upsample_nearest2d(&self, stride: (usize, usize)) -> Result<Self> {
+        if self.rank() != 4 {
+            return Err(SynaptixError::Unsupported("upsample_nearest2d: rank != 4"));
+        }
+        let (sh, sw) = (stride.0.max(1), stride.1.max(1));
+        if sh == 1 && sw == 1 {
+            return Ok(self.clone());
+        }
+        if sh == 2 && sw == 2 {
+            return self.upsample_nearest2x();
+        }
+        let d = self.dims();
+        let (b, c, h, w) = (d[0], d[1], d[2], d[3]);
+        let x = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let out_layout =
+            Layout::contiguous(Shape::new(vec![b, c, h * sh, w * sw]), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.upsample_nearest2d(
+            (&x.storage, &x.layout),
+            (&mut storage, &out_layout),
+            (sh, sw),
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
+    pub fn pixel_shuffle_crop_bias(
+        &self,
+        bias: Option<&Tensor>,
+        stride: (usize, usize),
+        pad: (usize, usize),
+        out_hw: (usize, usize),
+    ) -> Result<Self> {
+        if self.rank() != 4 {
+            return Err(SynaptixError::Unsupported("pixel_shuffle_crop_bias: rank != 4"));
+        }
+        let (sh, sw) = (stride.0.max(1), stride.1.max(1));
+        let d = self.dims();
+        let (b, c_packed) = (d[0], d[1]);
+        if c_packed % (sh * sw) != 0 {
+            return Err(SynaptixError::Unsupported("pixel_shuffle_crop_bias: c % (sh*sw) != 0"));
+        }
+        let c_out = c_packed / (sh * sw);
+        let x = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let bs = match bias {
+            Some(bt) => {
+                if bt.rank() != 1 || bt.dims()[0] != c_out || bt.dtype() != self.dtype() {
+                    return Err(SynaptixError::Unsupported("pixel_shuffle_crop_bias: bias"));
+                }
+                Some(if bt.is_contiguous() { bt.clone() } else { bt.contiguous()? })
+            }
+            None => None,
+        };
+        let out_layout =
+            Layout::contiguous(Shape::new(vec![b, c_out, out_hw.0, out_hw.1]), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.pixel_shuffle_crop_bias(
+            (&x.storage, &x.layout),
+            bs.as_ref().map(|t| (&*t.storage, &t.layout)),
+            (&mut storage, &out_layout),
+            (sh, sw),
+            pad,
             &stream,
         )?;
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
