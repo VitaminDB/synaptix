@@ -8,6 +8,11 @@ use crate::{
     R,
 };
 
+pub struct GdnSnapPool {
+    pub conv: Tensor,
+    pub ssm: Tensor,
+}
+
 pub struct GdnState {
     pub conv_state: Tensor,
     pub ssm_state: Tensor,
@@ -53,6 +58,30 @@ impl GdnState {
         let zs = Tensor::zeros(self.ssm_state.dims().to_vec(), self.ssm_state.dtype(), self.ssm_state.device())?;
         self.conv_state.copy_from(&zc)?;
         self.ssm_state.copy_from(&zs)?;
+        Ok(())
+    }
+
+    pub fn new_snap_pool(&self, max_snaps: usize) -> R<GdnSnapPool> {
+        let cd = self.conv_state.dims();
+        let sd = self.ssm_state.dims();
+        let conv = Tensor::zeros(
+            vec![max_snaps, cd[0], cd[1]],
+            self.conv_state.dtype(),
+            self.conv_state.device(),
+        )?;
+        let ssm = Tensor::zeros(
+            vec![max_snaps, sd[0], sd[1], sd[2]],
+            self.ssm_state.dtype(),
+            self.ssm_state.device(),
+        )?;
+        Ok(GdnSnapPool { conv, ssm })
+    }
+
+    pub fn restore_from_pool(&mut self, pool: &GdnSnapPool, step_idx: usize) -> R<()> {
+        let c = pool.conv.narrow(0, step_idx, 1)?.squeeze(0)?.contiguous()?;
+        let s = pool.ssm.narrow(0, step_idx, 1)?.squeeze(0)?.contiguous()?;
+        self.conv_state.copy_from(&c)?;
+        self.ssm_state.copy_from(&s)?;
         Ok(())
     }
 }
@@ -207,44 +236,30 @@ impl GatedDeltaNet {
         &self,
         h: &Tensor,
         state: &mut GdnState,
-        snaps: &mut [GdnState],
+        pool: &mut GdnSnapPool,
     ) -> R<Tensor> {
         let s = h.dims()[1];
         let all = self.in_proj_all.forward(h)?;
-        let mut outs: Vec<Tensor> = Vec::with_capacity(s);
-        for t in 0..s {
-            let row = all.narrow(1, t, 1)?.squeeze(0)?;
-            let qkv = row.narrow(1, 0, self.conv_dim)?;
-            let z = row.narrow(1, self.conv_dim, self.value_dim)?;
-            let a = row.narrow(1, self.conv_dim + self.value_dim, self.num_v)?;
-            let b = row.narrow(1, self.conv_dim + self.value_dim + self.num_v, self.num_v)?;
-            let out = qkv.linear_attn_decode_step(
-                &self.conv_w_2d,
-                &a,
-                &b,
-                &self.dt_bias,
-                &self.a_log,
-                &z,
-                &self.norm_w,
-                &mut state.conv_state,
-                &mut state.ssm_state,
-                self.num_k,
-                self.num_v,
-                self.dk,
-                self.dv,
-                self.conv_k,
-                self.q_scale,
-                self.eps,
-                false,
-            )?;
-            outs.push(out);
-            if t + 1 < s {
-                state.snapshot_into(&mut snaps[t])?;
-            }
-        }
-        let refs: Vec<&Tensor> = outs.iter().collect();
-        let cat = Tensor::cat(&refs, 0)?.reshape(vec![1, s, self.value_dim])?;
-        self.out_proj.forward(&cat)
+        let out = all.linear_attn_verify_steps(
+            &self.conv_w_2d,
+            &self.dt_bias,
+            &self.a_log,
+            &self.norm_w,
+            &mut state.conv_state,
+            &mut state.ssm_state,
+            &mut pool.conv,
+            &mut pool.ssm,
+            s,
+            self.num_k,
+            self.num_v,
+            self.dk,
+            self.dv,
+            self.conv_k,
+            self.q_scale,
+            self.eps,
+            false,
+        )?;
+        self.out_proj.forward(&out)
     }
 
     pub fn forward_full(&self, h: &Tensor) -> R<Tensor> {

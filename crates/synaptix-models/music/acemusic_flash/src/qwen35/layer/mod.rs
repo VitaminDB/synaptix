@@ -5,7 +5,7 @@ use crate::{
     loader::Comp,
     qwen35::{
         attn::{FullAttention, KvState},
-        gdn::{GatedDeltaNet, GdnState},
+        gdn::{GatedDeltaNet, GdnSnapPool, GdnState},
         mlp::Qwen35Mlp,
         norm::Qwen35RmsNorm,
         RopeTable,
@@ -225,7 +225,7 @@ impl Qwen35Layer {
         hidden: &Tensor,
         rope: &RopeTable,
         cache: &mut LayerCache,
-        snaps: Option<&mut [GdnState]>,
+        pool: Option<&mut GdnSnapPool>,
         pos_dev: &Tensor,
         tcache_dev: &Tensor,
     ) -> R<Tensor> {
@@ -233,7 +233,7 @@ impl Qwen35Layer {
         let mixed = match (&self.mixer, cache) {
             (Mixer::Full(a), LayerCache::Full(kv)) => a.forward_dev(&norm, rope, kv, pos_dev, tcache_dev)?,
             (Mixer::Linear(g), LayerCache::Linear(st)) => {
-                g.forward_verify_steps(&norm, st, snaps.unwrap())?
+                g.forward_verify_steps(&norm, st, pool.unwrap())?
             }
             _ => unreachable!(),
         };
@@ -247,13 +247,13 @@ impl Qwen35Layer {
         hidden: &Tensor,
         rope: &RopeTable,
         cache: &mut LayerCache,
-        snaps: Option<&mut [GdnState]>,
+        pool: Option<&mut GdnSnapPool>,
     ) -> R<Tensor> {
         let norm = self.input_layernorm.forward(hidden)?;
         let mixed = match (&self.mixer, cache) {
             (Mixer::Full(a), LayerCache::Full(kv)) => a.forward_cached(&norm, rope, kv)?,
             (Mixer::Linear(g), LayerCache::Linear(st)) => {
-                g.forward_verify_steps(&norm, st, snaps.unwrap())?
+                g.forward_verify_steps(&norm, st, pool.unwrap())?
             }
             _ => unreachable!(),
         };

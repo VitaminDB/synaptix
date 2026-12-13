@@ -359,3 +359,183 @@ pub fn linear_attn_decode_step_u8_dev(
 
     Ok(())
 }
+
+#[allow(clippy::too_many_arguments)]
+pub fn linear_attn_verify_steps_u8_dev(
+    gdr_kernels: &GatedDeltaRuleKernels,
+    stream: &Arc<CudaStream>,
+    all_in: (&CudaSlice<u8>, usize),
+    conv_w: (&CudaSlice<u8>, usize),
+    dt_bias: (&CudaSlice<u8>, usize),
+    a_log: (&CudaSlice<u8>, usize),
+    norm_w: (&CudaSlice<u8>, usize),
+    conv_state: &mut CudaSlice<u8>,
+    conv_state_off: usize,
+    ssm_state: &mut CudaSlice<u8>,
+    ssm_state_off: usize,
+    snap_conv: &mut CudaSlice<u8>,
+    snap_conv_off: usize,
+    snap_ssm: &mut CudaSlice<u8>,
+    snap_ssm_off: usize,
+    out: &mut CudaSlice<u8>,
+    out_off: usize,
+    s_steps: u32,
+    num_k: u32,
+    num_v: u32,
+    dk: u32,
+    dv: u32,
+    conv_kernel: u32,
+    q_scale: f32,
+    eps: f32,
+    gate_sigmoid: bool,
+    is_bf16: bool,
+) -> Result<()> {
+    if num_k == 0 || num_v % num_k != 0 || dk != dv || dk > 128 || dv % 16 != 0 || s_steps == 0 {
+        return Err(SynaptixError::Unsupported("linear_attn_verify_steps: shape"));
+    }
+    let (s, nk, nv, hk, hv) = (
+        s_steps as usize,
+        num_k as usize,
+        num_v as usize,
+        dk as usize,
+        dv as usize,
+    );
+    let n_rep = num_v / num_k;
+    let key_dim = nk * hk;
+    let value_dim = nv * hv;
+    let conv_dim = 2 * key_dim + value_dim;
+    let all_stride = conv_dim + value_dim + 2 * nv;
+    let km1 = (conv_kernel as usize).saturating_sub(1);
+    let conv_w_len = conv_dim * conv_kernel as usize;
+
+    let cerr = |what: &str| SynaptixError::Cuda(format!("linear_verify transmute {what}"));
+    let aerr = |what: &str, e: cudarc::driver::DriverError| {
+        SynaptixError::Cuda(format!("linear_verify alloc {what}: {e:?}"))
+    };
+    let lerr = |what: &str, e: cudarc::driver::DriverError| {
+        SynaptixError::Cuda(format!("launch {what}: {e:?}"))
+    };
+
+    let all_v = all_in.0.slice(all_in.1..all_in.1 + s * all_stride * 2);
+    let cw_v = conv_w.0.slice(conv_w.1..conv_w.1 + conv_w_len * 2);
+    let nw_v = norm_w.0.slice(norm_w.1..norm_w.1 + hv * 2);
+    let dt_v = unsafe {
+        dt_bias
+            .0
+            .slice(dt_bias.1..dt_bias.1 + nv * tm::<f32>())
+            .transmute::<f32>(nv)
+            .ok_or_else(|| cerr("dt_bias"))?
+    };
+    let al_v = unsafe {
+        a_log
+            .0
+            .slice(a_log.1..a_log.1 + nv * tm::<f32>())
+            .transmute::<f32>(nv)
+            .ok_or_else(|| cerr("a_log"))?
+    };
+    let mut cs_v = conv_state.slice_mut(conv_state_off..conv_state_off + km1 * conv_dim * 2);
+    let snap_n = s.saturating_sub(1).max(1);
+    let mut sc_v = snap_conv.slice_mut(snap_conv_off..snap_conv_off + snap_n * km1 * conv_dim * 2);
+    let mut ss_s = ssm_state.slice_mut(ssm_state_off..ssm_state_off + nv * hk * hv * tm::<f32>());
+    let mut ss_v = unsafe {
+        ss_s.transmute_mut::<f32>(nv * hk * hv)
+            .ok_or_else(|| cerr("ssm_state"))?
+    };
+    let mut snap_ss_s = snap_ssm.slice_mut(snap_ssm_off..snap_ssm_off + snap_n * nv * hk * hv * tm::<f32>());
+    let mut snap_ss_v = unsafe {
+        snap_ss_s
+            .transmute_mut::<f32>(snap_n * nv * hk * hv)
+            .ok_or_else(|| cerr("snap_ssm"))?
+    };
+    let mut out_v = out.slice_mut(out_off..out_off + s * value_dim * 2);
+
+    let mut q_buf = unsafe { stream.ws_alloc::<f32>(s * nk * hk) }.map_err(|e| aerr("q", e))?;
+    let mut k_buf = unsafe { stream.ws_alloc::<f32>(s * nk * hk) }.map_err(|e| aerr("k", e))?;
+    let mut v_buf = unsafe { stream.ws_alloc::<f32>(s * nv * hv) }.map_err(|e| aerr("v", e))?;
+    let mut g_buf = unsafe { stream.ws_alloc::<f32>(s * nv) }.map_err(|e| aerr("g", e))?;
+    let mut b_buf = unsafe { stream.ws_alloc::<f32>(s * nv) }.map_err(|e| aerr("beta", e))?;
+    let mut core_buf = unsafe { stream.ws_alloc::<f32>(s * nv * hv) }.map_err(|e| aerr("core", e))?;
+
+    {
+        let cfg = LaunchConfig {
+            grid_dim: (num_k, 1, 1),
+            block_dim: (dk, 1, 1),
+            shared_mem_bytes: (hk * tm::<f32>()) as u32,
+        };
+        let mut bld = stream.launch_builder(gdr_kernels.verify_prep_fn(is_bf16));
+        bld.arg(&all_v)
+            .arg(&mut cs_v)
+            .arg(&mut sc_v)
+            .arg(&cw_v)
+            .arg(&dt_v)
+            .arg(&al_v)
+            .arg(&mut q_buf)
+            .arg(&mut k_buf)
+            .arg(&mut v_buf)
+            .arg(&mut g_buf)
+            .arg(&mut b_buf)
+            .arg(&q_scale)
+            .arg(&s_steps)
+            .arg(&num_k)
+            .arg(&n_rep)
+            .arg(&dk)
+            .arg(&dv)
+            .arg(&conv_kernel);
+        unsafe {
+            bld.launch(cfg).map_err(|e| lerr("gdn_verify_prep", e))?;
+        }
+    }
+
+    {
+        let cfg = LaunchConfig {
+            grid_dim: (num_v, dv / 16, 1),
+            block_dim: (16, 8, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut bld = stream.launch_builder(gdr_kernels.verify_scan_fn());
+        bld.arg(&q_buf)
+            .arg(&k_buf)
+            .arg(&v_buf)
+            .arg(&g_buf)
+            .arg(&b_buf)
+            .arg(&mut ss_v)
+            .arg(&mut snap_ss_v)
+            .arg(&mut core_buf)
+            .arg(&s_steps)
+            .arg(&num_k)
+            .arg(&n_rep)
+            .arg(&dk)
+            .arg(&dv);
+        unsafe {
+            bld.launch(cfg).map_err(|e| lerr("gdn_verify_scan", e))?;
+        }
+    }
+
+    {
+        let cfg = LaunchConfig {
+            grid_dim: (num_v, s_steps, 1),
+            block_dim: (dv, 1, 1),
+            shared_mem_bytes: (hv * tm::<f32>()) as u32,
+        };
+        let conv_dim_u = conv_dim as u32;
+        let all_stride_u = all_stride as u32;
+        let gate_mode = gate_sigmoid as u32;
+        let mut bld = stream.launch_builder(gdr_kernels.verify_norm_fn(is_bf16));
+        bld.arg(&core_buf)
+            .arg(&all_v)
+            .arg(&nw_v)
+            .arg(&mut out_v)
+            .arg(&eps)
+            .arg(&s_steps)
+            .arg(&num_v)
+            .arg(&dv)
+            .arg(&conv_dim_u)
+            .arg(&all_stride_u)
+            .arg(&gate_mode);
+        unsafe {
+            bld.launch(cfg).map_err(|e| lerr("gdn_verify_norm", e))?;
+        }
+    }
+
+    Ok(())
+}

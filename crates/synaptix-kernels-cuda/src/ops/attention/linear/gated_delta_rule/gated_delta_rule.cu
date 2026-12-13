@@ -592,3 +592,275 @@ extern "C" __global__ void gdn_decode_step_v_bf16(
     gdn_decode_step_v_impl<__nv_bfloat16>(x, conv_in, conv_out, conv_w, a_in, b_in, dt_bias, a_log, state,
         gate_in, weight_in, out_buf, q_scale, eps, num_k, n_rep, hk, hv, conv_k, ks_n, gate_mode);
 }
+
+template <typename T>
+__device__ __forceinline__ void gdn_verify_prep_impl(
+    const T*      __restrict__ all_in,
+    T*            __restrict__ conv_state,
+    T*            __restrict__ snap_conv,
+    const T*      __restrict__ conv_w,
+    const float*  __restrict__ dt_bias,
+    const float*  __restrict__ a_log,
+    float*        __restrict__ q_out,
+    float*        __restrict__ k_out,
+    float*        __restrict__ v_out,
+    float*        __restrict__ g_out,
+    float*        __restrict__ beta_out,
+    float q_scale,
+    unsigned int s_steps,
+    unsigned int num_k,
+    unsigned int n_rep,
+    unsigned int hk,
+    unsigned int hv,
+    unsigned int conv_k
+) {
+    unsigned int kh = blockIdx.x;
+    if (kh >= num_k) return;
+    unsigned int d = threadIdx.x;
+    if (d >= hk) return;
+    unsigned int num_v = num_k * n_rep;
+    unsigned int key_dim = num_k * hk;
+    unsigned int value_dim = num_v * hv;
+    unsigned int conv_dim = 2u * key_dim + value_dim;
+    unsigned int all_stride = conv_dim + value_dim + 2u * num_v;
+    unsigned int km1 = conv_k - 1u;
+    extern __shared__ float reduce_sm[];
+
+    auto conv_ch = [&](const T* x_row, unsigned int c, unsigned int t) -> float {
+        const T* wc = conv_w + (size_t)c * conv_k;
+        float xc = gdn_ld(x_row + c);
+        float acc = 0.0f;
+        for (unsigned int j = 0u; j < km1; ++j)
+            acc += gdn_ld(conv_state + (size_t)j * conv_dim + c) * gdn_ld(wc + j);
+        acc += xc * gdn_ld(wc + km1);
+        acc = acc / (1.0f + expf(-acc));
+        for (unsigned int j = 0u; j + 1u < km1; ++j)
+            conv_state[(size_t)j * conv_dim + c] = conv_state[(size_t)(j + 1u) * conv_dim + c];
+        if (km1 > 0u) conv_state[(size_t)(km1 - 1u) * conv_dim + c] = gdn_st(all_in, xc);
+        if (t + 1u < s_steps && km1 > 0u) {
+            T* sc = snap_conv + (size_t)t * km1 * conv_dim;
+            for (unsigned int j = 0u; j < km1; ++j)
+                sc[(size_t)j * conv_dim + c] = conv_state[(size_t)j * conv_dim + c];
+        }
+        return gdn_rnd(all_in, acc);
+    };
+
+    for (unsigned int t = 0u; t < s_steps; ++t) {
+        const T* x_row = all_in + (size_t)t * all_stride;
+        float qv = conv_ch(x_row, kh * hk + d, t);
+        float kv = conv_ch(x_row, key_dim + kh * hk + d, t);
+        for (unsigned int sub = 0u; sub < n_rep; ++sub) {
+            unsigned int vh = kh * n_rep + sub;
+            float vv = conv_ch(x_row, 2u * key_dim + vh * hv + d, t);
+            v_out[((size_t)t * num_v + vh) * hv + d] = vv;
+            if (d == 0u) {
+                float av = gdn_ld(x_row + conv_dim + value_dim + vh);
+                float bv = gdn_ld(x_row + conv_dim + value_dim + num_v + vh);
+                beta_out[(size_t)t * num_v + vh] = 1.0f / (1.0f + __expf(-bv));
+                float dt = av + dt_bias[vh];
+                float softplus_dt = __logf(1.0f + __expf(dt));
+                float g = softplus_dt * (-__expf(a_log[vh]));
+                g_out[(size_t)t * num_v + vh] = __expf(g);
+            }
+        }
+        reduce_sm[d] = qv * qv;
+        __syncthreads();
+        for (unsigned int st = hk / 2u; st > 0u; st >>= 1) {
+            if (d < st) reduce_sm[d] += reduce_sm[d + st];
+            __syncthreads();
+        }
+        float sum_q_sq = reduce_sm[0];
+        __syncthreads();
+        reduce_sm[d] = kv * kv;
+        __syncthreads();
+        for (unsigned int st = hk / 2u; st > 0u; st >>= 1) {
+            if (d < st) reduce_sm[d] += reduce_sm[d + st];
+            __syncthreads();
+        }
+        float sum_k_sq = reduce_sm[0];
+        __syncthreads();
+        q_out[((size_t)t * num_k + kh) * hk + d] = qv * rsqrtf(sum_q_sq + 1e-6f) * q_scale;
+        k_out[((size_t)t * num_k + kh) * hk + d] = kv * rsqrtf(sum_k_sq + 1e-6f);
+    }
+}
+
+extern "C" __global__ void gdn_verify_prep_f16(
+    const __half* __restrict__ all_in, __half* __restrict__ conv_state, __half* __restrict__ snap_conv,
+    const __half* __restrict__ conv_w, const float* __restrict__ dt_bias, const float* __restrict__ a_log,
+    float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out,
+    float* __restrict__ g_out, float* __restrict__ beta_out,
+    float q_scale, unsigned int s_steps, unsigned int num_k, unsigned int n_rep,
+    unsigned int hk, unsigned int hv, unsigned int conv_k
+) {
+    gdn_verify_prep_impl<__half>(all_in, conv_state, snap_conv, conv_w, dt_bias, a_log,
+        q_out, k_out, v_out, g_out, beta_out, q_scale, s_steps, num_k, n_rep, hk, hv, conv_k);
+}
+
+extern "C" __global__ void gdn_verify_prep_bf16(
+    const __nv_bfloat16* __restrict__ all_in, __nv_bfloat16* __restrict__ conv_state, __nv_bfloat16* __restrict__ snap_conv,
+    const __nv_bfloat16* __restrict__ conv_w, const float* __restrict__ dt_bias, const float* __restrict__ a_log,
+    float* __restrict__ q_out, float* __restrict__ k_out, float* __restrict__ v_out,
+    float* __restrict__ g_out, float* __restrict__ beta_out,
+    float q_scale, unsigned int s_steps, unsigned int num_k, unsigned int n_rep,
+    unsigned int hk, unsigned int hv, unsigned int conv_k
+) {
+    gdn_verify_prep_impl<__nv_bfloat16>(all_in, conv_state, snap_conv, conv_w, dt_bias, a_log,
+        q_out, k_out, v_out, g_out, beta_out, q_scale, s_steps, num_k, n_rep, hk, hv, conv_k);
+}
+
+extern "C" __global__ void gdn_verify_scan_f32(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ g_in,
+    const float* __restrict__ beta_in,
+    float*       __restrict__ state,
+    float*       __restrict__ snap_ssm,
+    float*       __restrict__ core_out,
+    unsigned int s_steps,
+    unsigned int num_k,
+    unsigned int n_rep,
+    unsigned int hk,
+    unsigned int hv
+) {
+    unsigned int vh = blockIdx.x;
+    unsigned int num_v = num_k * n_rep;
+    if (vh >= num_v) return;
+    unsigned int kh = vh / n_rep;
+    unsigned int vi_local = threadIdx.x;
+    unsigned int ks = threadIdx.y;
+    unsigned int vi = blockIdx.y * 16u + vi_local;
+    if (vi >= hv) return;
+    unsigned int tid = ks * 16u + vi_local;
+
+    __shared__ float q_sm[128];
+    __shared__ float k_sm[128];
+    __shared__ float part[8 * 16];
+
+    unsigned long long head_base = (unsigned long long)vh * hk * hv + vi;
+    float st[16];
+    unsigned int n_it = hk / 8u;
+    #pragma unroll 16
+    for (unsigned int i = 0u; i < 16u; ++i) {
+        if (i < n_it) {
+            unsigned int kk = ks + i * 8u;
+            st[i] = state[head_base + (unsigned long long)kk * hv];
+        }
+    }
+
+    for (unsigned int t = 0u; t < s_steps; ++t) {
+        if (tid < hk) {
+            q_sm[tid] = q_in[((size_t)t * num_k + kh) * hk + tid];
+            k_sm[tid] = k_in[((size_t)t * num_k + kh) * hk + tid];
+        }
+        __syncthreads();
+
+        float g_t = g_in[(size_t)t * num_v + vh];
+        float beta_t = beta_in[(size_t)t * num_v + vh];
+        float v_t = v_in[((size_t)t * num_v + vh) * hv + vi];
+
+        float kv_acc = 0.0f;
+        #pragma unroll 16
+        for (unsigned int i = 0u; i < 16u; ++i) {
+            if (i < n_it) {
+                unsigned int kk = ks + i * 8u;
+                st[i] *= g_t;
+                kv_acc += st[i] * k_sm[kk];
+            }
+        }
+        part[ks * 16u + vi_local] = kv_acc;
+        __syncthreads();
+
+        float kv_total = 0.0f;
+        #pragma unroll 8
+        for (unsigned int j = 0u; j < 8u; ++j) kv_total += part[j * 16u + vi_local];
+        float delta = (v_t - kv_total) * beta_t;
+        __syncthreads();
+
+        float out_acc = 0.0f;
+        unsigned long long snap_base = ((unsigned long long)t * num_v + vh) * hk * hv + vi;
+        #pragma unroll 16
+        for (unsigned int i = 0u; i < 16u; ++i) {
+            if (i < n_it) {
+                unsigned int kk = ks + i * 8u;
+                st[i] += k_sm[kk] * delta;
+                out_acc += st[i] * q_sm[kk];
+                if (t + 1u < s_steps) {
+                    snap_ssm[snap_base + (unsigned long long)kk * hv] = st[i];
+                }
+            }
+        }
+        part[ks * 16u + vi_local] = out_acc;
+        __syncthreads();
+
+        if (ks == 0u) {
+            float out_total = 0.0f;
+            #pragma unroll 8
+            for (unsigned int j = 0u; j < 8u; ++j) out_total += part[j * 16u + vi_local];
+            core_out[((size_t)t * num_v + vh) * hv + vi] = out_total;
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll 16
+    for (unsigned int i = 0u; i < 16u; ++i) {
+        if (i < n_it) {
+            unsigned int kk = ks + i * 8u;
+            state[head_base + (unsigned long long)kk * hv] = st[i];
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void gdn_verify_norm_impl(
+    const float* __restrict__ core_in,
+    const T*     __restrict__ all_in,
+    const T*     __restrict__ weight_in,
+    T*           __restrict__ out_buf,
+    float eps,
+    unsigned int s_steps,
+    unsigned int num_v,
+    unsigned int hv,
+    unsigned int conv_dim,
+    unsigned int all_stride,
+    unsigned int gate_mode
+) {
+    unsigned int vh = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int d = threadIdx.x;
+    if (vh >= num_v || t >= s_steps || d >= hv) return;
+    extern __shared__ float red[];
+    float xv = core_in[((size_t)t * num_v + vh) * hv + d];
+    red[d] = xv * xv;
+    __syncthreads();
+    for (unsigned int st = hv / 2u; st > 0u; st >>= 1) {
+        if (d < st) red[d] += red[d + st];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / (float)hv + eps);
+    float w = gdn_ld(weight_in + d);
+    float gz = gdn_ld(all_in + (size_t)t * all_stride + conv_dim + (size_t)vh * hv + d);
+    float sig = 1.0f / (1.0f + __expf(-gz));
+    float act = gate_mode ? sig : gz * sig;
+    out_buf[((size_t)t * num_v + vh) * hv + d] = gdn_st(all_in, w * xv * inv * act);
+}
+
+extern "C" __global__ void gdn_verify_norm_f16(
+    const float* __restrict__ core_in, const __half* __restrict__ all_in,
+    const __half* __restrict__ weight_in, __half* __restrict__ out_buf,
+    float eps, unsigned int s_steps, unsigned int num_v, unsigned int hv,
+    unsigned int conv_dim, unsigned int all_stride, unsigned int gate_mode
+) {
+    gdn_verify_norm_impl<__half>(core_in, all_in, weight_in, out_buf,
+        eps, s_steps, num_v, hv, conv_dim, all_stride, gate_mode);
+}
+
+extern "C" __global__ void gdn_verify_norm_bf16(
+    const float* __restrict__ core_in, const __nv_bfloat16* __restrict__ all_in,
+    const __nv_bfloat16* __restrict__ weight_in, __nv_bfloat16* __restrict__ out_buf,
+    float eps, unsigned int s_steps, unsigned int num_v, unsigned int hv,
+    unsigned int conv_dim, unsigned int all_stride, unsigned int gate_mode
+) {
+    gdn_verify_norm_impl<__nv_bfloat16>(core_in, all_in, weight_in, out_buf,
+        eps, s_steps, num_v, hv, conv_dim, all_stride, gate_mode);
+}

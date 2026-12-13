@@ -1432,6 +1432,31 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.linear_attn_decode_step_impl(qkv, conv_w, a, b, dt_bias, a_log, z, norm_w, conv_state, ssm_state, out, num_k, num_v, dk, dv, conv_kernel, q_scale, eps, gate_sigmoid, _stream)
     }
+    fn linear_attn_verify_steps(
+        &self,
+        all_in: (&Storage, &Layout),
+        conv_w: (&Storage, &Layout),
+        dt_bias: (&Storage, &Layout),
+        a_log: (&Storage, &Layout),
+        norm_w: (&Storage, &Layout),
+        conv_state: (&mut Storage, &Layout),
+        ssm_state: (&mut Storage, &Layout),
+        snap_conv: (&mut Storage, &Layout),
+        snap_ssm: (&mut Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        s_steps: usize,
+        num_k: usize,
+        num_v: usize,
+        dk: usize,
+        dv: usize,
+        conv_kernel: usize,
+        q_scale: f32,
+        eps: f32,
+        gate_sigmoid: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.linear_attn_verify_steps_impl(all_in, conv_w, dt_bias, a_log, norm_w, conv_state, ssm_state, snap_conv, snap_ssm, out, s_steps, num_k, num_v, dk, dv, conv_kernel, q_scale, eps, gate_sigmoid, _stream)
+    }
     fn linear_attn_chunk_prefill(
         &self,
         qkv: (&Storage, &Layout),

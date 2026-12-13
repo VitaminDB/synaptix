@@ -9,7 +9,7 @@ use synaptix_core::{
 use synaptix_infer::{graph_capture::GraphCapturer, InferError};
 
 use crate::{
-    qwen35::{gdn::GdnState, layer::LayerCache},
+    qwen35::{gdn::{GdnSnapPool, GdnState}, layer::LayerCache},
     FlashError, R,
 };
 
@@ -115,7 +115,7 @@ impl VerifyGraph {
         tap_dim: usize,
         init_pos: usize,
         caches: &mut [LayerCache],
-        step_snaps: &mut [Option<Vec<GdnState>>],
+        step_snaps: &mut [Option<GdnSnapPool>],
         mut step: F,
     ) -> R<Self>
     where
@@ -125,7 +125,7 @@ impl VerifyGraph {
             &Tensor,
             &Tensor,
             &mut [LayerCache],
-            &mut [Option<Vec<GdnState>>],
+            &mut [Option<GdnSnapPool>],
             &mut Tensor,
             &mut Tensor,
             &mut Tensor,

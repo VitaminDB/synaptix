@@ -4273,6 +4273,76 @@ impl Tensor {
     /// `[1, value_dim]` (= нормированный gated SSM-выход до `out_proj`).
     /// `gate_sigmoid` — гейт выхода `sigmoid(z)` (Qwen4Exp) вместо `silu(z)`.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_attn_verify_steps(
+        &self,
+        conv_w: &Tensor,
+        dt_bias: &Tensor,
+        a_log: &Tensor,
+        norm_w: &Tensor,
+        conv_state: &mut Tensor,
+        ssm_state: &mut Tensor,
+        snap_conv: &mut Tensor,
+        snap_ssm: &mut Tensor,
+        s_steps: usize,
+        num_k: usize,
+        num_v: usize,
+        dk: usize,
+        dv: usize,
+        conv_kernel: usize,
+        q_scale: f32,
+        eps: f32,
+        gate_sigmoid: bool,
+    ) -> Result<Tensor> {
+        let dtype = self.dtype();
+        let device = self.device();
+        let all_c = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let cw_c = if conv_w.is_contiguous() { conv_w.clone() } else { conv_w.contiguous()? };
+        let dt_c = if dt_bias.is_contiguous() { dt_bias.clone() } else { dt_bias.contiguous()? };
+        let al_c = if a_log.is_contiguous() { a_log.clone() } else { a_log.contiguous()? };
+        let nw_c = if norm_w.is_contiguous() { norm_w.clone() } else { norm_w.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(vec![1, s_steps, num_v * dv]), dtype);
+        let out_bytes = dtype.bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(device)?;
+        let mut out_storage = backend.alloc_uninit(out_bytes, device)?;
+        let stream = Stream::default_for(device)?;
+        let cs_layout = conv_state.layout.clone();
+        let ss_layout = ssm_state.layout.clone();
+        let sc_layout = snap_conv.layout.clone();
+        let sss_layout = snap_ssm.layout.clone();
+        let cs_storage = Arc::get_mut(&mut conv_state.storage)
+            .ok_or_else(|| SynaptixError::Other("linear_verify: conv_state aliased".into()))?;
+        let ss_storage = Arc::get_mut(&mut ssm_state.storage)
+            .ok_or_else(|| SynaptixError::Other("linear_verify: ssm_state aliased".into()))?;
+        let sc_storage = Arc::get_mut(&mut snap_conv.storage)
+            .ok_or_else(|| SynaptixError::Other("linear_verify: snap_conv aliased".into()))?;
+        let sss_storage = Arc::get_mut(&mut snap_ssm.storage)
+            .ok_or_else(|| SynaptixError::Other("linear_verify: snap_ssm aliased".into()))?;
+        backend.linear_attn_verify_steps(
+            (&all_c.storage, &all_c.layout),
+            (&cw_c.storage, &cw_c.layout),
+            (&dt_c.storage, &dt_c.layout),
+            (&al_c.storage, &al_c.layout),
+            (&nw_c.storage, &nw_c.layout),
+            (cs_storage, &cs_layout),
+            (ss_storage, &ss_layout),
+            (sc_storage, &sc_layout),
+            (sss_storage, &sss_layout),
+            (&mut out_storage, &out_layout),
+            s_steps,
+            num_k,
+            num_v,
+            dk,
+            dv,
+            conv_kernel,
+            q_scale,
+            eps,
+            gate_sigmoid,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out_storage), out_layout))
+    }
+
     pub fn linear_attn_decode_step(
         &self,
         conv_w: &Tensor,

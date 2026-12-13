@@ -1948,21 +1948,33 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("linear_attn_decode_step не поддержан этим backend"))
     }
 
-    /// Full chunked linear-attn prefill (T≥1) одним device-резидентным вызовом:
-    /// `causal_conv1d_chunk` (+ silu) → `linear_attn_prep_scatter` (qe/ke/vv +
-    /// g + β) → `chunk_gated_delta_rule`. Замена host-mix-блока
-    /// `LinearAttn::forward` (model.rs:879-915) для CUDA-пути.
-    ///
-    /// Dtypes:
-    /// - `qkv` `[1,T,conv_dim]`, `conv_w` `[conv_dim,K]`, `conv_state`
-    ///   `[(K-1),conv_dim]` — общий compute-dtype (F16/BF16/F32);
-    /// - `a`/`b` `[1,T,num_v]` — F16 (как в decode-пути);
-    /// - `dt_bias`/`a_log` `[num_v]` — F32;
-    /// - `ssm_state` `[num_v,hk,hv]` (in/out), `out` `[num_v,T,hv]` — F32.
-    ///
-    /// `conv_state` обновляется in-place; `out` должен быть `[num_v, t_pad, hv]`
-    /// (caller аллоцирует с padding до `t_pad % chunk_size == 0` и сам narrow'ит
-    /// до `t_in`). Default `Unsupported`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_attn_verify_steps(
+        &self,
+        _all_in: (&Storage, &Layout),
+        _conv_w: (&Storage, &Layout),
+        _dt_bias: (&Storage, &Layout),
+        _a_log: (&Storage, &Layout),
+        _norm_w: (&Storage, &Layout),
+        _conv_state: (&mut Storage, &Layout),
+        _ssm_state: (&mut Storage, &Layout),
+        _snap_conv: (&mut Storage, &Layout),
+        _snap_ssm: (&mut Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _s_steps: usize,
+        _num_k: usize,
+        _num_v: usize,
+        _dk: usize,
+        _dv: usize,
+        _conv_kernel: usize,
+        _q_scale: f32,
+        _eps: f32,
+        _gate_sigmoid: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("linear_attn_verify_steps не поддержан этим backend"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn linear_attn_chunk_prefill(
         &self,

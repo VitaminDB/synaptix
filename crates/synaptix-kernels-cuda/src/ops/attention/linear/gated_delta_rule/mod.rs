@@ -17,6 +17,11 @@ pub struct GatedDeltaRuleKernels {
     decode_step_v: CudaFunction,
     decode_step_bf16: CudaFunction,
     decode_step_v_bf16: CudaFunction,
+    verify_prep_f16: CudaFunction,
+    verify_prep_bf16: CudaFunction,
+    verify_scan_f32: CudaFunction,
+    verify_norm_f16: CudaFunction,
+    verify_norm_bf16: CudaFunction,
 }
 
 static CACHE: OnceLock<Mutex<Vec<(usize, Arc<GatedDeltaRuleKernels>)>>> = OnceLock::new();
@@ -42,10 +47,27 @@ impl GatedDeltaRuleKernels {
             decode_step_v: load_fn(&module, "gdn_decode_step_v_f16")?,
             decode_step_bf16: load_fn(&module, "gdn_decode_step_bf16")?,
             decode_step_v_bf16: load_fn(&module, "gdn_decode_step_v_bf16")?,
+            verify_prep_f16: load_fn(&module, "gdn_verify_prep_f16")?,
+            verify_prep_bf16: load_fn(&module, "gdn_verify_prep_bf16")?,
+            verify_scan_f32: load_fn(&module, "gdn_verify_scan_f32")?,
+            verify_norm_f16: load_fn(&module, "gdn_verify_norm_f16")?,
+            verify_norm_bf16: load_fn(&module, "gdn_verify_norm_bf16")?,
             _module: module,
         });
         cache.lock().push((key, new.clone()));
         Ok(new)
+    }
+
+    pub(crate) fn verify_prep_fn(&self, is_bf16: bool) -> &CudaFunction {
+        if is_bf16 { &self.verify_prep_bf16 } else { &self.verify_prep_f16 }
+    }
+
+    pub(crate) fn verify_scan_fn(&self) -> &CudaFunction {
+        &self.verify_scan_f32
+    }
+
+    pub(crate) fn verify_norm_fn(&self, is_bf16: bool) -> &CudaFunction {
+        if is_bf16 { &self.verify_norm_bf16 } else { &self.verify_norm_f16 }
     }
 
     pub(crate) fn step_fused_rms_fn(&self) -> &CudaFunction {

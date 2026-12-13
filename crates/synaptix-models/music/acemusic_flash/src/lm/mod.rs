@@ -29,7 +29,7 @@ use crate::{
         resolve_auto_duration, DitCondition, PlanMetadata,
     },
     qwen35::{
-        gdn::GdnState,
+        gdn::GdnSnapPool,
         layer::{LayerCache, Qwen35Layer},
         norm::Qwen35RmsNorm,
         RopeTable,
@@ -62,7 +62,7 @@ const GRAPH_CACHE_CAP: usize = 16384;
 
 struct LmRuntime {
     caches: Vec<LayerCache>,
-    step_snaps: Vec<Option<Vec<GdnState>>>,
+    step_snaps: Vec<Option<GdnSnapPool>>,
     full_valid_rows: Option<Tensor>,
     text_graph: Option<TextDecodeGraph>,
     verify_graph: Option<VerifyGraph>,
@@ -218,15 +218,11 @@ impl LoopedLm {
             Some(r) if r.cap >= cap => r,
             _ => {
                 let caches = self.new_caches(cap)?;
-                let mut step_snaps: Vec<Option<Vec<GdnState>>> = Vec::with_capacity(caches.len());
+                let mut step_snaps: Vec<Option<GdnSnapPool>> = Vec::with_capacity(caches.len());
                 for c in &caches {
                     match c {
                         LayerCache::Linear(g) => {
-                            let mut v = Vec::with_capacity(block_size.max(1));
-                            for _ in 0..block_size.max(1) {
-                                v.push(g.snapshot()?);
-                            }
-                            step_snaps.push(Some(v));
+                            step_snaps.push(Some(g.new_snap_pool(block_size.max(1))?));
                         }
                         LayerCache::Full(_) => step_snaps.push(None),
                     }
@@ -373,7 +369,7 @@ impl LoopedLm {
         tokens: &[u32],
         start_pos: usize,
         caches: &mut [LayerCache],
-        step_snaps: &mut [Option<Vec<GdnState>>],
+        step_snaps: &mut [Option<GdnSnapPool>],
         tap_layers: &[usize],
     ) -> R<(Tensor, Tensor)> {
         let len = tokens.len();
@@ -398,7 +394,7 @@ impl LoopedLm {
                 &hidden,
                 &self.rope,
                 &mut caches[logical_idx],
-                step_snaps[logical_idx].as_deref_mut(),
+                step_snaps[logical_idx].as_mut(),
             )?;
             maybe_capture(logical_idx, &hidden);
             logical_idx += 1;
@@ -415,7 +411,7 @@ impl LoopedLm {
                     &hidden,
                     &self.rope,
                     &mut caches[logical_idx],
-                    step_snaps[logical_idx].as_deref_mut(),
+                    step_snaps[logical_idx].as_mut(),
                 )?;
                 maybe_capture(logical_idx, &hidden);
                 logical_idx += 1;
@@ -426,7 +422,7 @@ impl LoopedLm {
                 &hidden,
                 &self.rope,
                 &mut caches[logical_idx],
-                step_snaps[logical_idx].as_deref_mut(),
+                step_snaps[logical_idx].as_mut(),
             )?;
             maybe_capture(logical_idx, &hidden);
             logical_idx += 1;
@@ -514,7 +510,7 @@ impl LoopedLm {
         loop_pos_dev: &Tensor,
         tcache_dev: &Tensor,
         caches: &mut [LayerCache],
-        step_snaps: &mut [Option<Vec<GdnState>>],
+        step_snaps: &mut [Option<GdnSnapPool>],
         tap_layers: &[usize],
         valid_rows: &Tensor,
         cand_k: usize,
@@ -537,7 +533,7 @@ impl LoopedLm {
                 &hidden,
                 &self.rope,
                 &mut caches[logical_idx],
-                step_snaps[logical_idx].as_deref_mut(),
+                step_snaps[logical_idx].as_mut(),
                 pos_dev,
                 tcache_dev,
             )?;
@@ -556,7 +552,7 @@ impl LoopedLm {
                     &hidden,
                     &self.rope,
                     &mut caches[logical_idx],
-                    step_snaps[logical_idx].as_deref_mut(),
+                    step_snaps[logical_idx].as_mut(),
                     pos_dev,
                     tcache_dev,
                 )?;
@@ -569,7 +565,7 @@ impl LoopedLm {
                 &hidden,
                 &self.rope,
                 &mut caches[logical_idx],
-                step_snaps[logical_idx].as_deref_mut(),
+                step_snaps[logical_idx].as_mut(),
                 pos_dev,
                 tcache_dev,
             )?;
@@ -1054,11 +1050,11 @@ impl LoopedLm {
             };
 
             let keep_len = accepted + 1;
-            for (c, s_opt) in rt.caches.iter_mut().zip(rt.step_snaps.iter()) {
-                match (c, s_opt) {
+            for (c, pool_opt) in rt.caches.iter_mut().zip(rt.step_snaps.iter()) {
+                match (c, pool_opt) {
                     (LayerCache::Full(kv), _) => kv.set_len(pos + keep_len),
-                    (LayerCache::Linear(gdn), Some(snaps)) if keep_len < verify_ids.len() => {
-                        gdn.restore(&snaps[keep_len - 1])?
+                    (LayerCache::Linear(gdn), Some(pool)) if keep_len < verify_ids.len() => {
+                        gdn.restore_from_pool(pool, keep_len - 1)?
                     }
                     _ => {}
                 }

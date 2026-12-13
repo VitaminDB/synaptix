@@ -174,6 +174,80 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_attn_verify_steps_impl(
+        &self,
+        all_in: (&Storage, &Layout),
+        conv_w: (&Storage, &Layout),
+        dt_bias: (&Storage, &Layout),
+        a_log: (&Storage, &Layout),
+        norm_w: (&Storage, &Layout),
+        conv_state: (&mut Storage, &Layout),
+        ssm_state: (&mut Storage, &Layout),
+        snap_conv: (&mut Storage, &Layout),
+        snap_ssm: (&mut Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        s_steps: usize,
+        num_k: usize,
+        num_v: usize,
+        dk: usize,
+        dv: usize,
+        conv_kernel: usize,
+        q_scale: f32,
+        eps: f32,
+        gate_sigmoid: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let act_dt = all_in.1.dtype();
+        if !matches!(act_dt, DType::F16 | DType::BF16) {
+            return Err(SynaptixError::Unsupported("linear_verify: dtype"));
+        }
+        let all_buf = all_in.0.as_cuda().ok_or(SynaptixError::Unsupported("linear_verify: all"))?;
+        let cw_buf = conv_w.0.as_cuda().ok_or(SynaptixError::Unsupported("linear_verify: cw"))?;
+        let dt_buf = dt_bias.0.as_cuda().ok_or(SynaptixError::Unsupported("linear_verify: dt"))?;
+        let al_buf = a_log.0.as_cuda().ok_or(SynaptixError::Unsupported("linear_verify: al"))?;
+        let nw_buf = norm_w.0.as_cuda().ok_or(SynaptixError::Unsupported("linear_verify: nw"))?;
+        let ctx = all_buf.device().clone();
+        let ord = all_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let gdr_kernels =
+            crate::ops::attention::linear::gated_delta_rule::GatedDeltaRuleKernels::for_context(&ctx)?;
+        let cs_buf = conv_state.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("linear_verify: cs"))?;
+        let ss_buf = ssm_state.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("linear_verify: ss"))?;
+        let sc_buf = snap_conv.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("linear_verify: sc"))?;
+        let sss_buf = snap_ssm.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("linear_verify: sss"))?;
+        let out_buf = out.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("linear_verify: out"))?;
+        crate::ops::attention::linear::decode::linear_attn_verify_steps_u8_dev(
+            &gdr_kernels,
+            &stream,
+            (all_buf.slice(), all_in.1.byte_offset()),
+            (cw_buf.slice(), conv_w.1.byte_offset()),
+            (dt_buf.slice(), dt_bias.1.byte_offset()),
+            (al_buf.slice(), a_log.1.byte_offset()),
+            (nw_buf.slice(), norm_w.1.byte_offset()),
+            cs_buf.slice_mut(),
+            conv_state.1.byte_offset(),
+            ss_buf.slice_mut(),
+            ssm_state.1.byte_offset(),
+            sc_buf.slice_mut(),
+            snap_conv.1.byte_offset(),
+            sss_buf.slice_mut(),
+            snap_ssm.1.byte_offset(),
+            out_buf.slice_mut(),
+            out.1.byte_offset(),
+            s_steps as u32,
+            num_k as u32,
+            num_v as u32,
+            dk as u32,
+            dv as u32,
+            conv_kernel as u32,
+            q_scale,
+            eps,
+            gate_sigmoid,
+            act_dt == DType::BF16,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn linear_attn_chunk_prefill_impl(
         &self,
         qkv: (&Storage, &Layout),
