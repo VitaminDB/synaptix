@@ -120,10 +120,10 @@ impl LoopedLm {
                 "music token range not 32768: {music_first}..={music_last}"
             )));
         }
-        let eos_id = lm_cfg
-            .eos_token_id
-            .or_else(|| tokenizer.token_to_id("<|im_end|>"))
-            .unwrap_or(248044);
+        let eos_id = tokenizer
+            .token_to_id("<|im_end|>")
+            .or(lm_cfg.eos_token_id)
+            .unwrap_or(248046);
         let think_end_id = tokenizer
             .token_to_id("</think>")
             .ok_or_else(|| FlashError::Load("missing </think> token".into()))?;
@@ -1099,7 +1099,6 @@ impl LoopedLm {
             .max_duration
             .unwrap_or(MAX_DURATION_SECONDS)
             .min(MAX_DURATION_SECONDS);
-        let music_limit = code_generation_budget(req.duration.unwrap_or(max_dur))?;
 
         let mut given: BTreeMap<String, String> = BTreeMap::new();
         if let Some(bpm) = req.bpm {
@@ -1233,6 +1232,12 @@ impl LoopedLm {
             (None, format!("{chat}{plan_text}\n\n"))
         };
 
+        let music_budget_dur = if given.contains_key("duration") {
+            duration
+        } else {
+            (duration + 15.0).min(max_dur)
+        };
+        let music_limit = code_generation_budget(music_budget_dur)?;
         let music_prefix_ids = self.encode(&music_prefix_text)?;
         let music_tokens = self.sample_music_stage(
             &music_prefix_ids,
