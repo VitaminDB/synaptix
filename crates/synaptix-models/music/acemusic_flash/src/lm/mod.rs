@@ -58,6 +58,17 @@ pub struct LmRequest {
     pub sampling: StageSampling,
 }
 
+const GRAPH_CACHE_CAP: usize = 16384;
+
+struct LmRuntime {
+    caches: Vec<LayerCache>,
+    step_snaps: Vec<Option<Vec<GdnState>>>,
+    full_valid_rows: Option<Tensor>,
+    text_graph: Option<TextDecodeGraph>,
+    verify_graph: Option<VerifyGraph>,
+    cap: usize,
+}
+
 pub struct LoopedLm {
     embed_tokens: Tensor,
     text_head: Tensor,
@@ -79,6 +90,7 @@ pub struct LoopedLm {
     tokenizer: HfTokenizer,
     device: Device,
     dtype: DType,
+    runtime: Option<LmRuntime>,
 }
 
 impl LoopedLm {
@@ -194,7 +206,48 @@ impl LoopedLm {
             tokenizer,
             device,
             dtype,
+            runtime: None,
         })
+    }
+
+    fn take_runtime(&mut self, needed: usize, block_size: usize) -> R<LmRuntime> {
+        let cap = needed.max(GRAPH_CACHE_CAP);
+        self.rope.ensure_len(cap)?;
+        self.loop_boundary.ensure_len(cap)?;
+        let mut rt = match self.runtime.take() {
+            Some(r) if r.cap >= cap => r,
+            _ => {
+                let caches = self.new_caches(cap)?;
+                let mut step_snaps: Vec<Option<Vec<GdnState>>> = Vec::with_capacity(caches.len());
+                for c in &caches {
+                    match c {
+                        LayerCache::Linear(g) => {
+                            let mut v = Vec::with_capacity(block_size.max(1));
+                            for _ in 0..block_size.max(1) {
+                                v.push(g.snapshot()?);
+                            }
+                            step_snaps.push(Some(v));
+                        }
+                        LayerCache::Full(_) => step_snaps.push(None),
+                    }
+                }
+                LmRuntime {
+                    caches,
+                    step_snaps,
+                    full_valid_rows: None,
+                    text_graph: None,
+                    verify_graph: None,
+                    cap,
+                }
+            }
+        };
+        for c in &mut rt.caches {
+            match c {
+                LayerCache::Full(kv) => kv.set_len(0),
+                LayerCache::Linear(g) => g.clear()?,
+            }
+        }
+        Ok(rt)
     }
 
     fn encode(&self, text: &str) -> R<Vec<u32>> {
@@ -590,31 +643,55 @@ impl LoopedLm {
         seed: u64,
         on_step: &mut dyn FnMut(usize, usize) -> bool,
     ) -> R<Vec<u32>> {
-        let cap = (prefix_ids.len() + limit + 4).max(2048);
-        self.rope.ensure_len(cap)?;
-        self.loop_boundary.ensure_len(cap)?;
-        let mut caches = self.new_caches(cap)?;
+        let block_size = self.drafter.as_ref().map(|d| d.block_size()).unwrap_or(4);
+        let mut rt = self.take_runtime(prefix_ids.len() + limit + 4, block_size)?;
+        let res = self.sample_text_stage_with_rt(
+            &mut rt,
+            prefix_ids,
+            limit,
+            stop_id,
+            stop_str,
+            cfg,
+            seed,
+            on_step,
+        );
+        self.runtime = Some(rt);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_text_stage_with_rt(
+        &mut self,
+        rt: &mut LmRuntime,
+        prefix_ids: &[u32],
+        limit: usize,
+        stop_id: Option<u32>,
+        stop_str: &str,
+        cfg: SamplingStage,
+        seed: u64,
+        on_step: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> R<Vec<u32>> {
         let mut pos = 0usize;
-        let last_h = self.forward_tokens(prefix_ids, pos, &mut caches)?;
+        let last_h = self.forward_tokens(prefix_ids, pos, &mut rt.caches)?;
         pos += prefix_ids.len();
 
         let text_vocab = self.text_head.dims()[0];
         let cand_k = (cfg.top_k.max(256)).min(text_vocab);
-        let mut text_graph = if self.device.is_cuda() {
+        if self.device.is_cuda()
+            && rt.text_graph.as_ref().map(|g| g.cand_k) != Some(cand_k)
+        {
             let model_ref = &*self;
-            Some(TextDecodeGraph::capture(
+            rt.text_graph = Some(TextDecodeGraph::capture(
                 self.device,
                 text_vocab,
                 cand_k,
                 pos,
-                &mut caches,
+                &mut rt.caches,
                 |tok_d, pos_d, tc_d, c, out_l, out_i| {
                     model_ref.forward_decode_step_dev(tok_d, pos_d, tc_d, c, out_l, out_i, cand_k)
                 },
-            )?)
-        } else {
-            None
-        };
+            )?);
+        }
 
         let mut rng = StageRng::new(seed);
         let mut out_ids: Vec<u32> = Vec::new();
@@ -634,7 +711,7 @@ impl LoopedLm {
                     &mut rng,
                 )? as u32
             } else {
-                let g = text_graph.as_ref().unwrap();
+                let g = rt.text_graph.as_ref().unwrap();
                 let idx_1d = g.out_top_idx.squeeze(0)?;
                 let top_val = g.out_logits.squeeze(0)?.index_select(0, &idx_1d)?;
                 let idx_v: Vec<u32> = idx_1d.to_vec1()?;
@@ -654,11 +731,11 @@ impl LoopedLm {
                     }
                 }
             }
-            if let Some(ref mut g) = text_graph {
+            if let Some(ref mut g) = rt.text_graph {
                 g.run(next_id, pos)?;
                 pos += 1;
             } else {
-                cur_hidden = Some(self.forward_tokens(&[next_id], pos, &mut caches)?);
+                cur_hidden = Some(self.forward_tokens(&[next_id], pos, &mut rt.caches)?);
                 pos += 1;
             }
         }
@@ -731,43 +808,57 @@ impl LoopedLm {
         seed: u64,
         on_step: &mut dyn FnMut(usize, usize) -> bool,
     ) -> R<Vec<u32>> {
+        let block_size = drafter.block_size();
+        let mut rt = self.take_runtime(prefix_ids.len() + limit + block_size + 4, block_size)?;
+        let res = self.run_speculative_loop_with_rt(
+            &mut rt,
+            drafter,
+            prefix_ids,
+            limit,
+            cfg,
+            seed,
+            on_step,
+        );
+        self.runtime = Some(rt);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_speculative_loop_with_rt(
+        &mut self,
+        rt: &mut LmRuntime,
+        drafter: &mut DSparkDrafter,
+        prefix_ids: &[u32],
+        limit: usize,
+        cfg: SamplingStage,
+        seed: u64,
+        on_step: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> R<Vec<u32>> {
         drafter.reset()?;
         let taps_order = drafter.taps().to_vec();
         let block_size = drafter.block_size();
-        let cap = (prefix_ids.len() + limit + block_size + 4).max(4096);
-        self.rope.ensure_len(cap)?;
-        self.loop_boundary.ensure_len(cap)?;
-        let mut caches = self.new_caches(cap)?;
-        let mut step_snaps: Vec<Option<Vec<GdnState>>> = Vec::with_capacity(caches.len());
-        for c in &caches {
-            match c {
-                LayerCache::Linear(g) => {
-                    let mut v = Vec::with_capacity(block_size);
-                    for _ in 0..block_size {
-                        v.push(g.snapshot()?);
-                    }
-                    step_snaps.push(Some(v));
-                }
-                LayerCache::Full(_) => step_snaps.push(None),
-            }
+        if rt.full_valid_rows.as_ref().map(|t| t.dims()[0]) != Some(block_size + 1) {
+            rt.full_valid_rows = Some(Tensor::from_vec(
+                vec![(MUSIC_TOKEN_VOCAB + 1) as u32; block_size + 1],
+                vec![block_size + 1],
+                self.device,
+            )?);
         }
-        let full_valid_rows = Tensor::from_vec(
-            vec![(MUSIC_TOKEN_VOCAB + 1) as u32; block_size + 1],
-            vec![block_size + 1],
-            self.device,
-        )?;
+        let full_valid_rows = rt.full_valid_rows.as_ref().unwrap().clone();
         let cand_k = (cfg.top_k.max(256)).min(MUSIC_TOKEN_VOCAB + 1);
 
         let (prefill_h, prefill_taps) =
-            self.forward_tokens_inner(prefix_ids, 0, &mut caches, Some(&taps_order), false)?;
+            self.forward_tokens_inner(prefix_ids, 0, &mut rt.caches, Some(&taps_order), false)?;
         let mut pos = prefix_ids.len();
         let prefill_taps_t = prefill_taps.unwrap();
         let tap_dim = prefill_taps_t.dims()[2];
         drafter.append_taps(&prefill_taps_t)?;
 
-        let mut verify_graph = if self.device.is_cuda() {
+        if self.device.is_cuda()
+            && rt.verify_graph.as_ref().map(|g| (g.n_rows, g.cand_k)) != Some((block_size + 1, cand_k))
+        {
             let model_ref = &*self;
-            Some(VerifyGraph::capture(
+            rt.verify_graph = Some(VerifyGraph::capture(
                 self.device,
                 self.dtype,
                 block_size + 1,
@@ -775,8 +866,8 @@ impl LoopedLm {
                 cand_k,
                 tap_dim,
                 pos,
-                &mut caches,
-                &mut step_snaps,
+                &mut rt.caches,
+                &mut rt.step_snaps,
                 |toks_d, pos_d, lp_d, tc_d, c, snaps, out_l, out_i, out_t| {
                     model_ref.forward_verify_step_dev(
                         toks_d,
@@ -793,10 +884,8 @@ impl LoopedLm {
                         out_t,
                     )
                 },
-            )?)
-        } else {
-            None
-        };
+            )?);
+        }
 
         let mut rng = StageRng::new(seed);
         let mut music_tokens: Vec<u32> = Vec::with_capacity(limit.min(8192));
@@ -863,7 +952,7 @@ impl LoopedLm {
 
             let n_rows = verify_ids.len();
             let (target_logits, top_idx_all, taps_t) = if n_rows == block_size + 1 {
-                if let Some(ref mut vg) = verify_graph {
+                if let Some(ref mut vg) = rt.verify_graph {
                     vg.run(&verify_ids, pos)?;
                     (
                         vg.out_logits.clone(),
@@ -874,8 +963,8 @@ impl LoopedLm {
                     let (verify_h, taps_t) = self.forward_verify_with_taps(
                         &verify_ids,
                         pos,
-                        &mut caches,
-                        &mut step_snaps,
+                        &mut rt.caches,
+                        &mut rt.step_snaps,
                         &taps_order,
                     )?;
                     let verify_h2 = verify_h.squeeze(0)?.contiguous()?;
@@ -887,8 +976,8 @@ impl LoopedLm {
                 let (verify_h, taps_t) = self.forward_verify_with_taps(
                     &verify_ids,
                     pos,
-                    &mut caches,
-                    &mut step_snaps,
+                    &mut rt.caches,
+                    &mut rt.step_snaps,
                     &taps_order,
                 )?;
                 let verify_h2 = verify_h.squeeze(0)?.contiguous()?;
@@ -944,7 +1033,7 @@ impl LoopedLm {
             };
 
             let keep_len = accepted + 1;
-            for (c, s_opt) in caches.iter_mut().zip(step_snaps.iter()) {
+            for (c, s_opt) in rt.caches.iter_mut().zip(rt.step_snaps.iter()) {
                 match (c, s_opt) {
                     (LayerCache::Full(kv), _) => kv.set_len(pos + keep_len),
                     (LayerCache::Linear(gdn), Some(snaps)) if keep_len < verify_ids.len() => {

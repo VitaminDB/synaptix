@@ -196,7 +196,11 @@ impl FullAttention {
         let q_rot = rope.apply_dev(&q, pos_dev)?;
         let k_rot = rope.apply_dev(&k, pos_dev)?;
         let (k_buf, v_buf) = kv.append_dev(&k_rot, &v, pos_dev)?;
-        let attn = q_rot.flash_attention_dev(k_buf, v_buf, tcache_dev, self.scale, s > 1)?;
+        let attn = if s > 1 {
+            q_rot.flash_attention_prefill_dev(k_buf, v_buf, tcache_dev, self.scale, true)?
+        } else {
+            q_rot.flash_attention_dev(k_buf, v_buf, tcache_dev, self.scale, false)?
+        };
         let out = attn
             .transpose(1, 2)?
             .contiguous()?

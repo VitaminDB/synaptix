@@ -13,13 +13,18 @@ use crate::{
     FlashError, R,
 };
 
+struct SendGraph(Arc<CudaGraph>);
+unsafe impl Send for SendGraph {}
+unsafe impl Sync for SendGraph {}
+
 pub struct TextDecodeGraph {
     tok_dev: Tensor,
     pos_dev: Tensor,
     tcache_dev: Tensor,
     pub out_logits: Tensor,
     pub out_top_idx: Tensor,
-    graph: Arc<CudaGraph>,
+    pub cand_k: usize,
+    graph: SendGraph,
 }
 
 impl TextDecodeGraph {
@@ -71,7 +76,8 @@ impl TextDecodeGraph {
             tcache_dev,
             out_logits,
             out_top_idx,
-            graph,
+            cand_k,
+            graph: SendGraph(graph),
         })
     }
 
@@ -81,6 +87,7 @@ impl TextDecodeGraph {
         self.pos_dev.write_host_u32(&[p])?;
         self.tcache_dev.write_host_u32(&[p + 1])?;
         self.graph
+            .0
             .launch()
             .map_err(|e| FlashError::Input(format!("text graph launch: {e:?}")))
     }
@@ -94,8 +101,9 @@ pub struct VerifyGraph {
     pub out_logits: Tensor,
     pub out_top_idx: Tensor,
     pub out_taps: Tensor,
-    n_rows: usize,
-    graph: Arc<CudaGraph>,
+    pub n_rows: usize,
+    pub cand_k: usize,
+    graph: SendGraph,
 }
 
 impl VerifyGraph {
@@ -171,7 +179,8 @@ impl VerifyGraph {
             out_top_idx,
             out_taps,
             n_rows,
-            graph,
+            cand_k,
+            graph: SendGraph(graph),
         })
     }
 
@@ -183,6 +192,7 @@ impl VerifyGraph {
         self.loop_pos_dev.write_host_u32(&lp)?;
         self.tcache_dev.write_host_u32(&[p + self.n_rows as u32])?;
         self.graph
+            .0
             .launch()
             .map_err(|e| FlashError::Input(format!("verify graph launch: {e:?}")))
     }

@@ -47,6 +47,14 @@ impl GdnState {
         self.ssm_state.copy_from(&snap.ssm_state)?;
         Ok(())
     }
+
+    pub fn clear(&mut self) -> R<()> {
+        let zc = Tensor::zeros(self.conv_state.dims().to_vec(), self.conv_state.dtype(), self.conv_state.device())?;
+        let zs = Tensor::zeros(self.ssm_state.dims().to_vec(), self.ssm_state.dtype(), self.ssm_state.device())?;
+        self.conv_state.copy_from(&zc)?;
+        self.ssm_state.copy_from(&zs)?;
+        Ok(())
+    }
 }
 
 pub struct GatedDeltaNet {
