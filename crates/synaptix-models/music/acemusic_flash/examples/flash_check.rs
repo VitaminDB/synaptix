@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use synaptix_core::{device::Device, dtype::DType};
 use synaptix_music_acemusic_flash::{
@@ -8,12 +9,14 @@ use synaptix_music_acemusic_flash::{
     AceMusicFlash,
 };
 
-fn read_f32_bin(path: &str) -> Vec<f32> {
-    let bytes = std::fs::read(path).expect("read ref bin");
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+fn read_f32_bin(path: &str) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
 }
 
 fn stats(name: &str, a: &[f32], b: &[f32]) {
@@ -42,24 +45,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dev = Device::Cuda(0);
     let flash = AceMusicFlash::open(&bundle, dev)?;
 
-    let ref_noise = read_f32_bin("/tmp/ref_noise.bin");
-    let got_noise_t = seeded_noise(16, 42, Device::Cpu)?;
-    let got_noise: Vec<f32> = got_noise_t.flatten_all()?.to_vec1()?;
-    stats("seeded_noise(16, 42)", &got_noise, &ref_noise);
-
-    let ref_wav = read_f32_bin("/tmp/ref_wav.bin");
-    let lat8 = got_noise_t.narrow(0, 0, 8)?.contiguous()?;
-
-    for (label, dt) in [("decoder_f32_cuda", DType::F32), ("decoder_f16_cuda", DType::F16)] {
-        let dec_comp = Comp::open(&bundle, "decoder", dev)?;
-        let dec = FlashAudioDecoder::load(&dec_comp, &flash.config().decoder, dt)?;
-        let wav_pairs = dec.decode_chunk(&lat8)?;
-        let mut flat = Vec::with_capacity(wav_pairs.len() * 2);
-        for [l, r] in wav_pairs {
-            flat.push(l);
-            flat.push(r);
+    if let (Some(ref_noise), Some(ref_wav)) = (read_f32_bin("/tmp/ref_noise.bin"), read_f32_bin("/tmp/ref_wav.bin")) {
+        let got_noise_t = seeded_noise(16, 42, Device::Cpu)?;
+        let got_noise: Vec<f32> = got_noise_t.flatten_all()?.to_vec1()?;
+        stats("seeded_noise(16, 42)", &got_noise, &ref_noise);
+        let lat8 = got_noise_t.narrow(0, 0, 8)?.contiguous()?;
+        for (label, dt) in [("decoder_f32_cuda", DType::F32), ("decoder_f16_cuda", DType::F16)] {
+            let dec_comp = Comp::open(&bundle, "decoder", dev)?;
+            let dec = FlashAudioDecoder::load(&dec_comp, &flash.config().decoder, dt)?;
+            let wav_pairs = dec.decode_chunk(&lat8)?;
+            let mut flat = Vec::with_capacity(wav_pairs.len() * 2);
+            for [l, r] in wav_pairs {
+                flat.push(l);
+                flat.push(r);
+            }
+            stats(label, &flat, &ref_wav);
         }
-        stats(label, &flat, &ref_wav);
     }
+
+    let dec_comp = Comp::open(&bundle, "decoder", dev)?;
+    let dec = FlashAudioDecoder::load(&dec_comp, &flash.config().decoder, DType::F16)?;
+    let lat128 = seeded_noise(128, 42, Device::Cpu)?;
+    let _ = dec.decode_chunk(&lat128)?;
+    let t0 = Instant::now();
+    let _ = dec.decode_chunk(&lat128)?;
+    eprintln!("[bench] decoder_f16_cuda 128-frame chunk: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }

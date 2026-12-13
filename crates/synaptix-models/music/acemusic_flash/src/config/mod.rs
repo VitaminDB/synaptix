@@ -261,16 +261,71 @@ fn default_chunk_overlap() -> usize {
     32
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct DrafterConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    #[serde(default = "default_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default = "default_block_size")]
+    pub block_size: usize,
+    #[serde(default = "default_mask_token")]
+    pub mask_token_id: u32,
+    #[serde(default)]
+    pub rope_parameters: RopeParams,
+    #[serde(default)]
+    pub target_layer_ids: Vec<usize>,
+    #[serde(default)]
+    pub target_layer_ids_by_depth: std::collections::HashMap<String, Vec<usize>>,
+}
+
+fn default_block_size() -> usize {
+    8
+}
+
+fn default_mask_token() -> u32 {
+    248077
+}
+
+impl DrafterConfig {
+    pub fn taps_for_depth(&self, depth: usize) -> Vec<usize> {
+        if let Some(t) = self.target_layer_ids_by_depth.get(&depth.to_string()) {
+            if !t.is_empty() {
+                return t.clone();
+            }
+        }
+        if !self.target_layer_ids.is_empty() {
+            return self.target_layer_ids.clone();
+        }
+        match depth {
+            1 => vec![1, 6, 15, 18, 21],
+            3 => vec![1, 6, 31, 34, 37],
+            _ => vec![1, 6, 23, 26, 29],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FlashConfig {
     pub lm: Qwen35TowerConfig,
     pub loop_cfg: LoopConfig,
+    pub drafter: Option<DrafterConfig>,
     pub dit: DitConfig,
     pub decoder: DecoderConfig,
 }
 
 impl FlashConfig {
-    pub fn parse(lm_json: &[u8], loop_json: &[u8], dit_json: &[u8], dec_json: &[u8]) -> R<Self> {
+    pub fn parse(
+        lm_json: &[u8],
+        loop_json: &[u8],
+        drafter_json: Option<&[u8]>,
+        dit_json: &[u8],
+        dec_json: &[u8],
+    ) -> R<Self> {
         let lm_root: serde_json::Value =
             serde_json::from_slice(lm_json).map_err(|e| FlashError::Load(format!("lm config: {e}")))?;
         let lm_text = lm_root.get("text_config").unwrap_or(&lm_root);
@@ -278,10 +333,17 @@ impl FlashConfig {
             serde_json::from_value(lm_text.clone()).map_err(|e| FlashError::Load(format!("lm text_config: {e}")))?;
         let loop_cfg: LoopConfig =
             serde_json::from_slice(loop_json).map_err(|e| FlashError::Load(format!("loop config: {e}")))?;
+        let drafter = match drafter_json {
+            Some(bytes) => Some(
+                serde_json::from_slice(bytes)
+                    .map_err(|e| FlashError::Load(format!("drafter config: {e}")))?,
+            ),
+            None => None,
+        };
         let dit: DitConfig =
             serde_json::from_slice(dit_json).map_err(|e| FlashError::Load(format!("dit config: {e}")))?;
         let decoder: DecoderConfig =
             serde_json::from_slice(dec_json).map_err(|e| FlashError::Load(format!("decoder config: {e}")))?;
-        Ok(Self { lm, loop_cfg, dit, decoder })
+        Ok(Self { lm, loop_cfg, drafter, dit, decoder })
     }
 }

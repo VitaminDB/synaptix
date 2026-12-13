@@ -27,6 +27,20 @@ impl GdnState {
         let ssm_state = Tensor::zeros(vec![num_v, dk, dv], DType::F32, device)?;
         Ok(Self { conv_state, ssm_state })
     }
+
+    pub fn snapshot(&self) -> R<Self> {
+        let mut cs = Tensor::zeros(self.conv_state.dims().to_vec(), self.conv_state.dtype(), self.conv_state.device())?;
+        cs.copy_from(&self.conv_state)?;
+        let mut ss = Tensor::zeros(self.ssm_state.dims().to_vec(), self.ssm_state.dtype(), self.ssm_state.device())?;
+        ss.copy_from(&self.ssm_state)?;
+        Ok(Self { conv_state: cs, ssm_state: ss })
+    }
+
+    pub fn restore(&mut self, snap: &Self) -> R<()> {
+        self.conv_state.copy_from(&snap.conv_state)?;
+        self.ssm_state.copy_from(&snap.ssm_state)?;
+        Ok(())
+    }
 }
 
 pub struct GatedDeltaNet {
@@ -117,6 +131,7 @@ impl GatedDeltaNet {
             .narrow(2, self.conv_dim + self.value_dim + self.num_v, self.num_v)?
             .contiguous()?
             .to_dtype(DType::F16)?;
+        let chunk_size = if s <= 16 { 16 } else { 64 };
         let out = qkv.linear_attn_chunk_prefill(
             &self.conv_w_2d,
             &a,
@@ -130,7 +145,7 @@ impl GatedDeltaNet {
             self.dk,
             self.dv,
             self.conv_k,
-            64,
+            chunk_size,
             self.q_scale,
             true,
         )?;
@@ -174,6 +189,48 @@ impl GatedDeltaNet {
         self.out_proj.forward(&out3)
     }
 
+    pub fn forward_verify_steps(
+        &self,
+        h: &Tensor,
+        state: &mut GdnState,
+    ) -> R<(Tensor, Vec<GdnState>)> {
+        let s = h.dims()[1];
+        let all = self.in_proj_all.forward(h)?;
+        let mut outs: Vec<Tensor> = Vec::with_capacity(s);
+        let mut snaps: Vec<GdnState> = Vec::with_capacity(s);
+        for t in 0..s {
+            let row = all.narrow(1, t, 1)?.squeeze(0)?;
+            let qkv = row.narrow(1, 0, self.conv_dim)?;
+            let z = row.narrow(1, self.conv_dim, self.value_dim)?;
+            let a = row.narrow(1, self.conv_dim + self.value_dim, self.num_v)?;
+            let b = row.narrow(1, self.conv_dim + self.value_dim + self.num_v, self.num_v)?;
+            let out = qkv.linear_attn_decode_step(
+                &self.conv_w_2d,
+                &a,
+                &b,
+                &self.dt_bias,
+                &self.a_log,
+                &z,
+                &self.norm_w,
+                &mut state.conv_state,
+                &mut state.ssm_state,
+                self.num_k,
+                self.num_v,
+                self.dk,
+                self.dv,
+                self.conv_k,
+                self.q_scale,
+                self.eps,
+                false,
+            )?;
+            outs.push(out);
+            snaps.push(state.snapshot()?);
+        }
+        let refs: Vec<&Tensor> = outs.iter().collect();
+        let cat = Tensor::cat(&refs, 0)?.reshape(vec![1, s, self.value_dim])?;
+        Ok((self.out_proj.forward(&cat)?, snaps))
+    }
+
     pub fn forward_full(&self, h: &Tensor) -> R<Tensor> {
         let mut st = self.new_state(h.dtype(), h.device())?;
         self.forward_prefill(h, &mut st)
@@ -198,6 +255,7 @@ impl GatedDeltaNet {
             .contiguous()?
             .to_dtype(DType::F16)?;
         let mut state = self.new_state(dtype, h.device())?;
+        let chunk_size = if s <= 16 { 16 } else { 64 };
         let out = qkv.linear_attn_chunk_prefill(
             &self.conv_w_2d,
             &a,
@@ -211,7 +269,7 @@ impl GatedDeltaNet {
             self.dk,
             self.dv,
             self.conv_k,
-            64,
+            chunk_size,
             self.q_scale,
             true,
         )?;

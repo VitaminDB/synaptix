@@ -21,13 +21,12 @@ impl StageRng {
     }
 }
 
-pub fn sample_candidates(
+pub fn truncated_distribution(
     indices: &[u32],
     values: &[f32],
     recent_indices: &[usize],
     cfg: SamplingStage,
-    rng: &mut StageRng,
-) -> usize {
+) -> Vec<(usize, f32)> {
     let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(indices.len());
     let win_start = if cfg.window > 0 {
         recent_indices.len().saturating_sub(cfg.window)
@@ -51,11 +50,11 @@ pub fn sample_candidates(
         pairs.push((idx, v));
     }
     if pairs.is_empty() {
-        return 0;
+        return vec![(0, 1.0)];
     }
     pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     if cfg.temperature <= 1e-5 {
-        return pairs[0].0;
+        return vec![(pairs[0].0, 1.0)];
     }
     if cfg.top_k > 0 && cfg.top_k < pairs.len() {
         pairs.truncate(cfg.top_k);
@@ -70,7 +69,7 @@ pub fn sample_candidates(
         probs.push((idx, p));
     }
     if sum <= 0.0 || !sum.is_finite() {
-        return pairs[0].0;
+        return vec![(pairs[0].0, 1.0)];
     }
     let inv_sum = 1.0 / sum;
     for (_, p) in &mut probs {
@@ -95,13 +94,59 @@ pub fn sample_candidates(
             }
         }
     }
+    probs
+}
+
+pub fn sample_from_dist(probs: &[(usize, f32)], rng: &mut StageRng) -> usize {
+    if probs.is_empty() {
+        return 0;
+    }
     let r = rng.next_f32();
     let mut acc = 0.0f32;
-    for &(idx, p) in &probs {
+    for &(idx, p) in probs {
         acc += p;
         if r <= acc {
             return idx;
         }
     }
     probs[probs.len() - 1].0
+}
+
+pub fn prob_of(dist: &[(usize, f32)], target: usize) -> f32 {
+    dist.iter()
+        .find(|&&(idx, _)| idx == target)
+        .map(|&(_, p)| p)
+        .unwrap_or(0.0)
+}
+
+pub fn sample_residual(p_dist: &[(usize, f32)], q_dist: &[(usize, f32)], rng: &mut StageRng) -> usize {
+    let mut residual: Vec<(usize, f32)> = Vec::with_capacity(p_dist.len());
+    let mut sum = 0.0f32;
+    for &(idx, p) in p_dist {
+        let q = prob_of(q_dist, idx);
+        let d = (p - q).max(0.0);
+        if d > 0.0 {
+            residual.push((idx, d));
+            sum += d;
+        }
+    }
+    if sum <= 1e-9 || residual.is_empty() {
+        return sample_from_dist(p_dist, rng);
+    }
+    let inv = 1.0 / sum;
+    for (_, v) in &mut residual {
+        *v *= inv;
+    }
+    sample_from_dist(&residual, rng)
+}
+
+pub fn sample_candidates(
+    indices: &[u32],
+    values: &[f32],
+    recent_indices: &[usize],
+    cfg: SamplingStage,
+    rng: &mut StageRng,
+) -> usize {
+    let probs = truncated_distribution(indices, values, recent_indices, cfg);
+    sample_from_dist(&probs, rng)
 }

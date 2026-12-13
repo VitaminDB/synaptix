@@ -18,6 +18,31 @@ pub enum LayerCache {
     Linear(GdnState),
 }
 
+pub enum CacheSnapshot {
+    Full(usize),
+    Linear(GdnState),
+}
+
+impl LayerCache {
+    pub fn snapshot(&self) -> R<CacheSnapshot> {
+        match self {
+            LayerCache::Full(kv) => Ok(CacheSnapshot::Full(kv.len())),
+            LayerCache::Linear(gdn) => Ok(CacheSnapshot::Linear(gdn.snapshot()?)),
+        }
+    }
+
+    pub fn restore(&mut self, snap: &CacheSnapshot) -> R<()> {
+        match (self, snap) {
+            (LayerCache::Full(kv), CacheSnapshot::Full(len)) => {
+                kv.truncate(*len);
+                Ok(())
+            }
+            (LayerCache::Linear(gdn), CacheSnapshot::Linear(s)) => gdn.restore(s),
+            _ => unreachable!(),
+        }
+    }
+}
+
 pub enum Mixer {
     Full(FullAttention),
     Linear(GatedDeltaNet),
@@ -174,6 +199,26 @@ impl Qwen35Layer {
         let residual = hidden.add(&mixed)?;
         let post = self.post_attention_layernorm.forward(&residual)?;
         Ok(residual.add(&self.mlp.forward(&post)?)?)
+    }
+
+    pub fn forward_verify(
+        &self,
+        hidden: &Tensor,
+        rope: &RopeTable,
+        cache: &mut LayerCache,
+    ) -> R<(Tensor, Option<Vec<GdnState>>)> {
+        let norm = self.input_layernorm.forward(hidden)?;
+        let (mixed, snaps) = match (&self.mixer, cache) {
+            (Mixer::Full(a), LayerCache::Full(kv)) => (a.forward_cached(&norm, rope, kv)?, None),
+            (Mixer::Linear(g), LayerCache::Linear(st)) => {
+                let (m, s) = g.forward_verify_steps(&norm, st)?;
+                (m, Some(s))
+            }
+            _ => unreachable!(),
+        };
+        let residual = hidden.add(&mixed)?;
+        let post = self.post_attention_layernorm.forward(&residual)?;
+        Ok((residual.add(&self.mlp.forward(&post)?)?, snaps))
     }
 
     pub fn forward_full(

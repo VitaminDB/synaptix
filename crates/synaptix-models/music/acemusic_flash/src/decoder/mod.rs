@@ -240,11 +240,15 @@ impl FlashAudioDecoder {
                 dtype,
             )?);
         }
-        let output_conv_w = comp
+        let raw_out_w = comp
             .get("output_conv.weight", dtype)?
             .permute(vec![0, 3, 1, 2])?
             .contiguous()?;
-        let output_conv_b = comp.get("output_conv.bias", dtype)?;
+        let pad_w = Tensor::zeros(vec![6, raw_out_w.dims()[1], 7, 7], dtype, device)?;
+        let output_conv_w = Tensor::cat(&[&raw_out_w, &pad_w], 0)?;
+        let raw_out_b = comp.get("output_conv.bias", dtype)?;
+        let pad_b = Tensor::zeros(vec![6], dtype, device)?;
+        let output_conv_b = Tensor::cat(&[&raw_out_b, &pad_b], 0)?;
 
         let mut planner = FftPlanner::<f32>::new();
         let ifft = planner.plan_fft_inverse(cfg.fft_size);
@@ -279,14 +283,15 @@ impl FlashAudioDecoder {
         for block in &self.stream {
             h = block.forward(&h)?;
         }
-        Ok(conv2d(
+        let out8 = conv2d(
             &h,
             &self.output_conv_w,
             Some(&self.output_conv_b),
             (1, 1),
             (3, 3),
             (1, 1),
-        )?)
+        )?;
+        Ok(out8.narrow(1, 0, 2)?.contiguous()?)
     }
 
     fn spec_to_wav(&self, spec: &Tensor, original_length: usize) -> R<Vec<f32>> {

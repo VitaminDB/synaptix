@@ -1,3 +1,4 @@
+pub mod drafter;
 pub mod loop_state;
 pub mod sampler;
 
@@ -8,12 +9,16 @@ use synaptix_tokenizer::{hf::HfTokenizer, Tokenizer};
 
 use crate::{
     config::{
-        LoopConfig, Qwen35TowerConfig, SamplingStage, StageSampling, MAX_DURATION_SECONDS,
-        MUSIC_TOKEN_VOCAB,
+        DrafterConfig, LoopConfig, Qwen35TowerConfig, SamplingStage, StageSampling,
+        MAX_DURATION_SECONDS, MUSIC_TOKEN_VOCAB,
     },
     lm::{
+        drafter::DSparkDrafter,
         loop_state::LoopBoundary,
-        sampler::{sample_candidates, StageRng},
+        sampler::{
+            prob_of, sample_candidates, sample_from_dist, sample_residual, truncated_distribution,
+            StageRng,
+        },
     },
     loader::Comp,
     prompt::{
@@ -22,6 +27,7 @@ use crate::{
         resolve_auto_duration, DitCondition, PlanMetadata,
     },
     qwen35::{
+        gdn::GdnState,
         layer::{LayerCache, Qwen35Layer},
         norm::Qwen35RmsNorm,
         RopeTable,
@@ -59,6 +65,7 @@ pub struct LoopedLm {
     layers: Vec<Qwen35Layer>,
     norm: Qwen35RmsNorm,
     loop_boundary: LoopBoundary,
+    drafter: Option<DSparkDrafter>,
     rope: RopeTable,
     prelude_len: usize,
     core_len: usize,
@@ -73,9 +80,11 @@ pub struct LoopedLm {
 }
 
 impl LoopedLm {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         lm_comp: &Comp,
         loop_comp: &Comp,
+        drafter_opt: Option<(&Comp, &DrafterConfig)>,
         lm_cfg: &Qwen35TowerConfig,
         loop_cfg: &LoopConfig,
         tokenizer_bytes: &[u8],
@@ -143,6 +152,17 @@ impl LoopedLm {
             24576,
             dtype,
         )?;
+        let drafter = match drafter_opt {
+            Some((d_comp, d_cfg)) => Some(DSparkDrafter::load(
+                d_comp,
+                d_cfg,
+                depth,
+                music_first,
+                eos_id,
+                dtype,
+            )?),
+            None => None,
+        };
         let rope = RopeTable::new(
             lm_cfg.rotary_dim(),
             lm_cfg.rope_parameters.rope_theta,
@@ -160,6 +180,7 @@ impl LoopedLm {
             layers,
             norm,
             loop_boundary,
+            drafter,
             rope,
             prelude_len: loop_cfg.layout[0],
             core_len: loop_cfg.layout[1],
@@ -198,7 +219,9 @@ impl LoopedLm {
 
     fn logical_layout(&self) -> Vec<usize> {
         let mut out = Vec::with_capacity(
-            self.prelude_len + self.core_len * self.depth + (self.layers.len() - self.prelude_len - self.core_len),
+            self.prelude_len
+                + self.core_len * self.depth
+                + (self.layers.len() - self.prelude_len - self.core_len),
         );
         for i in 0..self.prelude_len {
             out.push(i);
@@ -214,12 +237,14 @@ impl LoopedLm {
         out
     }
 
-    pub fn forward_tokens(
+    fn forward_tokens_inner(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
         caches: &mut [LayerCache],
-    ) -> R<Tensor> {
+        tap_layers: Option<&[usize]>,
+        all_rows: bool,
+    ) -> R<(Tensor, Option<Tensor>)> {
         let len = tokens.len();
         self.rope.ensure_len(start_pos + len)?;
         self.loop_boundary.ensure_len(start_pos + len)?;
@@ -227,9 +252,24 @@ impl LoopedLm {
         let idx = Tensor::from_vec(ids_i64, vec![len], self.device)?;
         let mut hidden = self.embed_tokens.index_select(0, &idx)?.unsqueeze(0)?;
 
+        let mut captured: Vec<Option<Tensor>> = tap_layers
+            .map(|t| vec![None; t.len()])
+            .unwrap_or_default();
+        let mut maybe_capture = |lidx: usize, h: &Tensor| {
+            if let Some(taps) = tap_layers {
+                for (slot, &want) in taps.iter().enumerate() {
+                    if want == lidx {
+                        captured[slot] = Some(h.clone());
+                    }
+                }
+            }
+        };
+
         let mut logical_idx = 0usize;
         for phys in 0..self.prelude_len {
-            hidden = self.layers[phys].forward_cached(&hidden, &self.rope, &mut caches[logical_idx])?;
+            hidden =
+                self.layers[phys].forward_cached(&hidden, &self.rope, &mut caches[logical_idx])?;
+            maybe_capture(logical_idx, &hidden);
             logical_idx += 1;
         }
         let write = self.loop_boundary.compute_write(&hidden)?;
@@ -240,16 +280,135 @@ impl LoopedLm {
                 self.loop_boundary.inject_next(&hidden, &write)?
             };
             for phys in self.prelude_len..self.prelude_len + self.core_len {
-                hidden = self.layers[phys].forward_cached(&hidden, &self.rope, &mut caches[logical_idx])?;
+                hidden = self.layers[phys]
+                    .forward_cached(&hidden, &self.rope, &mut caches[logical_idx])?;
+                maybe_capture(logical_idx, &hidden);
                 logical_idx += 1;
             }
         }
         for phys in self.prelude_len + self.core_len..self.layers.len() {
-            hidden = self.layers[phys].forward_cached(&hidden, &self.rope, &mut caches[logical_idx])?;
+            hidden =
+                self.layers[phys].forward_cached(&hidden, &self.rope, &mut caches[logical_idx])?;
+            maybe_capture(logical_idx, &hidden);
             logical_idx += 1;
         }
-        let last = hidden.narrow(1, len - 1, 1)?.contiguous()?;
-        self.norm.forward(&last)
+
+        let tap_cat = if tap_layers.is_some() {
+            let mut parts: Vec<Tensor> = Vec::with_capacity(captured.len());
+            for c in captured {
+                parts.push(c.ok_or_else(|| FlashError::Input("missing tap layer".into()))?);
+            }
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            Some(Tensor::cat(&refs, 2)?)
+        } else {
+            None
+        };
+
+        let normed = if all_rows {
+            self.norm.forward(&hidden)?
+        } else {
+            let last = hidden.narrow(1, len - 1, 1)?.contiguous()?;
+            self.norm.forward(&last)?
+        };
+        Ok((normed, tap_cat))
+    }
+
+    fn forward_verify_with_taps(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        caches: &mut [LayerCache],
+        tap_layers: &[usize],
+    ) -> R<(Tensor, Tensor, Vec<Option<Vec<GdnState>>>)> {
+        let len = tokens.len();
+        self.rope.ensure_len(start_pos + len)?;
+        self.loop_boundary.ensure_len(start_pos + len)?;
+        let ids_i64: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        let idx = Tensor::from_vec(ids_i64, vec![len], self.device)?;
+        let mut hidden = self.embed_tokens.index_select(0, &idx)?.unsqueeze(0)?;
+
+        let mut captured: Vec<Option<Tensor>> = vec![None; tap_layers.len()];
+        let mut step_snaps: Vec<Option<Vec<GdnState>>> = Vec::with_capacity(caches.len());
+        let mut maybe_capture = |lidx: usize, h: &Tensor| {
+            for (slot, &want) in tap_layers.iter().enumerate() {
+                if want == lidx {
+                    captured[slot] = Some(h.clone());
+                }
+            }
+        };
+
+        let mut logical_idx = 0usize;
+        for phys in 0..self.prelude_len {
+            let (h, s) =
+                self.layers[phys].forward_verify(&hidden, &self.rope, &mut caches[logical_idx])?;
+            hidden = h;
+            step_snaps.push(s);
+            maybe_capture(logical_idx, &hidden);
+            logical_idx += 1;
+        }
+        let write = self.loop_boundary.compute_write(&hidden)?;
+        for visit in 0..self.depth {
+            hidden = if visit == 0 {
+                self.loop_boundary.inject_first(&write, start_pos, len)?
+            } else {
+                self.loop_boundary.inject_next(&hidden, &write)?
+            };
+            for phys in self.prelude_len..self.prelude_len + self.core_len {
+                let (h, s) = self.layers[phys]
+                    .forward_verify(&hidden, &self.rope, &mut caches[logical_idx])?;
+                hidden = h;
+                step_snaps.push(s);
+                maybe_capture(logical_idx, &hidden);
+                logical_idx += 1;
+            }
+        }
+        for phys in self.prelude_len + self.core_len..self.layers.len() {
+            let (h, s) =
+                self.layers[phys].forward_verify(&hidden, &self.rope, &mut caches[logical_idx])?;
+            hidden = h;
+            step_snaps.push(s);
+            maybe_capture(logical_idx, &hidden);
+            logical_idx += 1;
+        }
+
+        let mut parts: Vec<Tensor> = Vec::with_capacity(captured.len());
+        for c in captured {
+            parts.push(c.ok_or_else(|| FlashError::Input("missing tap layer".into()))?);
+        }
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        let tap_cat = Tensor::cat(&refs, 2)?;
+        let normed = self.norm.forward(&hidden)?;
+        Ok((normed, tap_cat, step_snaps))
+    }
+
+    pub fn forward_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        caches: &mut [LayerCache],
+    ) -> R<Tensor> {
+        let (normed, _) = self.forward_tokens_inner(tokens, start_pos, caches, None, false)?;
+        Ok(normed)
+    }
+
+    fn dist_from_logits_1d(
+        logits_row: &Tensor,
+        valid: &Tensor,
+        recent: &[usize],
+        cfg: SamplingStage,
+    ) -> R<Vec<(usize, f32)>> {
+        let logits_2d = logits_row.reshape(vec![1, logits_row.numel()])?.to_dtype(DType::F32)?;
+        let cand_k = (cfg.top_k.max(256)).min(logits_2d.dims()[1]);
+        if let Ok(top_idx) = logits_2d.topk_wide(valid, cand_k) {
+            let idx_1d = top_idx.squeeze(0)?;
+            let top_val = logits_2d.squeeze(0)?.index_select(0, &idx_1d)?;
+            let idx_v: Vec<u32> = idx_1d.to_vec1()?;
+            let val_v: Vec<f32> = top_val.to_vec1()?;
+            return Ok(truncated_distribution(&idx_v, &val_v, recent, cfg));
+        }
+        let all: Vec<f32> = logits_2d.flatten_all()?.to_vec1()?;
+        let idx_v: Vec<u32> = (0..all.len() as u32).collect();
+        Ok(truncated_distribution(&idx_v, &all, recent, cfg))
     }
 
     fn sample_from_head(
@@ -333,6 +492,9 @@ impl LoopedLm {
         seed: u64,
         on_step: &mut dyn FnMut(usize, usize) -> bool,
     ) -> R<Vec<u32>> {
+        if self.drafter.is_some() {
+            return self.sample_music_stage_speculative(prefix_ids, limit, cfg, seed, on_step);
+        }
         let mut caches = self.new_caches((prefix_ids.len() + limit).max(4096))?;
         let mut pos = 0usize;
         let mut last_h = self.forward_tokens(prefix_ids, pos, &mut caches)?;
@@ -365,6 +527,189 @@ impl LoopedLm {
         Ok(music_tokens)
     }
 
+    fn sample_music_stage_speculative(
+        &mut self,
+        prefix_ids: &[u32],
+        limit: usize,
+        cfg: SamplingStage,
+        seed: u64,
+        on_step: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> R<Vec<u32>> {
+        let mut drafter = self.drafter.take().unwrap();
+        let res = self.run_speculative_loop(&mut drafter, prefix_ids, limit, cfg, seed, on_step);
+        self.drafter = Some(drafter);
+        res
+    }
+
+    fn run_speculative_loop(
+        &mut self,
+        drafter: &mut DSparkDrafter,
+        prefix_ids: &[u32],
+        limit: usize,
+        cfg: SamplingStage,
+        seed: u64,
+        on_step: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> R<Vec<u32>> {
+        drafter.reset()?;
+        let taps_order = drafter.taps().to_vec();
+        let block_size = drafter.block_size();
+        let mut caches = self.new_caches((prefix_ids.len() + limit + block_size + 2).max(4096))?;
+
+        let (prefill_h, prefill_taps) =
+            self.forward_tokens_inner(prefix_ids, 0, &mut caches, Some(&taps_order), false)?;
+        let mut pos = prefix_ids.len();
+        drafter.append_taps(&prefill_taps.unwrap())?;
+
+        let mut rng = StageRng::new(seed);
+        let mut music_tokens: Vec<u32> = Vec::with_capacity(limit.min(8192));
+        let mut recent: Vec<usize> = Vec::new();
+
+        if !on_step(0, limit) {
+            return Err(FlashError::Cancelled);
+        }
+        let first_idx = self.sample_from_head(
+            &prefill_h,
+            &self.music_head,
+            &self.music_valid,
+            &recent,
+            cfg,
+            &mut rng,
+        )?;
+        if first_idx == MUSIC_TOKEN_VOCAB {
+            return Ok(music_tokens);
+        }
+        music_tokens.push(first_idx as u32);
+        recent.push(first_idx);
+        let mut anchor_id = self.music_first + first_idx as u32;
+
+        while music_tokens.len() < limit {
+            if !on_step(music_tokens.len(), limit) {
+                return Err(FlashError::Cancelled);
+            }
+            let remaining = limit - music_tokens.len();
+            let draft_k = block_size.min(remaining);
+
+            let draft_logits_all = drafter.forward_block_logits(
+                anchor_id,
+                &self.embed_tokens,
+                &self.music_head,
+                draft_k,
+            )?;
+
+            let mut draft_rows: Vec<usize> = Vec::with_capacity(draft_k);
+            let mut draft_ids: Vec<u32> = Vec::with_capacity(draft_k);
+            let mut draft_dists: Vec<Vec<(usize, f32)>> = Vec::with_capacity(draft_k);
+            let mut sim_recent = recent.clone();
+            let mut prev_id = anchor_id;
+            for i in 0..draft_k {
+                let row_l = draft_logits_all.narrow(0, i, 1)?.contiguous()?;
+                let bias = drafter.markov_bias_music(prev_id)?;
+                let biased = row_l.add(&bias)?;
+                let dist = Self::dist_from_logits_1d(&biased, &self.music_valid, &sim_recent, cfg)?;
+                let choice = sample_from_dist(&dist, &mut rng);
+                let tok_id = if choice == MUSIC_TOKEN_VOCAB {
+                    self.eos_id
+                } else {
+                    self.music_first + choice as u32
+                };
+                draft_rows.push(choice);
+                draft_ids.push(tok_id);
+                draft_dists.push(dist);
+                sim_recent.push(choice);
+                prev_id = tok_id;
+            }
+
+            let mut verify_ids = Vec::with_capacity(1 + draft_k);
+            verify_ids.push(anchor_id);
+            verify_ids.extend_from_slice(&draft_ids);
+
+            let (verify_h, taps_t, step_snaps) = self.forward_verify_with_taps(
+                &verify_ids,
+                pos,
+                &mut caches,
+                &taps_order,
+            )?;
+            let verify_h2 = verify_h.squeeze(0)?.contiguous()?;
+            let target_logits = verify_h2.linear(&self.music_head)?.to_dtype(DType::F32)?;
+            let n_rows = verify_ids.len();
+            let valid_rows =
+                Tensor::from_vec(vec![(MUSIC_TOKEN_VOCAB + 1) as u32; n_rows], vec![n_rows], self.device)?;
+            let cand_k = (cfg.top_k.max(256)).min(MUSIC_TOKEN_VOCAB + 1);
+            let top_idx_all = target_logits.topk_wide(&valid_rows, cand_k)?;
+
+            let mut target_dists: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n_rows);
+            let mut check_recent = recent.clone();
+            for r in 0..n_rows {
+                let idx_1d = top_idx_all.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+                let row_1d = target_logits.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+                let val_1d = row_1d.index_select(0, &idx_1d)?;
+                let idx_v: Vec<u32> = idx_1d.to_vec1()?;
+                let val_v: Vec<f32> = val_1d.to_vec1()?;
+                let dist = truncated_distribution(&idx_v, &val_v, &check_recent, cfg);
+                target_dists.push(dist);
+                if r < draft_k {
+                    check_recent.push(draft_rows[r]);
+                }
+            }
+
+            let mut accepted = 0usize;
+            for i in 0..draft_k {
+                let chosen = draft_rows[i];
+                let p = prob_of(&target_dists[i], chosen);
+                let q = prob_of(&draft_dists[i], chosen).max(1e-9);
+                let accept_p = (p / q).min(1.0);
+                if rng.next_f32() < accept_p {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let bonus_row = if accepted < draft_k {
+                sample_residual(&target_dists[accepted], &draft_dists[accepted], &mut rng)
+            } else {
+                sample_from_dist(&target_dists[draft_k], &mut rng)
+            };
+
+            let keep_len = accepted + 1;
+            if keep_len < verify_ids.len() {
+                for (c, s_opt) in caches.iter_mut().zip(step_snaps.iter()) {
+                    match (c, s_opt) {
+                        (LayerCache::Full(kv), _) => kv.truncate(pos + keep_len),
+                        (LayerCache::Linear(gdn), Some(snaps)) => gdn.restore(&snaps[keep_len - 1])?,
+                        _ => {}
+                    }
+                }
+            }
+            pos += keep_len;
+
+            let kept_taps = taps_t.narrow(1, 0, keep_len)?.contiguous()?;
+            drafter.append_taps(&kept_taps)?;
+
+            let mut hit_eos = false;
+            for &row in &draft_rows[..accepted] {
+                if row == MUSIC_TOKEN_VOCAB {
+                    hit_eos = true;
+                    break;
+                }
+                if music_tokens.len() < limit {
+                    music_tokens.push(row as u32);
+                    recent.push(row);
+                }
+            }
+            if hit_eos || bonus_row == MUSIC_TOKEN_VOCAB {
+                break;
+            }
+            if music_tokens.len() < limit {
+                music_tokens.push(bonus_row as u32);
+                recent.push(bonus_row);
+            }
+            anchor_id = self.music_first + bonus_row as u32;
+        }
+
+        Ok(music_tokens)
+    }
+
     pub fn generate(
         &mut self,
         req: &LmRequest,
@@ -372,7 +717,10 @@ impl LoopedLm {
     ) -> R<LmStageOutput> {
         let user = prepare_user_prompt(&req.caption, &req.lyrics)?;
         let chat = build_chat_prompt(&user, req.use_abc);
-        let max_dur = req.max_duration.unwrap_or(MAX_DURATION_SECONDS).min(MAX_DURATION_SECONDS);
+        let max_dur = req
+            .max_duration
+            .unwrap_or(MAX_DURATION_SECONDS)
+            .min(MAX_DURATION_SECONDS);
         let music_limit = code_generation_budget(req.duration.unwrap_or(max_dur))?;
 
         let mut given: BTreeMap<String, String> = BTreeMap::new();

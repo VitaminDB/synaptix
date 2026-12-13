@@ -25,6 +25,36 @@ impl KvState {
         self.len
     }
 
+    pub fn truncate(&mut self, new_len: usize) {
+        self.len = new_len.min(self.len);
+    }
+
+    pub fn active_kv(&self) -> R<(Tensor, Tensor)> {
+        Ok((self.k.narrow(2, 0, self.len)?, self.v.narrow(2, 0, self.len)?))
+    }
+
+    pub fn preview_with(&mut self, k_extra: &Tensor, v_extra: &Tensor) -> R<(Tensor, Tensor)> {
+        let add = k_extra.dims()[2];
+        if self.len + add > self.cap {
+            let next_cap = (self.len + add).next_power_of_two().max(self.cap * 2);
+            let num_kv = self.k.dims()[1];
+            let hd = self.k.dims()[3];
+            let mut k_buf = Tensor::zeros(vec![1, num_kv, next_cap, hd], self.k.dtype(), self.k.device())?;
+            let mut v_buf = Tensor::zeros(vec![1, num_kv, next_cap, hd], self.v.dtype(), self.v.device())?;
+            if self.len > 0 {
+                k_buf.kv_append_inplace(&self.k.narrow(2, 0, self.len)?.contiguous()?, 0)?;
+                v_buf.kv_append_inplace(&self.v.narrow(2, 0, self.len)?.contiguous()?, 0)?;
+            }
+            self.k = k_buf;
+            self.v = v_buf;
+            self.cap = next_cap;
+        }
+        self.k.kv_append_inplace(k_extra, self.len)?;
+        self.v.kv_append_inplace(v_extra, self.len)?;
+        let total = self.len + add;
+        Ok((self.k.narrow(2, 0, total)?, self.v.narrow(2, 0, total)?))
+    }
+
     pub fn append(&mut self, k_new: &Tensor, v_new: &Tensor) -> R<(Tensor, Tensor)> {
         let add = k_new.dims()[2];
         if self.len + add > self.cap {

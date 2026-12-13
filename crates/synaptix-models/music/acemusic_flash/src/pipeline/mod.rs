@@ -81,9 +81,16 @@ impl AceMusicFlash {
         let bundle = bundle.as_ref().to_path_buf();
         let lm_json = read_file(&bundle, "lm/config.json")?;
         let loop_json = read_file(&bundle, "lm/loop/config.json")?;
+        let drafter_json = read_file(&bundle, "drafter/config.json").ok();
         let dit_json = read_file(&bundle, "dit/config.json")?;
         let dec_json = read_file(&bundle, "decoder/config.json")?;
-        let config = FlashConfig::parse(&lm_json, &loop_json, &dit_json, &dec_json)?;
+        let config = FlashConfig::parse(
+            &lm_json,
+            &loop_json,
+            drafter_json.as_deref(),
+            &dit_json,
+            &dec_json,
+        )?;
         let compute_dtype = if device.is_cuda() {
             DType::BF16
         } else {
@@ -111,9 +118,19 @@ impl AceMusicFlash {
             let lm_tok = read_file(&self.bundle, "lm/tokenizer.json")?;
             let lm_comp = Comp::open(&self.bundle, "lm", self.device)?;
             let loop_comp = Comp::open(&self.bundle, "loop", self.device)?;
+            let drafter_comp = self
+                .config
+                .drafter
+                .as_ref()
+                .and_then(|_| Comp::open(&self.bundle, "drafter", self.device).ok())
+                .filter(|c| c.has("fc.weight"));
+            let drafter_arg = drafter_comp
+                .as_ref()
+                .zip(self.config.drafter.as_ref());
             let mut lm = LoopedLm::load(
                 &lm_comp,
                 &loop_comp,
+                drafter_arg,
                 &self.config.lm,
                 &self.config.loop_cfg,
                 &lm_tok,
