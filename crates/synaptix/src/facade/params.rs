@@ -312,7 +312,7 @@ pub fn param_schema(task: Task, arch: &str, id: &str, path: Option<&Path>) -> Ve
             "yue2" => yue2_params(),
             "ace_music_flash" => vec![
                 spec("lyrics", "Текст песни", "Пусто — инструментал", ParamKind::Text { multiline: true }, None),
-                duration(30.0, 600.0),
+                spec("duration", "Длительность, с", "Длина результата в секундах (0 — авто по тексту и стилю)", float(0.0, 600.0, 1.0, 0), f(0.0)),
                 steps(Some(15), "Шаги AB3 DiT (15 = 16 проходов)"),
                 seed(),
             ],
@@ -326,7 +326,7 @@ pub fn param_schema(task: Task, arch: &str, id: &str, path: Option<&Path>) -> Ve
                 };
                 vec![
                     spec("lyrics", "Текст песни", "Пусто — инструментал", ParamKind::Text { multiline: true }, None),
-                    duration(30.0, 240.0),
+                    spec("duration", "Длительность, с", "Длина результата в секундах (0 — авто по тексту и стилю)", float(0.0, 240.0, 1.0, 0), f(0.0)),
                     steps(Some(st), "Больше — качественнее и дольше"),
                     guidance(cfg, "CFG"),
                     seed(),
