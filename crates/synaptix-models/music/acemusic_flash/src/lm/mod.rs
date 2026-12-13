@@ -448,8 +448,8 @@ impl LoopedLm {
         pos_dev: &Tensor,
         tcache_dev: &Tensor,
         caches: &mut [LayerCache],
-        out_logits: &mut Tensor,
         out_top_idx: &mut Tensor,
+        out_top_val: &mut Tensor,
         cand_k: usize,
     ) -> R<()> {
         let mut hidden = self.embed_tokens.embed_gather(tok_dev)?.unsqueeze(0)?;
@@ -495,9 +495,14 @@ impl LoopedLm {
         let normed = self.norm.forward(&hidden)?;
         let h2 = normed.reshape(vec![1, normed.dims()[2]])?;
         let logits_f32 = h2.linear(&self.text_head)?.to_dtype(DType::F32)?;
-        let top_idx = logits_f32.topk_wide(&self.text_valid, cand_k)?;
-        out_logits.copy_from(&logits_f32)?;
+        let top_idx = logits_f32.topk_wide(&self.text_valid, cand_k)?.squeeze(0)?;
+        let vocab = logits_f32.dims()[1];
+        let top_val = logits_f32
+            .reshape(vec![vocab, 1])?
+            .embed_gather(&top_idx)?
+            .squeeze(1)?;
         out_top_idx.copy_from(&top_idx)?;
+        out_top_val.copy_from(&top_val)?;
         Ok(())
     }
 
@@ -513,8 +518,8 @@ impl LoopedLm {
         tap_layers: &[usize],
         valid_rows: &Tensor,
         cand_k: usize,
-        out_logits: &mut Tensor,
         out_top_idx: &mut Tensor,
+        out_top_val: &mut Tensor,
         out_taps: &mut Tensor,
     ) -> R<()> {
         let mut hidden = self.embed_tokens.embed_gather(toks_dev)?.unsqueeze(0)?;
@@ -581,8 +586,18 @@ impl LoopedLm {
         let h2 = normed.squeeze(0)?.contiguous()?;
         let logits_f32 = h2.linear(&self.music_head)?.to_dtype(DType::F32)?;
         let top_idx = logits_f32.topk_wide(valid_rows, cand_k)?;
-        out_logits.copy_from(&logits_f32)?;
+        let n_rows = logits_f32.dims()[0];
+        let vocab = logits_f32.dims()[1];
+        let mut val_rows: Vec<Tensor> = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let idx_r = top_idx.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+            let row_col = logits_f32.narrow(0, r, 1)?.contiguous()?.reshape(vec![vocab, 1])?;
+            val_rows.push(row_col.embed_gather(&idx_r)?.reshape(vec![1, cand_k])?);
+        }
+        let val_refs: Vec<&Tensor> = val_rows.iter().collect();
+        let top_val = Tensor::cat(&val_refs, 0)?;
         out_top_idx.copy_from(&top_idx)?;
+        out_top_val.copy_from(&top_val)?;
         out_taps.copy_from(&tap_cat)?;
         Ok(())
     }
@@ -603,11 +618,12 @@ impl LoopedLm {
         recent: &[usize],
         cfg: SamplingStage,
     ) -> R<Vec<(usize, f32)>> {
-        let logits_2d = logits_row.reshape(vec![1, logits_row.numel()])?.to_dtype(DType::F32)?;
-        let cand_k = (cfg.top_k.max(256)).min(logits_2d.dims()[1]);
+        let vocab = logits_row.numel();
+        let logits_2d = logits_row.reshape(vec![1, vocab])?.to_dtype(DType::F32)?;
+        let cand_k = (cfg.top_k.max(256)).min(vocab);
         let top_idx = logits_2d.topk_wide(valid, cand_k)?;
         let idx_1d = top_idx.squeeze(0)?;
-        let top_val = logits_2d.squeeze(0)?.index_select(0, &idx_1d)?;
+        let top_val = logits_2d.reshape(vec![vocab, 1])?.embed_gather(&idx_1d)?.squeeze(1)?;
         let idx_v: Vec<u32> = idx_1d.to_vec1()?;
         let val_v: Vec<f32> = top_val.to_vec1()?;
         Ok(truncated_distribution(&idx_v, &val_v, recent, cfg))
@@ -624,10 +640,11 @@ impl LoopedLm {
     ) -> R<usize> {
         let h2 = last_hidden.reshape(vec![1, last_hidden.dims()[2]])?;
         let logits_f32 = h2.linear(head)?.to_dtype(DType::F32)?;
-        let cand_k = (cfg.top_k.max(256)).min(logits_f32.dims()[1]);
+        let vocab = logits_f32.dims()[1];
+        let cand_k = (cfg.top_k.max(256)).min(vocab);
         let top_idx = logits_f32.topk_wide(valid, cand_k)?;
         let idx_1d = top_idx.squeeze(0)?;
-        let top_val = logits_f32.squeeze(0)?.index_select(0, &idx_1d)?;
+        let top_val = logits_f32.reshape(vec![vocab, 1])?.embed_gather(&idx_1d)?.squeeze(1)?;
         let idx_v: Vec<u32> = idx_1d.to_vec1()?;
         let val_v: Vec<f32> = top_val.to_vec1()?;
         Ok(sample_candidates(&idx_v, &val_v, recent, cfg, rng))
@@ -683,12 +700,11 @@ impl LoopedLm {
             let model_ref = &*self;
             rt.text_graph = Some(TextDecodeGraph::capture(
                 self.device,
-                text_vocab,
                 cand_k,
                 pos,
                 &mut rt.caches,
-                |tok_d, pos_d, tc_d, c, out_l, out_i| {
-                    model_ref.forward_decode_step_dev(tok_d, pos_d, tc_d, c, out_l, out_i, cand_k)
+                |tok_d, pos_d, tc_d, c, out_i, out_v| {
+                    model_ref.forward_decode_step_dev(tok_d, pos_d, tc_d, c, out_i, out_v, cand_k)
                 },
             )?);
         }
@@ -712,10 +728,8 @@ impl LoopedLm {
                 )? as u32
             } else {
                 let g = rt.text_graph.as_ref().unwrap();
-                let idx_1d = g.out_top_idx.squeeze(0)?;
-                let top_val = g.out_logits.squeeze(0)?.index_select(0, &idx_1d)?;
-                let idx_v: Vec<u32> = idx_1d.to_vec1()?;
-                let val_v: Vec<f32> = top_val.to_vec1()?;
+                let idx_v: Vec<u32> = g.out_top_idx.to_vec1()?;
+                let val_v: Vec<f32> = g.out_top_val.to_vec1()?;
                 sample_candidates(&idx_v, &val_v, &recent, cfg, &mut rng) as u32
             };
             out_ids.push(next_id);
@@ -862,13 +876,12 @@ impl LoopedLm {
                 self.device,
                 self.dtype,
                 block_size + 1,
-                MUSIC_TOKEN_VOCAB + 1,
                 cand_k,
                 tap_dim,
                 pos,
                 &mut rt.caches,
                 &mut rt.step_snaps,
-                |toks_d, pos_d, lp_d, tc_d, c, snaps, out_l, out_i, out_t| {
+                |toks_d, pos_d, lp_d, tc_d, c, snaps, out_i, out_v, out_t| {
                     model_ref.forward_verify_step_dev(
                         toks_d,
                         pos_d,
@@ -879,8 +892,8 @@ impl LoopedLm {
                         &taps_order,
                         &full_valid_rows,
                         cand_k,
-                        out_l,
                         out_i,
+                        out_v,
                         out_t,
                     )
                 },
@@ -951,12 +964,12 @@ impl LoopedLm {
             verify_ids.extend_from_slice(&draft_ids);
 
             let n_rows = verify_ids.len();
-            let (target_logits, top_idx_all, taps_t) = if n_rows == block_size + 1 {
+            let (top_idx_all, top_val_all, taps_t) = if n_rows == block_size + 1 {
                 if let Some(ref mut vg) = rt.verify_graph {
                     vg.run(&verify_ids, pos)?;
                     (
-                        vg.out_logits.clone(),
                         vg.out_top_idx.clone(),
+                        vg.out_top_val.clone(),
                         vg.out_taps.clone(),
                     )
                 } else {
@@ -970,7 +983,15 @@ impl LoopedLm {
                     let verify_h2 = verify_h.squeeze(0)?.contiguous()?;
                     let target_logits = verify_h2.linear(&self.music_head)?.to_dtype(DType::F32)?;
                     let top_idx_all = target_logits.topk_wide(&full_valid_rows, cand_k)?;
-                    (target_logits, top_idx_all, taps_t)
+                    let vocab = target_logits.dims()[1];
+                    let mut val_rows: Vec<Tensor> = Vec::with_capacity(n_rows);
+                    for r in 0..n_rows {
+                        let idx_r = top_idx_all.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+                        let row_col = target_logits.narrow(0, r, 1)?.contiguous()?.reshape(vec![vocab, 1])?;
+                        val_rows.push(row_col.embed_gather(&idx_r)?.reshape(vec![1, cand_k])?);
+                    }
+                    let val_refs: Vec<&Tensor> = val_rows.iter().collect();
+                    (top_idx_all, Tensor::cat(&val_refs, 0)?, taps_t)
                 }
             } else {
                 let (verify_h, taps_t) = self.forward_verify_with_taps(
@@ -984,16 +1005,16 @@ impl LoopedLm {
                 let target_logits = verify_h2.linear(&self.music_head)?.to_dtype(DType::F32)?;
                 let valid_rows = full_valid_rows.narrow(0, 0, n_rows)?.contiguous()?;
                 let top_idx_all = target_logits.topk_wide(&valid_rows, cand_k)?;
-                (target_logits, top_idx_all, taps_t)
+                let vocab = target_logits.dims()[1];
+                let mut val_rows: Vec<Tensor> = Vec::with_capacity(n_rows);
+                for r in 0..n_rows {
+                    let idx_r = top_idx_all.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
+                    let row_col = target_logits.narrow(0, r, 1)?.contiguous()?.reshape(vec![vocab, 1])?;
+                    val_rows.push(row_col.embed_gather(&idx_r)?.reshape(vec![1, cand_k])?);
+                }
+                let val_refs: Vec<&Tensor> = val_rows.iter().collect();
+                (top_idx_all, Tensor::cat(&val_refs, 0)?, taps_t)
             };
-            let mut val_rows: Vec<Tensor> = Vec::with_capacity(n_rows);
-            for r in 0..n_rows {
-                let idx_1d = top_idx_all.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
-                let row_1d = target_logits.narrow(0, r, 1)?.squeeze(0)?.contiguous()?;
-                val_rows.push(row_1d.index_select(0, &idx_1d)?.unsqueeze(0)?);
-            }
-            let val_refs: Vec<&Tensor> = val_rows.iter().collect();
-            let top_val_all = Tensor::cat(&val_refs, 0)?;
             let all_idx_v: Vec<u32> = top_idx_all.flatten_all()?.to_vec1()?;
             let all_val_v: Vec<f32> = top_val_all.flatten_all()?.to_vec1()?;
 

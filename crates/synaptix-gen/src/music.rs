@@ -369,11 +369,16 @@ pub fn minimax3(model: &Path, device: Device, req: &MusicRequest, cancel: Arc<At
     })
 }
 
-pub fn ace_music_flash(model: &Path, device: Device, req: &MusicRequest, cancel: Arc<AtomicBool>, progress: &mut dyn FnMut(usize, usize)) -> R<MusicOutput> {
-    use synaptix_music_acemusic_flash::{AceMusicFlash, FlashRequest, FlowSampler};
+pub use synaptix_music_acemusic_flash::AceMusicFlash;
+
+pub fn ace_music_flash_open(model: &Path, device: Device) -> R<AceMusicFlash> {
     synaptix_kernels_cpu::ensure_registered();
     synaptix_kernels_cuda::ensure_registered();
-    let m = AceMusicFlash::open(model, device).map_err(|e| e.to_string())?;
+    AceMusicFlash::open(model, device).map_err(|e| e.to_string())
+}
+
+pub fn ace_music_flash_run(m: &AceMusicFlash, req: &MusicRequest, cancel: Arc<AtomicBool>, progress: &mut dyn FnMut(usize, usize)) -> R<MusicOutput> {
+    use synaptix_music_acemusic_flash::{FlashRequest, FlowSampler};
     let duration = if req.seconds == 0 { None } else { Some((req.seconds as f64).min(600.0)) };
     let steps = req.steps.filter(|&s| s > 0).unwrap_or(15);
     let r = FlashRequest {
@@ -413,6 +418,11 @@ pub fn ace_music_flash(model: &Path, device: Device, req: &MusicRequest, cancel:
         score: out.abc,
         notes: Vec::new(),
     })
+}
+
+pub fn ace_music_flash(model: &Path, device: Device, req: &MusicRequest, cancel: Arc<AtomicBool>, progress: &mut dyn FnMut(usize, usize)) -> R<MusicOutput> {
+    let m = ace_music_flash_open(model, device)?;
+    ace_music_flash_run(&m, req, cancel, progress)
 }
 
 pub fn wav_bytes(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {

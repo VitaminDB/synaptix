@@ -21,8 +21,8 @@ pub struct TextDecodeGraph {
     tok_dev: Tensor,
     pos_dev: Tensor,
     tcache_dev: Tensor,
-    pub out_logits: Tensor,
     pub out_top_idx: Tensor,
+    pub out_top_val: Tensor,
     pub cand_k: usize,
     graph: SendGraph,
 }
@@ -30,7 +30,6 @@ pub struct TextDecodeGraph {
 impl TextDecodeGraph {
     pub fn capture<F>(
         device: Device,
-        vocab: usize,
         cand_k: usize,
         init_pos: usize,
         caches: &mut [LayerCache],
@@ -47,8 +46,8 @@ impl TextDecodeGraph {
         let tok_dev = Tensor::zeros(vec![1], DType::U32, device)?;
         let pos_dev = Tensor::from_vec(vec![p0], vec![1], device)?;
         let tcache_dev = Tensor::from_vec(vec![p0 + 1], vec![1], device)?;
-        let mut out_logits = Tensor::zeros(vec![1, vocab], DType::F32, device)?;
-        let mut out_top_idx = Tensor::zeros(vec![1, cand_k], DType::U32, device)?;
+        let mut out_top_idx = Tensor::zeros(vec![cand_k], DType::U32, device)?;
+        let mut out_top_val = Tensor::zeros(vec![cand_k], DType::F32, device)?;
 
         let saved = snapshot_linear(caches)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
@@ -60,8 +59,8 @@ impl TextDecodeGraph {
                     &pos_dev,
                     &tcache_dev,
                     caches,
-                    &mut out_logits,
                     &mut out_top_idx,
+                    &mut out_top_val,
                 )
                 .map_err(|e| InferError::Other(e.to_string()))
             })
@@ -74,8 +73,8 @@ impl TextDecodeGraph {
             tok_dev,
             pos_dev,
             tcache_dev,
-            out_logits,
             out_top_idx,
+            out_top_val,
             cand_k,
             graph: SendGraph(graph),
         })
@@ -98,8 +97,8 @@ pub struct VerifyGraph {
     pos_dev: Tensor,
     loop_pos_dev: Tensor,
     tcache_dev: Tensor,
-    pub out_logits: Tensor,
     pub out_top_idx: Tensor,
+    pub out_top_val: Tensor,
     pub out_taps: Tensor,
     pub n_rows: usize,
     pub cand_k: usize,
@@ -112,7 +111,6 @@ impl VerifyGraph {
         device: Device,
         dtype: DType,
         n_rows: usize,
-        vocab: usize,
         cand_k: usize,
         tap_dim: usize,
         init_pos: usize,
@@ -143,8 +141,8 @@ impl VerifyGraph {
         let init_lp: Vec<u32> = (0..n_rows as u32).map(|i| p0 + i).collect();
         let loop_pos_dev = Tensor::from_vec(init_lp, vec![n_rows], device)?;
         let tcache_dev = Tensor::from_vec(vec![p0 + n_rows as u32], vec![1], device)?;
-        let mut out_logits = Tensor::zeros(vec![n_rows, vocab], DType::F32, device)?;
         let mut out_top_idx = Tensor::zeros(vec![n_rows, cand_k], DType::U32, device)?;
+        let mut out_top_val = Tensor::zeros(vec![n_rows, cand_k], DType::F32, device)?;
         let mut out_taps = Tensor::zeros(vec![1, n_rows, tap_dim], dtype, device)?;
 
         let saved = snapshot_linear(caches)?;
@@ -159,8 +157,8 @@ impl VerifyGraph {
                     &tcache_dev,
                     caches,
                     step_snaps,
-                    &mut out_logits,
                     &mut out_top_idx,
+                    &mut out_top_val,
                     &mut out_taps,
                 )
                 .map_err(|e| InferError::Other(e.to_string()))
@@ -175,8 +173,8 @@ impl VerifyGraph {
             pos_dev,
             loop_pos_dev,
             tcache_dev,
-            out_logits,
             out_top_idx,
+            out_top_val,
             out_taps,
             n_rows,
             cand_k,
