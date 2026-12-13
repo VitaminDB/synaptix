@@ -1,0 +1,23 @@
+[package]
+name = "synaptix-music-acemusic-flash"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "ACE Music V1 Flash: looped Qwen3.5 2B LM + 2B bidirectional Qwen3.5 flow-matching DiT + EAR-VAE2 48 kHz stereo spectral decoder."
+
+[dev-dependencies]
+synaptix-kernels-cpu = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }
+
+[dependencies]
+synaptix-core      = { workspace = true }
+synaptix-ops       = { workspace = true }
+synaptix-audio     = { workspace = true }
+synaptix-io        = { workspace = true }
+synaptix-bundle    = { workspace = true }
+synaptix-tokenizer = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+thiserror          = { workspace = true }
+num-complex        = "0.4"

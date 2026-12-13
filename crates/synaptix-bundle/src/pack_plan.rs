@@ -926,6 +926,9 @@ fn guess_purpose(
     // YuE2 подписан как `YuE2ForCausalLM`, но песни — не текст: без этой
     // проверки бандл получал назначение «text-generation», и в каталогах
     // моделей он лежал бы среди чат-LLM.
+    if config.and_then(|v| v.get("model")).and_then(|v| v.as_str()) == Some("ace-music-v1-flash") {
+        return ("music".to_string(), Guess::ConfigJson);
+    }
     let model_type = config
         .and_then(|v| v.get("model_type"))
         .and_then(|v| v.as_str())

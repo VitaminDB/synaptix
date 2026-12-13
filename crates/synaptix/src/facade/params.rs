@@ -310,6 +310,12 @@ pub fn param_schema(task: Task, arch: &str, id: &str, path: Option<&Path>) -> Ve
         },
         Task::Music => match arch.as_str() {
             "yue2" => yue2_params(),
+            "ace_music_flash" => vec![
+                spec("lyrics", "Текст песни", "Пусто — инструментал", ParamKind::Text { multiline: true }, None),
+                duration(30.0, 600.0),
+                steps(Some(15), "Шаги AB3 DiT (15 = 16 проходов)"),
+                seed(),
+            ],
             _ => {
                 let (st, cfg) = if id.contains("turbo") {
                     (8, 1.0)

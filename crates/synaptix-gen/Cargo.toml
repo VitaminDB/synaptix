@@ -17,6 +17,7 @@ synaptix-image-flux2  = { workspace = true }
 synaptix-image-qwen   = { workspace = true }
 synaptix-image-qwen21 = { workspace = true }
 synaptix-music-acestep = { workspace = true }
+synaptix-music-acemusic-flash = { workspace = true }
 synaptix-music-yue2   = { workspace = true }
 synaptix-music-minimax3 = { workspace = true }
 synaptix-music-sheetsage2 = { workspace = true }

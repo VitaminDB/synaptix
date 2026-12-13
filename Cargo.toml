@@ -67,6 +67,7 @@ members = [
     "crates/synaptix-models/tts/seedvc",
     "crates/synaptix-models/llm/lfm3",
     "crates/synaptix-models/music/acestep",
+    "crates/synaptix-models/music/acemusic_flash",
     "crates/synaptix-models/music/yue2",
     "crates/synaptix-models/music/minimax3",
     "crates/synaptix-models/music/sheetsage2",
@@ -251,6 +252,7 @@ synaptix-video-ltx23  = { path = "crates/synaptix-models/video/ltx23" }
 synaptix-video-minimax-h3 = { path = "crates/synaptix-models/video/minimax_h3" }
 synaptix-tts-voxcpm   = { path = "crates/synaptix-models/tts/voxcpm" }
 synaptix-music-acestep = { path = "crates/synaptix-models/music/acestep" }
+synaptix-music-acemusic-flash = { path = "crates/synaptix-models/music/acemusic_flash" }
 synaptix-music-yue2   = { path = "crates/synaptix-models/music/yue2" }
 synaptix-music-minimax3 = { path = "crates/synaptix-models/music/minimax3" }
 synaptix-music-sheetsage2 = { path = "crates/synaptix-models/music/sheetsage2" }

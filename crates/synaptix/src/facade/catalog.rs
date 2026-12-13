@@ -61,6 +61,7 @@ fn pretty(stem: &str) -> String {
         ("minimax-h3-ref2va", "MiniMax H3 (по образцу)"),
         ("acestep_v15_xl_base", "ACE-Step 1.5 XL"),
         ("acestep_v15_xl_turbo", "ACE-Step 1.5 XL turbo"),
+        ("ace-music-v1-flash", "ACE Music V1 Flash"),
         ("yue2-3b", "YuE 2 3B"),
         ("omnivoice", "OmniVoice"),
         ("vibevoice-1.5b", "VibeVoice 1.5B"),
@@ -267,6 +268,7 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
                 Some(p)
             }
             "minimax_music3" => Some(single(f, Task::Music, "minimax_music3", "Песни по тексту и описанию, до 6 минут (MiniMax Music 3)")),
+            "ace_music_flash" => Some(single(f, Task::Music, "ace_music_flash", "Песни и инструментал до 10 минут, 48 кГц стерео (ACE Music V1 Flash)")),
             "acestep" => {
                 let mut p = single(f, Task::Music, "acestep", "Музыка и песни по описанию и тексту");
                 p.components.extend(ace_lm_big.iter().map(|x| ("lm".to_string(), x.clone())));

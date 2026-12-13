@@ -369,6 +369,52 @@ pub fn minimax3(model: &Path, device: Device, req: &MusicRequest, cancel: Arc<At
     })
 }
 
+pub fn ace_music_flash(model: &Path, device: Device, req: &MusicRequest, cancel: Arc<AtomicBool>, progress: &mut dyn FnMut(usize, usize)) -> R<MusicOutput> {
+    use synaptix_music_acemusic_flash::{AceMusicFlash, FlashRequest, FlowSampler};
+    synaptix_kernels_cpu::ensure_registered();
+    synaptix_kernels_cuda::ensure_registered();
+    let m = AceMusicFlash::open(model, device).map_err(|e| e.to_string())?;
+    let duration = if req.seconds == 0 { None } else { Some((req.seconds as f64).min(600.0)) };
+    let steps = req.steps.filter(|&s| s > 0).unwrap_or(15);
+    let r = FlashRequest {
+        caption: req.prompt.clone(),
+        lyrics: req.lyrics.clone(),
+        duration,
+        use_abc: true,
+        seed: req.seed,
+        steps,
+        sampler: FlowSampler::Ab3,
+        ..Default::default()
+    };
+    let out = m
+        .generate(&r, &mut |stage, i, n| {
+            let total = 1000usize;
+            let pct = match stage {
+                "plan" => (i * 50) / n.max(1),
+                "abc" => 50 + (i * 100) / n.max(1),
+                "music" => 150 + (i * 450) / n.max(1),
+                "dit" => 600 + (i * 300) / n.max(1),
+                "decode" => 900 + (i * 100) / n.max(1),
+                _ => 0,
+            };
+            progress(pct.min(total), total);
+            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .map_err(|e| e.to_string())?;
+    let secs = out.pcm.len() as f64 / 2.0 / out.sample_rate as f64;
+    Ok(MusicOutput {
+        label: format!(
+            "ACE Music V1 Flash, {secs:.0} с, {steps} шагов (LM {:.1} с, DiT {:.1} с, дек. {:.1} с)",
+            out.lm_seconds, out.dit_seconds, out.decode_seconds
+        ),
+        samples: out.pcm,
+        sample_rate: out.sample_rate,
+        channels: out.channels,
+        score: out.abc,
+        notes: Vec::new(),
+    })
+}
+
 pub fn wav_bytes(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
     let mut w = Vec::with_capacity(44 + samples.len() * 2);
