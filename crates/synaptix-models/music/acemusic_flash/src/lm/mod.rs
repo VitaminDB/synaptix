@@ -13,7 +13,7 @@ use crate::{
     },
     lm::{
         loop_state::LoopBoundary,
-        sampler::{sample_logits, StageRng},
+        sampler::{sample_candidates, StageRng},
     },
     loader::Comp,
     prompt::{
@@ -52,7 +52,10 @@ pub struct LmRequest {
 
 pub struct LoopedLm {
     embed_tokens: Tensor,
+    text_head: Tensor,
     music_head: Tensor,
+    text_valid: Tensor,
+    music_valid: Tensor,
     layers: Vec<Qwen35Layer>,
     norm: Qwen35RmsNorm,
     loop_boundary: LoopBoundary,
@@ -61,7 +64,6 @@ pub struct LoopedLm {
     core_len: usize,
     depth: usize,
     music_first: u32,
-    music_last: u32,
     eos_id: u32,
     think_end_id: u32,
     abc_end_id: Option<u32>,
@@ -105,11 +107,16 @@ impl LoopedLm {
         let abc_end_id = tokenizer.token_to_id("</abc>");
 
         let embed_tokens = lm_comp.get("model.language_model.embed_tokens.weight", dtype)?;
+        let text_head = embed_tokens
+            .narrow(0, 0, music_first as usize)?
+            .contiguous()?;
         let music_rows = embed_tokens
             .narrow(0, music_first as usize, MUSIC_TOKEN_VOCAB)?
             .contiguous()?;
         let eos_row = embed_tokens.narrow(0, eos_id as usize, 1)?.contiguous()?;
         let music_head = Tensor::cat(&[&music_rows, &eos_row], 0)?;
+        let text_valid = Tensor::from_vec(vec![music_first], vec![1], device)?;
+        let music_valid = Tensor::from_vec(vec![(MUSIC_TOKEN_VOCAB + 1) as u32], vec![1], device)?;
 
         let mut layers = Vec::with_capacity(lm_cfg.num_hidden_layers);
         for i in 0..lm_cfg.num_hidden_layers {
@@ -146,7 +153,10 @@ impl LoopedLm {
 
         Ok(Self {
             embed_tokens,
+            text_head,
             music_head,
+            text_valid,
+            music_valid,
             layers,
             norm,
             loop_boundary,
@@ -155,7 +165,6 @@ impl LoopedLm {
             core_len: loop_cfg.layout[1],
             depth,
             music_first,
-            music_last,
             eos_id,
             think_end_id,
             abc_end_id,
@@ -243,22 +252,28 @@ impl LoopedLm {
         self.norm.forward(&last)
     }
 
-    fn text_logits(&self, last_hidden: &Tensor) -> R<Vec<f32>> {
+    fn sample_from_head(
+        &self,
+        last_hidden: &Tensor,
+        head: &Tensor,
+        valid: &Tensor,
+        recent: &[usize],
+        cfg: SamplingStage,
+        rng: &mut StageRng,
+    ) -> R<usize> {
         let h2 = last_hidden.reshape(vec![1, last_hidden.dims()[2]])?;
-        let logits_t = h2.linear(&self.embed_tokens)?.to_dtype(DType::F32)?;
-        let mut logits: Vec<f32> = logits_t.flatten_all()?.to_vec1()?;
-        let mf = self.music_first as usize;
-        let ml = (self.music_last as usize).min(logits.len().saturating_sub(1));
-        for v in &mut logits[mf..=ml] {
-            *v = f32::NEG_INFINITY;
+        let logits_f32 = h2.linear(head)?.to_dtype(DType::F32)?;
+        let cand_k = (cfg.top_k.max(256)).min(logits_f32.dims()[1]);
+        if let Ok(top_idx) = logits_f32.topk_wide(valid, cand_k) {
+            let idx_1d = top_idx.squeeze(0)?;
+            let top_val = logits_f32.squeeze(0)?.index_select(0, &idx_1d)?;
+            let idx_v: Vec<u32> = idx_1d.to_vec1()?;
+            let val_v: Vec<f32> = top_val.to_vec1()?;
+            return Ok(sample_candidates(&idx_v, &val_v, recent, cfg, rng));
         }
-        Ok(logits)
-    }
-
-    fn music_logits(&self, last_hidden: &Tensor) -> R<Vec<f32>> {
-        let h2 = last_hidden.reshape(vec![1, last_hidden.dims()[2]])?;
-        let logits_t = h2.linear(&self.music_head)?.to_dtype(DType::F32)?;
-        Ok(logits_t.flatten_all()?.to_vec1()?)
+        let all: Vec<f32> = logits_f32.flatten_all()?.to_vec1()?;
+        let idx_v: Vec<u32> = (0..all.len() as u32).collect();
+        Ok(sample_candidates(&idx_v, &all, recent, cfg, rng))
     }
 
     fn sample_text_stage(
@@ -283,8 +298,14 @@ impl LoopedLm {
             if !on_step(step, limit) {
                 return Err(FlashError::Cancelled);
             }
-            let mut logits = self.text_logits(&last_h)?;
-            let next_id = sample_logits(&mut logits, &recent, cfg, &mut rng) as u32;
+            let next_id = self.sample_from_head(
+                &last_h,
+                &self.text_head,
+                &self.text_valid,
+                &recent,
+                cfg,
+                &mut rng,
+            )? as u32;
             out_ids.push(next_id);
             recent.push(next_id as usize);
             if next_id == self.eos_id || stop_id == Some(next_id) {
@@ -324,8 +345,14 @@ impl LoopedLm {
             if !on_step(step, limit) {
                 return Err(FlashError::Cancelled);
             }
-            let mut logits = self.music_logits(&last_h)?;
-            let idx = sample_logits(&mut logits, &recent, cfg, &mut rng);
+            let idx = self.sample_from_head(
+                &last_h,
+                &self.music_head,
+                &self.music_valid,
+                &recent,
+                cfg,
+                &mut rng,
+            )?;
             if idx == MUSIC_TOKEN_VOCAB {
                 break;
             }

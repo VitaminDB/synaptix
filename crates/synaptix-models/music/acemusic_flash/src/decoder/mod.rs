@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use num_complex::Complex32;
-use synaptix_audio::{istft, window::WindowKind, PadMode, StftConfig};
+use rayon::prelude::*;
+use rustfft::{Fft, FftPlanner};
 use synaptix_core::{device::Device, dtype::DType, tensor::Tensor};
 use synaptix_ops::conv::{
     conv2d, conv_transpose2d_packed, pack_conv_transpose2d_weight,
@@ -8,36 +11,40 @@ use synaptix_ops::conv::{
 use crate::{config::DecoderConfig, loader::Comp, qwen35::linear::Linear, FlashError, R};
 
 struct FoldedSnake {
-    alpha: Tensor,
-    inverse_beta: Tensor,
+    alpha_f32: Tensor,
+    inv_beta_f32: Tensor,
+    channels: usize,
+    is_2d: bool,
 }
 
 impl FoldedSnake {
-    fn load_1d(comp: &Comp, prefix: &str, dtype: DType) -> R<Self> {
-        let a = comp.get(&format!("{prefix}.alpha"), dtype)?;
+    fn load_1d(comp: &Comp, prefix: &str) -> R<Self> {
+        let a = comp.get(&format!("{prefix}.alpha"), DType::F32)?.flatten_all()?.contiguous()?;
         let c = a.dims()[0];
-        let b = comp.get(&format!("{prefix}.inverse_beta"), dtype)?;
+        let b = comp.get(&format!("{prefix}.inverse_beta"), DType::F32)?.flatten_all()?.contiguous()?;
         Ok(Self {
-            alpha: a.reshape(vec![1, c, 1])?,
-            inverse_beta: b.reshape(vec![1, c, 1])?,
+            alpha_f32: a,
+            inv_beta_f32: b,
+            channels: c,
+            is_2d: false,
         })
     }
 
-    fn load_2d(comp: &Comp, prefix: &str, dtype: DType) -> R<Self> {
-        let a = comp.get(&format!("{prefix}.alpha"), dtype)?;
+    fn load_2d(comp: &Comp, prefix: &str) -> R<Self> {
+        let a = comp.get(&format!("{prefix}.alpha"), DType::F32)?.flatten_all()?.contiguous()?;
         let f = a.dims()[0];
-        let b = comp.get(&format!("{prefix}.inverse_beta"), dtype)?;
+        let b = comp.get(&format!("{prefix}.inverse_beta"), DType::F32)?.flatten_all()?.contiguous()?;
         Ok(Self {
-            alpha: a.reshape(vec![1, 1, 1, f])?,
-            inverse_beta: b.reshape(vec![1, 1, 1, f])?,
+            alpha_f32: a,
+            inv_beta_f32: b,
+            channels: f,
+            is_2d: true,
         })
     }
 
     fn forward(&self, x: &Tensor) -> R<Tensor> {
-        let ax = x.broadcast_mul(&self.alpha)?;
-        let s = ax.sin()?.sqr()?;
-        let scaled = s.broadcast_mul(&self.inverse_beta)?;
-        Ok(x.add(&scaled)?)
+        let t_len = if self.is_2d { 1 } else { x.dims()[2] };
+        Ok(x.snake_folded(&self.alpha_f32, &self.inv_beta_f32, self.channels, t_len)?)
     }
 }
 
@@ -52,9 +59,9 @@ struct Bottleneck1d {
 impl Bottleneck1d {
     fn load(comp: &Comp, prefix: &str, dtype: DType) -> R<Self> {
         Ok(Self {
-            act: FoldedSnake::load_1d(comp, &format!("{prefix}.act"), dtype)?,
+            act: FoldedSnake::load_1d(comp, &format!("{prefix}.act"))?,
             conv1: Linear::load(comp, &format!("{prefix}.conv1"), true, dtype)?,
-            act2: FoldedSnake::load_1d(comp, &format!("{prefix}.act2"), dtype)?,
+            act2: FoldedSnake::load_1d(comp, &format!("{prefix}.act2"))?,
             conv2: Linear::load(comp, &format!("{prefix}.conv2"), true, dtype)?,
             shortcut: Linear::load(comp, &format!("{prefix}.shortcut"), true, dtype)?,
         })
@@ -91,7 +98,7 @@ struct DecoderBlock {
 
 impl DecoderBlock {
     fn load(comp: &Comp, prefix: &str, stride: (usize, usize), dtype: DType) -> R<Self> {
-        let act = FoldedSnake::load_2d(comp, &format!("{prefix}.act"), dtype)?;
+        let act = FoldedSnake::load_2d(comp, &format!("{prefix}.act"))?;
         let conv1_w = comp
             .get(&format!("{prefix}.conv1.weight"), dtype)?
             .permute(vec![0, 3, 1, 2])?
@@ -136,6 +143,11 @@ impl DecoderBlock {
     }
 
     fn upsample_nearest_2d(x: &Tensor, stride: (usize, usize)) -> R<Tensor> {
+        if stride == (2, 2) {
+            if let Ok(y) = x.upsample_nearest2x() {
+                return Ok(y);
+            }
+        }
         let (st, sf) = stride;
         let mut out = x.clone();
         if st > 1 {
@@ -198,6 +210,9 @@ pub struct FlashAudioDecoder {
     samples_per_latent: usize,
     chunk_frames: usize,
     chunk_overlap: usize,
+    ifft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    window_sq: Vec<f32>,
     device: Device,
     dtype: DType,
 }
@@ -231,6 +246,14 @@ impl FlashAudioDecoder {
             .contiguous()?;
         let output_conv_b = comp.get("output_conv.bias", dtype)?;
 
+        let mut planner = FftPlanner::<f32>::new();
+        let ifft = planner.plan_fft_inverse(cfg.fft_size);
+        let n_fft = cfg.fft_size;
+        let window: Vec<f32> = (0..n_fft)
+            .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (n as f32) / (n_fft as f32)).cos())
+            .collect();
+        let window_sq: Vec<f32> = window.iter().map(|&w| w * w).collect();
+
         Ok(Self {
             c0: cfg.width,
             bottleneck,
@@ -238,11 +261,14 @@ impl FlashAudioDecoder {
             stream,
             output_conv_w,
             output_conv_b,
-            fft_size: cfg.fft_size,
+            fft_size: n_fft,
             hop_size: cfg.hop_size,
             samples_per_latent: cfg.samples_per_latent,
             chunk_frames: cfg.chunk_frames,
             chunk_overlap: cfg.chunk_overlap,
+            ifft,
+            window,
+            window_sq,
             device,
             dtype,
         })
@@ -267,37 +293,50 @@ impl FlashAudioDecoder {
         let d = spec.dims();
         let n_frames = d[2];
         let raw_bins = d[3];
-        let n_freqs = self.fft_size / 2 + 1;
+        let n_fft = self.fft_size;
+        let hop = self.hop_size;
         let data: Vec<f32> = spec.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let plane = n_frames * raw_bins;
-        let mut frames = Vec::with_capacity(n_frames);
-        for t in 0..n_frames {
-            let mut bins = Vec::with_capacity(n_freqs);
-            let row_off = t * raw_bins;
-            for f in 0..raw_bins {
-                let re = data[row_off + f];
-                let im = data[plane + row_off + f];
-                bins.push(Complex32::new(re, im));
+        let inv_scale = 1.0f32 / (n_fft as f32);
+
+        let frame_waves: Vec<Vec<f32>> = (0..n_frames)
+            .into_par_iter()
+            .map(|t| {
+                let row_off = t * raw_bins;
+                let mut buf = vec![Complex32::new(0.0, 0.0); n_fft];
+                for f in 0..raw_bins {
+                    let c = Complex32::new(data[row_off + f], data[plane + row_off + f]);
+                    buf[f] = c;
+                    if f > 0 && f < n_fft / 2 {
+                        buf[n_fft - f] = c.conj();
+                    }
+                }
+                self.ifft.process(&mut buf);
+                let mut w = Vec::with_capacity(n_fft);
+                for n in 0..n_fft {
+                    w.push(buf[n].re * inv_scale * self.window[n]);
+                }
+                w
+            })
+            .collect();
+
+        let out_len = (n_frames - 1) * hop + n_fft;
+        let mut out = vec![0.0f32; out_len];
+        let mut weight = vec![0.0f32; out_len];
+        for (t, fw) in frame_waves.iter().enumerate() {
+            let start = t * hop;
+            for n in 0..n_fft {
+                out[start + n] += fw[n];
+                weight[start + n] += self.window_sq[n];
             }
-            while bins.len() < n_freqs {
-                bins.push(Complex32::new(0.0, 0.0));
-            }
-            frames.push(bins);
         }
-        let cfg = StftConfig {
-            n_fft: self.fft_size,
-            hop_length: self.hop_size,
-            win_length: self.fft_size,
-            window: WindowKind::Hann,
-            center: false,
-            pad_mode: PadMode::Zero,
-        };
-        let full = istft(&frames, &cfg).map_err(|e| FlashError::Input(format!("istft: {e}")))?;
-        let trim = self.fft_size / 2;
-        let end = (trim + original_length).min(full.len());
-        let mut wav = full[trim..end].to_vec();
-        if wav.len() < original_length {
-            wav.resize(original_length, 0.0);
+        let trim = n_fft / 2;
+        let mut wav = vec![0.0f32; original_length];
+        for i in 0..original_length {
+            let idx = trim + i;
+            if idx < out_len && weight[idx] > 1e-12 {
+                wav[i] = out[idx] / weight[idx];
+            }
         }
         Ok(wav)
     }

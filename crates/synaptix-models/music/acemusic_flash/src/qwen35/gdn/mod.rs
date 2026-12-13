@@ -30,10 +30,7 @@ impl GdnState {
 }
 
 pub struct GatedDeltaNet {
-    in_proj_qkv: Linear,
-    in_proj_z: Linear,
-    in_proj_a: Linear,
-    in_proj_b: Linear,
+    in_proj_all: Linear,
     out_proj: Linear,
     conv_w_2d: Tensor,
     conv_w_q_3d: Option<Tensor>,
@@ -74,11 +71,13 @@ impl GatedDeltaNet {
         } else {
             None
         };
+        let w_qkv = comp.get(&format!("{prefix}.in_proj_qkv.weight"), dtype)?;
+        let w_z = comp.get(&format!("{prefix}.in_proj_z.weight"), dtype)?;
+        let w_a = comp.get(&format!("{prefix}.in_proj_a.weight"), dtype)?;
+        let w_b = comp.get(&format!("{prefix}.in_proj_b.weight"), dtype)?;
+        let w_all = Tensor::cat(&[&w_qkv, &w_z, &w_a, &w_b], 0)?;
         Ok(Self {
-            in_proj_qkv: Linear::load(comp, &format!("{prefix}.in_proj_qkv"), false, dtype)?,
-            in_proj_z: Linear::load(comp, &format!("{prefix}.in_proj_z"), false, dtype)?,
-            in_proj_a: Linear::load(comp, &format!("{prefix}.in_proj_a"), false, dtype)?,
-            in_proj_b: Linear::load(comp, &format!("{prefix}.in_proj_b"), false, dtype)?,
+            in_proj_all: Linear::from_dense(w_all, None),
             out_proj: Linear::load(comp, &format!("{prefix}.out_proj"), false, dtype)?,
             conv_w_2d,
             conv_w_q_3d,
@@ -104,9 +103,20 @@ impl GatedDeltaNet {
     pub fn forward_prefill(&self, h: &Tensor, state: &mut GdnState) -> R<Tensor> {
         let s = h.dims()[1];
         let dtype = h.dtype();
-        let qkv = self.in_proj_qkv.forward(h)?;
-        let a = self.in_proj_a.forward(h)?.to_dtype(DType::F16)?;
-        let b = self.in_proj_b.forward(h)?.to_dtype(DType::F16)?;
+        let all = self.in_proj_all.forward(h)?;
+        let qkv = all.narrow(2, 0, self.conv_dim)?.contiguous()?;
+        let z = all
+            .narrow(2, self.conv_dim, self.value_dim)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_v, self.dv])?;
+        let a = all
+            .narrow(2, self.conv_dim + self.value_dim, self.num_v)?
+            .contiguous()?
+            .to_dtype(DType::F16)?;
+        let b = all
+            .narrow(2, self.conv_dim + self.value_dim + self.num_v, self.num_v)?
+            .contiguous()?
+            .to_dtype(DType::F16)?;
         let out = qkv.linear_attn_chunk_prefill(
             &self.conv_w_2d,
             &a,
@@ -129,7 +139,6 @@ impl GatedDeltaNet {
             .contiguous()?
             .reshape(vec![1, s, self.num_v, self.dv])?
             .to_dtype(dtype)?;
-        let z = self.in_proj_z.forward(h)?.reshape(vec![1, s, self.num_v, self.dv])?;
         let normed = gated_rms_norm(&core, &z, &self.norm_w, self.eps)?
             .reshape(vec![1, s, self.value_dim])?;
         self.out_proj.forward(&normed)
@@ -137,10 +146,11 @@ impl GatedDeltaNet {
 
     pub fn forward_decode(&self, h: &Tensor, state: &mut GdnState) -> R<Tensor> {
         let h2 = h.reshape(vec![1, h.dims()[2]])?;
-        let qkv = self.in_proj_qkv.forward(&h2)?;
-        let a = self.in_proj_a.forward(&h2)?;
-        let b = self.in_proj_b.forward(&h2)?;
-        let z = self.in_proj_z.forward(&h2)?;
+        let all = self.in_proj_all.forward(&h2)?;
+        let qkv = all.narrow(1, 0, self.conv_dim)?;
+        let z = all.narrow(1, self.conv_dim, self.value_dim)?;
+        let a = all.narrow(1, self.conv_dim + self.value_dim, self.num_v)?;
+        let b = all.narrow(1, self.conv_dim + self.value_dim + self.num_v, self.num_v)?;
         let out = qkv.linear_attn_decode_step(
             &self.conv_w_2d,
             &a,
@@ -173,9 +183,20 @@ impl GatedDeltaNet {
         let s = h.dims()[1];
         let dtype = h.dtype();
         let key_dim = self.num_k * self.dk;
-        let qkv = self.in_proj_qkv.forward(h)?;
-        let a = self.in_proj_a.forward(h)?.to_dtype(DType::F16)?;
-        let b = self.in_proj_b.forward(h)?.to_dtype(DType::F16)?;
+        let all = self.in_proj_all.forward(h)?;
+        let qkv = all.narrow(2, 0, self.conv_dim)?.contiguous()?;
+        let z = all
+            .narrow(2, self.conv_dim, self.value_dim)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_v, self.dv])?;
+        let a = all
+            .narrow(2, self.conv_dim + self.value_dim, self.num_v)?
+            .contiguous()?
+            .to_dtype(DType::F16)?;
+        let b = all
+            .narrow(2, self.conv_dim + self.value_dim + self.num_v, self.num_v)?
+            .contiguous()?
+            .to_dtype(DType::F16)?;
         let mut state = self.new_state(dtype, h.device())?;
         let out = qkv.linear_attn_chunk_prefill(
             &self.conv_w_2d,
@@ -199,7 +220,6 @@ impl GatedDeltaNet {
             .contiguous()?
             .reshape(vec![1, s, self.num_v, self.dv])?
             .to_dtype(dtype)?;
-        let z = self.in_proj_z.forward(h)?.reshape(vec![1, s, self.num_v, self.dv])?;
         let normed = gated_rms_norm(&core, &z, &self.norm_w, self.eps)?
             .reshape(vec![1, s, self.value_dim])?;
         let mixed = self.out_proj.forward(&normed)?;

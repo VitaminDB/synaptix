@@ -21,53 +21,51 @@ impl StageRng {
     }
 }
 
-pub fn sample_logits(
-    logits: &mut [f32],
+pub fn sample_candidates(
+    indices: &[u32],
+    values: &[f32],
     recent_indices: &[usize],
     cfg: SamplingStage,
     rng: &mut StageRng,
 ) -> usize {
-    if cfg.window > 0 && cfg.penalty != 1.0 && !recent_indices.is_empty() {
-        let start = recent_indices.len().saturating_sub(cfg.window);
-        for &idx in &recent_indices[start..] {
-            if idx < logits.len() {
-                let v = logits[idx];
-                logits[idx] = if v > 0.0 { v / cfg.penalty } else { v * cfg.penalty };
+    let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(indices.len());
+    let win_start = if cfg.window > 0 {
+        recent_indices.len().saturating_sub(cfg.window)
+    } else {
+        recent_indices.len()
+    };
+    let recent = &recent_indices[win_start..];
+    for (&idx_u32, &raw_v) in indices.iter().zip(values.iter()) {
+        if idx_u32 == u32::MAX || !raw_v.is_finite() {
+            continue;
+        }
+        let idx = idx_u32 as usize;
+        let mut v = raw_v;
+        if cfg.window > 0 && cfg.penalty != 1.0 && !recent.is_empty() {
+            for &r in recent {
+                if r == idx {
+                    v = if v > 0.0 { v / cfg.penalty } else { v * cfg.penalty };
+                }
             }
         }
+        pairs.push((idx, v));
     }
-
-    if cfg.temperature <= 1e-5 {
-        return argmax(logits);
-    }
-
-    let inv_t = 1.0 / cfg.temperature;
-    let k = if cfg.top_k == 0 || cfg.top_k >= logits.len() {
-        logits.len()
-    } else {
-        cfg.top_k
-    };
-
-    let mut pairs: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.is_finite())
-        .map(|(i, &v)| (i, v * inv_t))
-        .collect();
     if pairs.is_empty() {
         return 0;
     }
-    if k < pairs.len() {
-        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(k);
-    }
     pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_v = pairs[0].1;
+    if cfg.temperature <= 1e-5 {
+        return pairs[0].0;
+    }
+    if cfg.top_k > 0 && cfg.top_k < pairs.len() {
+        pairs.truncate(cfg.top_k);
+    }
+    let inv_t = 1.0 / cfg.temperature;
+    let max_v = pairs[0].1 * inv_t;
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(pairs.len());
     let mut sum = 0.0f32;
     for &(idx, val) in &pairs {
-        let p = (val - max_v).exp();
+        let p = (val * inv_t - max_v).exp();
         sum += p;
         probs.push((idx, p));
     }
@@ -78,7 +76,6 @@ pub fn sample_logits(
     for (_, p) in &mut probs {
         *p *= inv_sum;
     }
-
     if cfg.top_p < 1.0 {
         let mut cum = 0.0f32;
         let mut keep = 0usize;
@@ -98,7 +95,6 @@ pub fn sample_logits(
             }
         }
     }
-
     let r = rng.next_f32();
     let mut acc = 0.0f32;
     for &(idx, p) in &probs {
@@ -108,16 +104,4 @@ pub fn sample_logits(
         }
     }
     probs[probs.len() - 1].0
-}
-
-fn argmax(logits: &[f32]) -> usize {
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    best_i
 }

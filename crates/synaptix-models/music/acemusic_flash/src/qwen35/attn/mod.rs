@@ -49,31 +49,37 @@ impl KvState {
 }
 
 pub struct FullAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: Linear,
     o_proj: Linear,
     q_norm: Qwen35RmsNorm,
     k_norm: Qwen35RmsNorm,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
     scale: f32,
 }
 
 impl FullAttention {
     pub fn load(comp: &Comp, prefix: &str, cfg: &Qwen35TowerConfig, dtype: DType) -> R<Self> {
         let head_dim = cfg.head_dim;
+        let q_dim = cfg.num_attention_heads * 2 * head_dim;
+        let kv_dim = cfg.num_key_value_heads * head_dim;
+        let wq = comp.get(&format!("{prefix}.q_proj.weight"), dtype)?;
+        let wk = comp.get(&format!("{prefix}.k_proj.weight"), dtype)?;
+        let wv = comp.get(&format!("{prefix}.v_proj.weight"), dtype)?;
+        let w_qkv = Tensor::cat(&[&wq, &wk, &wv], 0)?;
         Ok(Self {
-            q_proj: Linear::load(comp, &format!("{prefix}.q_proj"), false, dtype)?,
-            k_proj: Linear::load(comp, &format!("{prefix}.k_proj"), false, dtype)?,
-            v_proj: Linear::load(comp, &format!("{prefix}.v_proj"), false, dtype)?,
+            qkv_proj: Linear::from_dense(w_qkv, None),
             o_proj: Linear::load(comp, &format!("{prefix}.o_proj"), false, dtype)?,
             q_norm: Qwen35RmsNorm::load(comp, &format!("{prefix}.q_norm.weight"), cfg.rms_norm_eps, dtype)?,
             k_norm: Qwen35RmsNorm::load(comp, &format!("{prefix}.k_norm.weight"), cfg.rms_norm_eps, dtype)?,
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_key_value_heads,
             head_dim,
+            q_dim,
+            kv_dim,
             scale: (head_dim as f32).sqrt().recip(),
         })
     }
@@ -89,9 +95,10 @@ impl FullAttention {
         offset: usize,
     ) -> R<(Tensor, Tensor, Tensor, Tensor)> {
         let s = h.dims()[1];
-        let qg = self
-            .q_proj
-            .forward(h)?
+        let qkv = self.qkv_proj.forward(h)?;
+        let qg = qkv
+            .narrow(2, 0, self.q_dim)?
+            .contiguous()?
             .reshape(vec![1, s, self.num_heads, 2 * self.head_dim])?;
         let q_raw = qg.narrow(3, 0, self.head_dim)?.contiguous()?;
         let gate = qg
@@ -99,14 +106,14 @@ impl FullAttention {
             .contiguous()?
             .reshape(vec![1, s, self.num_heads * self.head_dim])?;
         let q = self.q_norm.forward(&q_raw)?.transpose(1, 2)?.contiguous()?;
-        let k_raw = self
-            .k_proj
-            .forward(h)?
+        let k_raw = qkv
+            .narrow(2, self.q_dim, self.kv_dim)?
+            .contiguous()?
             .reshape(vec![1, s, self.num_kv_heads, self.head_dim])?;
         let k = self.k_norm.forward(&k_raw)?.transpose(1, 2)?.contiguous()?;
-        let v = self
-            .v_proj
-            .forward(h)?
+        let v = qkv
+            .narrow(2, self.q_dim + self.kv_dim, self.kv_dim)?
+            .contiguous()?
             .reshape(vec![1, s, self.num_kv_heads, self.head_dim])?
             .transpose(1, 2)?
             .contiguous()?;

@@ -1972,6 +1972,36 @@ impl Tensor {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
+    pub fn snake_folded(
+        &self,
+        alpha_f32: &Tensor,
+        inv_beta_f32: &Tensor,
+        c: usize,
+        t_len: usize,
+    ) -> Result<Self> {
+        if alpha_f32.dtype() != DType::F32 || inv_beta_f32.dtype() != DType::F32 {
+            return Err(SynaptixError::Unsupported("snake_folded: alpha/inv_beta must be F32"));
+        }
+        let x = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let a = if alpha_f32.is_contiguous() { alpha_f32.clone() } else { alpha_f32.contiguous()? };
+        let b = if inv_beta_f32.is_contiguous() { inv_beta_f32.clone() } else { inv_beta_f32.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(self.dims().to_vec()), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.snake(
+            (&x.storage, &x.layout),
+            (&a.storage, &a.layout),
+            (&b.storage, &b.layout),
+            (&mut storage, &out_layout),
+            c,
+            t_len,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
     /// nearest-2x upsample через backend: `self[B,C,H,W]` → `[B,C,2H,2W]`,
     /// `out[b,c,ho,wo]=self[b,c,ho/2,wo/2]`. `Unsupported` на CPU (caller падает
     /// в cat-based reshape).

@@ -217,12 +217,12 @@ impl AceMusicFlash {
         let num_win = windows_latents.len();
         for (wi, (start, end, _overlap, lat)) in windows_latents.iter().enumerate() {
             let is_final = wi + 1 == num_win;
-            let pcm = decoder.decode(lat, 0, &mut |c, n| {
+            let committed_len = committed.len();
+            let win_origin = start * SAMPLES_PER_FRAME;
+            let win_start_sample = committed_len.saturating_sub(win_origin);
+            let mut cont = decoder.decode(lat, win_start_sample, &mut |c, n| {
                 on_progress("decode", wi * n + c, num_win * n)
             })?;
-            let committed_len = committed.len();
-            let offset = committed_len.saturating_sub(start * SAMPLES_PER_FRAME);
-            let mut cont = pcm[offset.min(pcm.len())..].to_vec();
             let fade = pending.len().min(cont.len());
             if fade > 0 {
                 let denom = (fade.saturating_sub(1)).max(1) as f32;
