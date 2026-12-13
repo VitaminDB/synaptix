@@ -335,11 +335,14 @@ __device__ __forceinline__ void gdn_decode_step_impl(
     unsigned int vi = d;
     unsigned long long col = (unsigned long long)vh * hk * hv + vi;
     float* part = part_sm + (sub * ks_n) * hv;
+    float st_reg[16];
+    unsigned int n_reg = 0u;
     {
         float kv_mem = 0.0f;
         #pragma unroll 8
         for (unsigned int kk = ks; kk < hk; kk += ks_n) {
             float st = state[col + (unsigned long long)kk * hv] * g_t;
+            if (n_reg < 16u) st_reg[n_reg++] = st;
             kv_mem += st * k_sm[kk];
         }
         part[ks * hv + vi] = kv_mem;
@@ -351,10 +354,12 @@ __device__ __forceinline__ void gdn_decode_step_impl(
     __syncthreads();
     {
         float out_acc = 0.0f;
+        unsigned int ri = 0u;
         #pragma unroll 8
         for (unsigned int kk = ks; kk < hk; kk += ks_n) {
             unsigned long long idx = col + (unsigned long long)kk * hv;
-            float new_st = state[idx] * g_t + k_sm[kk] * delta;
+            float base_st = (ri < n_reg) ? st_reg[ri++] : (state[idx] * g_t);
+            float new_st = base_st + k_sm[kk] * delta;
             state[idx] = new_st;
             out_acc += new_st * q_sm[kk];
         }
