@@ -13,6 +13,8 @@ use crate::R;
 pub struct RopeTable {
     cos: Tensor,
     sin: Tensor,
+    cos_dup: Tensor,
+    sin_dup: Tensor,
     rotary_dim: usize,
     max_len: usize,
     theta: f64,
@@ -22,10 +24,12 @@ pub struct RopeTable {
 
 impl RopeTable {
     pub fn new(rotary_dim: usize, theta: f64, max_len: usize, device: Device, dtype: DType) -> R<Self> {
-        let (cos, sin) = build_cos_sin(rotary_dim, theta, max_len, device, dtype)?;
+        let (cos, sin, cos_dup, sin_dup) = build_cos_sin(rotary_dim, theta, max_len, device, dtype)?;
         Ok(Self {
             cos,
             sin,
+            cos_dup,
+            sin_dup,
             rotary_dim,
             max_len,
             theta,
@@ -39,11 +43,18 @@ impl RopeTable {
             return Ok(());
         }
         let next = needed.next_power_of_two().max(self.max_len * 2);
-        let (cos, sin) = build_cos_sin(self.rotary_dim, self.theta, next, self.device, self.dtype)?;
+        let (cos, sin, cos_dup, sin_dup) =
+            build_cos_sin(self.rotary_dim, self.theta, next, self.device, self.dtype)?;
         self.cos = cos;
         self.sin = sin;
+        self.cos_dup = cos_dup;
+        self.sin_dup = sin_dup;
         self.max_len = next;
         Ok(())
+    }
+
+    pub fn apply_dev(&self, x: &Tensor, start_pos: &Tensor) -> R<Tensor> {
+        Ok(x.rope_apply_dev(&self.cos_dup, &self.sin_dup, start_pos, self.rotary_dim)?)
     }
 
     pub fn apply(&self, x: &Tensor, offset: usize) -> R<Tensor> {
@@ -71,7 +82,7 @@ fn build_cos_sin(
     max_len: usize,
     device: Device,
     dtype: DType,
-) -> R<(Tensor, Tensor)> {
+) -> R<(Tensor, Tensor, Tensor, Tensor)> {
     let half = rotary_dim / 2;
     let inv_freq: Vec<f64> = (0..half)
         .map(|i| 1.0 / theta.powf((2 * i) as f64 / rotary_dim as f64))
@@ -88,6 +99,7 @@ fn build_cos_sin(
     }
     let cos = Tensor::from_vec(cos_v, vec![max_len, half], device)?;
     let sin = Tensor::from_vec(sin_v, vec![max_len, half], device)?;
-    let _ = dtype;
-    Ok((cos, sin))
+    let cos_dup = Tensor::cat(&[&cos, &cos], 1)?.to_dtype(dtype)?;
+    let sin_dup = Tensor::cat(&[&sin, &sin], 1)?.to_dtype(dtype)?;
+    Ok((cos, sin, cos_dup, sin_dup))
 }

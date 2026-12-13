@@ -12,6 +12,7 @@ synaptix-kernels-cuda = { workspace = true }
 
 [dependencies]
 synaptix-core      = { workspace = true }
+synaptix-infer     = { workspace = true }
 synaptix-ops       = { workspace = true }
 synaptix-audio     = { workspace = true }
 synaptix-io        = { workspace = true }

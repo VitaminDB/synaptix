@@ -55,6 +55,16 @@ impl KvState {
         Ok((self.k.narrow(2, 0, total)?, self.v.narrow(2, 0, total)?))
     }
 
+    pub fn append_dev(&mut self, k_new: &Tensor, v_new: &Tensor, pos_dev: &Tensor) -> R<(&Tensor, &Tensor)> {
+        self.k.kv_append_dev(k_new, pos_dev)?;
+        self.v.kv_append_dev(v_new, pos_dev)?;
+        Ok((&self.k, &self.v))
+    }
+
+    pub fn set_len(&mut self, new_len: usize) {
+        self.len = new_len;
+    }
+
     pub fn append(&mut self, k_new: &Tensor, v_new: &Tensor) -> R<(Tensor, Tensor)> {
         let add = k_new.dims()[2];
         if self.len + add > self.cap {
@@ -150,6 +160,49 @@ impl FullAttention {
         let q_rot = rope.apply(&q, offset)?;
         let k_rot = rope.apply(&k, offset)?;
         Ok((q_rot, k_rot, v, gate))
+    }
+
+    pub fn forward_dev(
+        &self,
+        h: &Tensor,
+        rope: &RopeTable,
+        kv: &mut KvState,
+        pos_dev: &Tensor,
+        tcache_dev: &Tensor,
+    ) -> R<Tensor> {
+        let s = h.dims()[1];
+        let qkv = self.qkv_proj.forward(h)?;
+        let qg = qkv
+            .narrow(2, 0, self.q_dim)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_heads, 2 * self.head_dim])?;
+        let q_raw = qg.narrow(3, 0, self.head_dim)?.contiguous()?;
+        let gate = qg
+            .narrow(3, self.head_dim, self.head_dim)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_heads * self.head_dim])?;
+        let q = self.q_norm.forward(&q_raw)?.transpose(1, 2)?.contiguous()?;
+        let k_raw = qkv
+            .narrow(2, self.q_dim, self.kv_dim)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_kv_heads, self.head_dim])?;
+        let k = self.k_norm.forward(&k_raw)?.transpose(1, 2)?.contiguous()?;
+        let v = qkv
+            .narrow(2, self.q_dim + self.kv_dim, self.kv_dim)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_kv_heads, self.head_dim])?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let q_rot = rope.apply_dev(&q, pos_dev)?;
+        let k_rot = rope.apply_dev(&k, pos_dev)?;
+        let (k_buf, v_buf) = kv.append_dev(&k_rot, &v, pos_dev)?;
+        let attn = q_rot.flash_attention_dev(k_buf, v_buf, tcache_dev, self.scale, s > 1)?;
+        let out = attn
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape(vec![1, s, self.num_heads * self.head_dim])?;
+        let gated = out.mul(&gate.sigmoid()?)?;
+        self.o_proj.forward(&gated)
     }
 
     pub fn forward_cached(&self, h: &Tensor, rope: &RopeTable, kv: &mut KvState) -> R<Tensor> {

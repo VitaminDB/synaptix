@@ -201,6 +201,47 @@ impl Qwen35Layer {
         Ok(residual.add(&self.mlp.forward(&post)?)?)
     }
 
+    pub fn forward_decode_dev(
+        &self,
+        hidden: &Tensor,
+        rope: &RopeTable,
+        cache: &mut LayerCache,
+        pos_dev: &Tensor,
+        tcache_dev: &Tensor,
+    ) -> R<Tensor> {
+        let norm = self.input_layernorm.forward(hidden)?;
+        let mixed = match (&self.mixer, cache) {
+            (Mixer::Full(a), LayerCache::Full(kv)) => a.forward_dev(&norm, rope, kv, pos_dev, tcache_dev)?,
+            (Mixer::Linear(g), LayerCache::Linear(st)) => g.forward_decode(&norm, st)?,
+            _ => unreachable!(),
+        };
+        let residual = hidden.add(&mixed)?;
+        let post = self.post_attention_layernorm.forward(&residual)?;
+        Ok(residual.add(&self.mlp.forward(&post)?)?)
+    }
+
+    pub fn forward_verify_dev(
+        &self,
+        hidden: &Tensor,
+        rope: &RopeTable,
+        cache: &mut LayerCache,
+        snaps: Option<&mut [GdnState]>,
+        pos_dev: &Tensor,
+        tcache_dev: &Tensor,
+    ) -> R<Tensor> {
+        let norm = self.input_layernorm.forward(hidden)?;
+        let mixed = match (&self.mixer, cache) {
+            (Mixer::Full(a), LayerCache::Full(kv)) => a.forward_dev(&norm, rope, kv, pos_dev, tcache_dev)?,
+            (Mixer::Linear(g), LayerCache::Linear(st)) => {
+                g.forward_verify_steps(&norm, st, snaps.unwrap())?
+            }
+            _ => unreachable!(),
+        };
+        let residual = hidden.add(&mixed)?;
+        let post = self.post_attention_layernorm.forward(&residual)?;
+        Ok(residual.add(&self.mlp.forward(&post)?)?)
+    }
+
     pub fn forward_verify(
         &self,
         hidden: &Tensor,

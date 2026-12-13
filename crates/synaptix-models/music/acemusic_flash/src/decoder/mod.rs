@@ -143,26 +143,7 @@ impl DecoderBlock {
     }
 
     fn upsample_nearest_2d(x: &Tensor, stride: (usize, usize)) -> R<Tensor> {
-        if let Ok(y) = x.upsample_nearest2d(stride) {
-            return Ok(y);
-        }
-        let (st, sf) = stride;
-        let mut out = x.clone();
-        if st > 1 {
-            let d = out.dims();
-            let (b, c, h, w) = (d[0], d[1], d[2], d[3]);
-            let exp = out.unsqueeze(3)?;
-            let reps: Vec<&Tensor> = (0..st).map(|_| &exp).collect();
-            out = Tensor::cat(&reps, 3)?.reshape(vec![b, c, h * st, w])?;
-        }
-        if sf > 1 {
-            let d = out.dims();
-            let (b, c, h, w) = (d[0], d[1], d[2], d[3]);
-            let exp = out.unsqueeze(4)?;
-            let reps: Vec<&Tensor> = (0..sf).map(|_| &exp).collect();
-            out = Tensor::cat(&reps, 4)?.reshape(vec![b, c, h, w * sf])?;
-        }
-        Ok(out)
+        Ok(x.upsample_nearest2d(stride)?)
     }
 
     fn forward(&self, x: &Tensor) -> R<Tensor> {

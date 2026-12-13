@@ -72,6 +72,11 @@ impl LoopBoundary {
         self.mix(&init, write)
     }
 
+    pub fn inject_first_dev(&self, write: &Tensor, pos_ids: &Tensor) -> R<Tensor> {
+        let init = self.initial_state.embed_gather(pos_ids)?.unsqueeze(0)?;
+        self.mix(&init, write)
+    }
+
     pub fn inject_next(&self, state: &Tensor, write: &Tensor) -> R<Tensor> {
         self.mix(state, write)
     }
