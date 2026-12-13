@@ -397,11 +397,11 @@ impl FlashDit {
                 let mut state = x0.mul_scalar(1.0 - raw_t)?.add(&eps.mul_scalar(raw_t)?)?;
                 if let (Some(rl), Some(nl)) = (&ref_locked, &noise_locked) {
                     let locked_state = rl.mul_scalar(1.0 - raw_t)?.add(&nl.mul_scalar(raw_t)?)?;
-                    let rest = state.narrow(0, locked, padded - locked)?;
+                    let rest = state.narrow(0, locked, padded - locked)?.contiguous()?;
                     state = Tensor::cat(&[&locked_state, &rest], 0)?;
                 }
                 let value = if let Some(sp) = &source_pad {
-                    let head = state.narrow(0, 0, frames)?;
+                    let head = state.narrow(0, 0, frames)?.contiguous()?;
                     Tensor::cat(&[&head, sp], 0)?
                 } else {
                     state
@@ -430,11 +430,11 @@ impl FlashDit {
             if locked > 0 || redo > 0 {
                 let mut parts: Vec<Tensor> = Vec::new();
                 if locked > 0 {
-                    parts.push(ref_f32.narrow(0, 0, locked)?);
+                    parts.push(ref_f32.narrow(0, 0, locked)?.contiguous()?);
                 }
                 if redo > 0 {
-                    let r_seg = ref_f32.narrow(0, locked, redo)?;
-                    let g_seg = result.narrow(0, locked, redo)?;
+                    let r_seg = ref_f32.narrow(0, locked, redo)?.contiguous()?;
+                    let g_seg = result.narrow(0, locked, redo)?.contiguous()?;
                     let blend_v: Vec<f32> = if redo == 1 {
                         vec![0.0]
                     } else {
@@ -446,7 +446,7 @@ impl FlashDit {
                     parts.push(blended);
                 }
                 if ref_len < frames {
-                    parts.push(result.narrow(0, ref_len, frames - ref_len)?);
+                    parts.push(result.narrow(0, ref_len, frames - ref_len)?.contiguous()?);
                 }
                 let refs: Vec<&Tensor> = parts.iter().collect();
                 result = Tensor::cat(&refs, 0)?;

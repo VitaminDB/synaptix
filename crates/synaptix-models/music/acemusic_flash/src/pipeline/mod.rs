@@ -176,6 +176,8 @@ impl AceMusicFlash {
                         let plen = p.dims()[0];
                         p.narrow(0, plen - overlap, overlap)
                             .unwrap()
+                            .contiguous()
+                            .unwrap()
                             .to_device(self.device)
                             .unwrap()
                     });
