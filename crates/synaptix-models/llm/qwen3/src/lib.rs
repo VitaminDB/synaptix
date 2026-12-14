@@ -1,6 +1,6 @@
-//! Qwen3 / Qwen3-MoE native Rust.
-
 pub mod config;
+pub mod embed;
 pub mod loader;
 pub mod model;
 pub mod pipeline;
+pub mod rerank;

@@ -1,12 +1,11 @@
-//! Cross-encoder реранкер для KB — нативный `BgeReranker` (BGE-reranker-v2-m3,
-//! XLM-RoBERTa + classifier).
-
 use std::path::PathBuf;
 
 #[cfg(feature = "engine")]
 use synaptix_core::dtype::DType as SynDType;
 #[cfg(feature = "engine")]
 use synaptix_embedding_bge_m3::BgeReranker;
+#[cfg(feature = "engine")]
+use synaptix_llm_qwen3::rerank::Qwen3Reranker;
 
 pub use super::asr::ComputeDType as DType;
 pub use super::asr::Device;
@@ -75,18 +74,42 @@ impl Reranker for BgeRerankerAdapter {
 }
 
 #[cfg(feature = "engine")]
+struct Qwen3RerankerAdapter {
+    inner: Qwen3Reranker,
+}
+
+#[cfg(feature = "engine")]
+impl Reranker for Qwen3RerankerAdapter {
+    fn max_tokens(&self) -> usize {
+        self.inner.max_tokens()
+    }
+    fn rerank(&self, query: &str, docs: &[&str], top_k: usize) -> RerankResult<Vec<(usize, f32)>> {
+        self.inner.rerank(query, docs, top_k)
+    }
+    fn score_pairs(&self, pairs: &[(&str, &str)]) -> RerankResult<Vec<f32>> {
+        self.inner.score_pairs(pairs)
+    }
+}
+
+#[cfg(feature = "engine")]
 pub fn load_reranker(cfg: RerankerConfig) -> Result<Box<dyn Reranker + Send + Sync>, String> {
-    // Идемпотентно: приложение обычно регистрирует ядра на старте, тесты и CLI — нет.
     synaptix_kernels_cpu::ensure_registered();
     synaptix_kernels_cuda::ensure_registered();
     let dtype = compute_to_dtype(cfg.dtype);
-    // Каталог = распакованный HF-снапшот; файл = .syn-бандл.
+    let arch = super::arch::arch_key(&cfg.model_path)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if arch == "qwen3" || arch == "qwen3_reranker" || arch == "qwen2" {
+        let inner = Qwen3Reranker::load(&cfg.model_path, cfg.device, dtype, Some(cfg.max_tokens))
+            .map_err(|e| format!("Qwen3-Reranker load ({}): {e}", cfg.model_path.display()))?;
+        return Ok(Box::new(Qwen3RerankerAdapter { inner }));
+    }
     let mut inner = if cfg.model_path.is_dir() {
         BgeReranker::from_unpacked(&cfg.model_path, cfg.device, dtype)
     } else {
         BgeReranker::from_syn(&cfg.model_path, cfg.device, dtype)
     }
     .map_err(|e| e.to_string())?;
-    inner.set_max_tokens(cfg.max_tokens);
-    Ok(Box::new(BgeRerankerAdapter { inner, max_tokens: cfg.max_tokens }))
+    inner.set_max_tokens(cfg.max_tokens.min(512));
+    Ok(Box::new(BgeRerankerAdapter { inner, max_tokens: cfg.max_tokens.min(512) }))
 }

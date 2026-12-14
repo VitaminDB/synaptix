@@ -19,17 +19,12 @@ struct ShardIndex {
 pub struct Qwen3Weights {
     pub config: Qwen3Config,
     pub tensors: HashMap<String, Tensor>,
-    /// Ленивый источник — `.syn`-бандл или `.gguf`: тензоры читаются по
-    /// требованию, квантованные отдаются как есть.
     pub model: Option<SynBundleLoader>,
     pub device: Device,
     pub dtype: DType,
 }
 
 impl Qwen3Weights {
-    /// Загружает все веса из директории HF (с `config.json` и
-    /// `model.safetensors.index.json` либо одиночным `model.safetensors`),
-    /// либо лениво открывает файл-модель (`.syn`, `.gguf`).
     pub fn load(dir: impl AsRef<Path>, device: Device, dtype: DType) -> Result<Self, LoadError> {
         let dir = dir.as_ref();
         if synaptix_io::weights::is_model_file(dir) {
@@ -74,6 +69,26 @@ impl Qwen3Weights {
     pub fn names(&self) -> Vec<&str> {
         self.tensors.keys().map(|s| s.as_str()).collect()
     }
+
+    fn resolve_key<'a>(&self, key: &'a str) -> &'a str {
+        let stripped = key.strip_prefix("model.").unwrap_or(key);
+        match &self.model {
+            Some(m) => {
+                if m.contains(key) || m.quant_dims(key).is_some() {
+                    key
+                } else {
+                    stripped
+                }
+            }
+            None => {
+                if self.tensors.contains_key(key) {
+                    key
+                } else {
+                    stripped
+                }
+            }
+        }
+    }
 }
 
 impl synaptix_llm_common::WeightSource for Qwen3Weights {
@@ -83,13 +98,14 @@ impl synaptix_llm_common::WeightSource for Qwen3Weights {
         device: Device,
         dtype: DType,
     ) -> Result<Tensor, synaptix_llm_common::ModelError> {
+        let k = self.resolve_key(key);
         if let Some(m) = &self.model {
             return m
-                .load_to(key, device, dtype)
-                .map_err(|e| synaptix_llm_common::ModelError::Load(format!("load '{key}': {e}")));
+                .load_to(k, device, dtype)
+                .map_err(|e| synaptix_llm_common::ModelError::Load(format!("load '{k}': {e}")));
         }
         let t = self
-            .get(key)
+            .get(k)
             .map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string()))?;
         if t.dtype() == dtype {
             Ok(t.clone())
@@ -100,9 +116,10 @@ impl synaptix_llm_common::WeightSource for Qwen3Weights {
     }
 
     fn contains(&self, key: &str) -> bool {
+        let k = self.resolve_key(key);
         match &self.model {
-            Some(m) => m.contains(key) || m.quant_dims(key).is_some(),
-            None => self.tensors.contains_key(key),
+            Some(m) => m.contains(k) || m.quant_dims(k).is_some(),
+            None => self.tensors.contains_key(k),
         }
     }
 
@@ -111,8 +128,9 @@ impl synaptix_llm_common::WeightSource for Qwen3Weights {
         key: &str,
         device: Device,
     ) -> Option<Result<synaptix_core::tensor::quant::QuantWeight, synaptix_llm_common::ModelError>> {
+        let k = self.resolve_key(key);
         let m = self.model.as_ref()?;
-        m.load_quant(key, device)
+        m.load_quant(k, device)
             .map(|r| r.map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string())))
     }
 }

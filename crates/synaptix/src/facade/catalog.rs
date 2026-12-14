@@ -93,6 +93,11 @@ fn pretty(stem: &str) -> String {
         ("gigaam-v4-ctc", "GigaAM v4"),
         ("bge-m3", "BGE-M3"),
         ("qwen3-embedding-0.6b", "Qwen3 Embedding 0.6B"),
+        ("qwen3-embedding-4b", "Qwen3 Embedding 4B"),
+        ("qwen3-embedding-8b", "Qwen3 Embedding 8B"),
+        ("qwen3-reranker-0.6b", "Qwen3 Reranker 0.6B"),
+        ("qwen3-reranker-4b", "Qwen3 Reranker 4B"),
+        ("qwen3-reranker-8b", "Qwen3 Reranker 8B"),
         ("gemma-4-26b-a4b-it", "Gemma 4 26B A4B"),
         ("gemma-4-e2b-it", "Gemma 4 E2B"),
         ("gemma-4-e4b-it", "Gemma 4 E4B"),
@@ -220,6 +225,7 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
                 Some(single(f, Task::Llm, &f.arch, "Языковая модель"))
             }
             "qwen3" if n.contains("embedding") => Some(single(f, Task::Embed, "qwen3_embedding", "Эмбеддинги для поиска по смыслу")),
+            "qwen3" if n.contains("reranker") => Some(single(f, Task::Rerank, "qwen3_reranker", "Переранжирование найденного для поиска")),
             "qwen3" => Some(single(f, Task::Llm, "qwen3", "Языковая модель")),
             "xlm-roberta" if n.contains("reranker") => Some(single(f, Task::Rerank, "bge_reranker", "Переранжирование найденного для поиска")),
             "xlm-roberta" => Some(single(f, Task::Embed, "bge_m3", "Эмбеддинги для поиска по смыслу")),

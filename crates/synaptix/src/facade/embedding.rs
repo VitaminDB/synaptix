@@ -1,13 +1,11 @@
-//! Embedding-фасад для KB. Нативный BGE-M3 (XLM-RoBERTa dense). `load_embedder`
-//! грузит `.syn`-бандл (файл) или распакованный HF-снапшот (каталог) и
-//! возвращает `Box<dyn Embedder>`; encode → CLS-pool + L2-norm нативно (dim 1024).
-
 use std::path::PathBuf;
 
 #[cfg(feature = "engine")]
 use synaptix_core::dtype::DType as SynDType;
 #[cfg(feature = "engine")]
 use synaptix_embedding_bge_m3::BgeM3;
+#[cfg(feature = "engine")]
+use synaptix_llm_qwen3::embed::Qwen3Embedder;
 
 pub use super::asr::ComputeDType as DType;
 pub use super::asr::Device;
@@ -35,11 +33,12 @@ pub struct EmbedderConfig {
     pub device: Device,
     pub dtype: DType,
     pub batch_size: usize,
+    pub max_tokens: Option<usize>,
 }
 
 impl EmbedderConfig {
     pub fn new(model_path: PathBuf) -> Self {
-        Self { model_path, device: Device::Cpu, dtype: DType::F16, batch_size: 16 }
+        Self { model_path, device: Device::Cpu, dtype: DType::F16, batch_size: 16, max_tokens: None }
     }
 
     pub fn with_device(mut self, device: Device) -> Self {
@@ -49,6 +48,11 @@ impl EmbedderConfig {
 
     pub fn with_dtype(mut self, dtype: DType) -> Self {
         self.dtype = dtype;
+        self
+    }
+
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = Some(max_tokens);
         self
     }
 }
@@ -92,12 +96,38 @@ impl Embedder for BgeEmbedder {
 }
 
 #[cfg(feature = "engine")]
+struct Qwen3EmbedderAdapter {
+    model: Qwen3Embedder,
+}
+
+#[cfg(feature = "engine")]
+impl Embedder for Qwen3EmbedderAdapter {
+    fn dim(&self) -> usize {
+        self.model.dim()
+    }
+
+    fn max_tokens(&self) -> usize {
+        self.model.max_tokens()
+    }
+
+    fn encode(&self, texts: &[&str]) -> EmbeddingResult<Vec<Vec<f32>>> {
+        self.model.encode(texts)
+    }
+}
+
+#[cfg(feature = "engine")]
 pub fn load_embedder(cfg: EmbedderConfig) -> Result<Box<dyn Embedder + Send + Sync>, String> {
-    // Идемпотентно: приложение обычно регистрирует ядра на старте, тесты и CLI — нет.
     synaptix_kernels_cpu::ensure_registered();
     synaptix_kernels_cuda::ensure_registered();
     let dtype = compute_to_syn(cfg.dtype);
-    // Каталог = распакованный HF-снапшот; файл = .syn-бандл.
+    let arch = super::arch::arch_key(&cfg.model_path)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if arch == "qwen3" || arch == "qwen3_embedding" || arch == "qwen2" {
+        let model = Qwen3Embedder::load(&cfg.model_path, cfg.device, dtype, cfg.max_tokens)
+            .map_err(|e| format!("Qwen3-Embedding load ({}): {e}", cfg.model_path.display()))?;
+        return Ok(Box::new(Qwen3EmbedderAdapter { model }));
+    }
     let model = if cfg.model_path.is_dir() {
         BgeM3::from_unpacked(&cfg.model_path, &cfg.device, dtype)
     } else {
