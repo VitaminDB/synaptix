@@ -24,6 +24,7 @@
 | `lfm3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `ling32` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ✅ | Переведена на `ZeroCopyMirror` + `MoeZeroCopyModel`, свои ядра `fused/ling32/` |
 | `llama` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
+| `mistral5` | Custom | ⏳ | ✅ (`ZeroCopyMirror`) | ⏳ | ⏳ | Mistral 5 Nano: свои ядра `models/mistral5/` (скан GDP, широкий остаток, DSA); слитых ядер декода и графов пока нет |
 | `muse_glimmer` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `qwen3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `qwen3_next_hybrid` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` (Gated DeltaNet + GQA) |

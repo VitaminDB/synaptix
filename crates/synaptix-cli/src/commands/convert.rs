@@ -21,6 +21,9 @@ pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
     // пакетов Synthos. Расширение у каталога не смотрим: в `Qwen3.8-27B`
     // точка — часть имени.
     if args.input.is_dir() {
+        if is_mistral5_origin(&args.input) {
+            return convert_mistral5(&args);
+        }
         return convert_dir_to_syn(&args);
     }
     let from_ext = args.input.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -119,6 +122,27 @@ fn convert_gguf_to_syn(args: &ConvertArgs) -> Result<(), Box<dyn std::error::Err
     if report.kept_quant > 0 {
         println!("  кванты:     {} тензоров оставлены блоками ggml (quant_manifest.json)", report.kept_quant);
     }
+    Ok(())
+}
+
+/// Оригинал Mistral 5 (`params.json` с гибридным шаблоном и GDP, веса
+/// `consolidated-*`): своя упаковка без переквантования.
+fn is_mistral5_origin(dir: &std::path::Path) -> bool {
+    std::fs::read(dir.join("params.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v.get("hybrid_layer_pattern").is_some() && v.get("gdp").is_some())
+}
+
+fn convert_mistral5(args: &ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    println!("Converting {} → {} (Mistral 5: заводские MXFP4/MXFP8, без переквантования)", args.input.display(), args.output.display());
+    let t0 = std::time::Instant::now();
+    let r = synaptix_llm_mistral5::convert::convert(&args.input, &args.output, None)?;
+    let s = &r.stats;
+    println!("Done: {} за {:.0} с", args.output.display(), t0.elapsed().as_secs_f64());
+    println!("  тензоров {}, MXFP8 {}, стопок экспертов MXFP4 {}", r.tensors, r.mxfp8, r.expert_stacks);
+    println!("  MXFP8 по заводской шкале (как vLLM): изменилось при округлении {:.1} % значений, насыщено {}", 100.0 * s.off_grid.load(Relaxed) as f64 / s.mxfp8_elems.load(Relaxed).max(1) as f64, s.saturated.load(Relaxed));
     Ok(())
 }
 

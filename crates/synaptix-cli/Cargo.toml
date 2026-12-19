@@ -23,6 +23,7 @@ synaptix-llm-qwen3    = { workspace = true }
 synaptix-llm-qwen4-exp = { workspace = true }
 synaptix-llm-qwen3-next-hybrid = { workspace = true }
 synaptix-llm-muse-glimmer = { workspace = true }
+synaptix-llm-mistral5 = { workspace = true }
 synaptix-vlm-qwen3    = { workspace = true }
 synaptix-asr-whisper  = { workspace = true }
 synaptix-asr-gigaam   = { workspace = true }
