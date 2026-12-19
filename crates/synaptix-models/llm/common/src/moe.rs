@@ -122,6 +122,20 @@ fn is_oom(e: &ModelError) -> bool {
     s.contains("out of memory") || s.contains("oom")
 }
 
+/// `relu(L·tanh(x/L))²` с точкой округления эталона: зажатое значение
+/// приводится к типу входа, затем relu².
+pub fn relu2_clamp(x: &Tensor, lim: f32) -> Result<Tensor, ModelError> {
+    let ferr = |e: SynError| ModelError::Forward(format!("MoE: relu²: {e}"));
+    let dt = x.dtype();
+    x.to_dtype(DType::F32)
+        .and_then(|f| f.mul_scalar(1.0 / lim))
+        .and_then(|f| f.tanh())
+        .and_then(|f| f.mul_scalar(lim))
+        .and_then(|f| f.to_dtype(dt))
+        .and_then(|f| f.relu2())
+        .map_err(ferr)
+}
+
 fn to_f16(x: &Tensor) -> Result<Tensor, ModelError> {
     x.to_dtype(DType::F16)
         .map_err(|e| ModelError::Forward(format!("MoE: приведение к F16: {e}")))
@@ -1080,7 +1094,7 @@ impl MoeFfn {
             weights,
             &format!("{prefix}.experts.gate_up_proj"),
             cfg.num_experts,
-            [2 * cfg.moe_intermediate_size, cfg.hidden_size],
+            [if cfg.activation.gated() { 2 } else { 1 } * cfg.moe_intermediate_size, cfg.hidden_size],
             device,
             compute,
             quant,
@@ -1872,6 +1886,7 @@ impl MoeFfn {
                     Err(_) => g.silu().and_then(|g| g.mul(&u)).map_err(ferr),
                 }
             }
+            Activation::Relu2Clamp(_) => Err(ModelError::Forward("MoE: у relu²-эксперта нет гейта (act_mul)".into())),
         }
     }
 
@@ -2067,7 +2082,7 @@ impl MoeFfn {
         let sigmoid = self.cfg.ext.sigmoid_scoring;
         if (!self.cfg.norm_topk_prob && !sigmoid)
             || self.cfg.per_expert_scale.is_some()
-            || !matches!(self.cfg.activation, Activation::Silu | Activation::SiluClamp(_))
+            || !matches!(self.cfg.activation, Activation::Silu | Activation::SiluClamp(_) | Activation::Relu2Clamp(_))
         {
             return Ok(None);
         }
@@ -2919,7 +2934,7 @@ impl MoeFfn {
         if !self.device.is_cuda()
             || !matches!(x.dtype(), DType::BF16 | DType::F16)
             || self.cfg.hidden_size % 128 != 0
-            || (2 * self.cfg.moe_intermediate_size) % 128 != 0
+            || (if self.cfg.activation.gated() { 2 } else { 1 } * self.cfg.moe_intermediate_size) % 128 != 0
             || self.cfg.moe_intermediate_size % 64 != 0
             || self.cfg.skip_below > 0.0
         {
@@ -3102,7 +3117,7 @@ impl MoeFfn {
                     let (ph, sh) = match self.cfg.activation {
                         Activation::GeluTanh => gu.gelu_tanh_mul_quant_nvfp4(1.0),
                         Activation::Silu => gu.silu_mul_quant_nvfp4(1.0),
-                        Activation::SwigluOai | Activation::SiluClamp(_) => self.swiglu(&gu).and_then(|h| if h.dtype() == DType::F16 { Ok(h) } else { to_f16(&h) })?.nvfp4_quantize_act(),
+                        Activation::SwigluOai | Activation::SiluClamp(_) | Activation::Relu2Clamp(_) => self.swiglu(&gu).and_then(|h| if h.dtype() == DType::F16 { Ok(h) } else { to_f16(&h) })?.nvfp4_quantize_act(),
                     }
                     .map_err(|e| ModelError::Forward(format!("MoE: активация+квант: {e}")))?;
                     let part = QuantWeight::gemm_grouped(&down, &ph, &sh, &row_off, &seg_rows, g_rows, self.compute)
@@ -3360,7 +3375,7 @@ impl MoeFfn {
         // слой, а не на эксперта.
         let quantized = match self.cfg.activation {
             Activation::Silu => gu.silu_mul_quant_nvfp4(1.0).ok(),
-            Activation::GeluTanh | Activation::SwigluOai | Activation::SiluClamp(_) => {
+            Activation::GeluTanh | Activation::SwigluOai | Activation::SiluClamp(_) | Activation::Relu2Clamp(_) => {
                 let h = self.swiglu(&gu)?;
                 let h = if h.dtype() == DType::F16 { h } else { to_f16(&h)? };
                 h.nvfp4_quantize_act().ok()
@@ -3575,8 +3590,12 @@ impl MoeFfn {
         down.forward(&h)
     }
 
-    /// `gate_up: [m, 2I]` → `silu(gate) * up`.
+    /// `gate_up: [m, 2I]` → `silu(gate) * up`; у эксперта без гейта
+    /// (`[m, I]`) — сама активация.
     fn swiglu(&self, gate_up: &Tensor) -> Result<Tensor, ModelError> {
+        if let Activation::Relu2Clamp(lim) = self.cfg.activation {
+            return relu2_clamp(gate_up, lim as f32);
+        }
         let i = self.cfg.moe_intermediate_size;
         let gate = gate_up
             .narrow(1, 0, i)

@@ -1,0 +1,26 @@
+[package]
+name = "synaptix-llm-mistral5"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Mistral 5 (Nano, NemoChonk / Mistral Large 5): гибрид Gated DeltaProduct + разреженное MQA без RoPE (DSA), широкий остаток на 3 потока, латентный MoE 512/10 в заводском MXFP4, проекции MXFP8"
+
+[dependencies]
+synaptix-core        = { workspace = true }
+synaptix-ops         = { workspace = true }
+synaptix-nn          = { workspace = true }
+synaptix-io          = { workspace = true }
+synaptix-bundle      = { workspace = true }
+synaptix-llm-common  = { workspace = true }
+synaptix-tokenizer   = { workspace = true }
+synaptix-infer       = { workspace = true }
+synaptix-kernels-cpu = { workspace = true }
+serde                = { workspace = true }
+serde_json           = { workspace = true }
+thiserror            = { workspace = true }
+half                 = { workspace = true }
+rayon                = { workspace = true }
+
+[dev-dependencies]
+synaptix-kernels-cuda = { workspace = true }

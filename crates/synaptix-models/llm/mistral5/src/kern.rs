@@ -1,0 +1,211 @@
+//! Обёртки над ядрами `mistral5.cu` (и общими `hy4_rms`): тензоры → адреса.
+
+use synaptix_core::backend::{registry, Ink2Launch};
+use synaptix_core::device::Device;
+use synaptix_core::dtype::DType;
+use synaptix_core::tensor::Tensor;
+use synaptix_llm_common::ModelError;
+
+pub type R<T> = Result<T, ModelError>;
+
+pub fn fe(e: impl std::fmt::Display) -> ModelError {
+    ModelError::Forward(format!("mistral5: {e}"))
+}
+
+pub fn addr(t: &Tensor) -> R<u64> {
+    if !t.is_contiguous() {
+        return Err(fe("тензор не contiguous"));
+    }
+    t.device_address().ok_or_else(|| fe("тензор не на карте"))
+}
+
+fn launch(dev: Device, name: &str, a: &Ink2Launch, grid: (u32, u32, u32), block: u32) -> R<()> {
+    registry::backend_for(dev).map_err(fe)?.hy4_launch(dev, name, a, grid, block).map_err(fe)
+}
+
+pub fn empty(shape: Vec<usize>, dt: DType, dev: Device) -> R<Tensor> {
+    Tensor::empty_uninit(shape, dt, dev).map_err(fe)
+}
+
+pub fn zeros(shape: Vec<usize>, dt: DType, dev: Device) -> R<Tensor> {
+    Tensor::zeros(shape, dt, dev).map_err(fe)
+}
+
+/// Код типа для ядер: 0 F32, 1 BF16, 2 F16.
+pub fn kind(dt: DType) -> R<u32> {
+    match dt {
+        DType::F32 => Ok(0),
+        DType::BF16 => Ok(1),
+        DType::F16 => Ok(2),
+        o => Err(fe(format!("тип {o:?} ядрам не годится"))),
+    }
+}
+
+pub fn contig(t: &Tensor) -> R<Tensor> {
+    if t.is_contiguous() { Ok(t.clone()) } else { t.contiguous().map_err(fe) }
+}
+
+pub fn to(t: &Tensor, dt: DType) -> R<Tensor> {
+    let t = contig(t)?;
+    if t.dtype() == dt { Ok(t) } else { contig(&t.to_dtype(dt).map_err(fe)?) }
+}
+
+/// RMS-норма строк `[T, H]` с весом F32 → `out_dt`.
+pub fn rms(x: &Tensor, w: Option<&Tensor>, eps: f32, out_dt: DType) -> R<Tensor> {
+    let x = contig(x)?;
+    let h = *x.dims().last().expect("ранг ≥ 1");
+    let t = x.numel() / h;
+    let out = empty(x.dims().to_vec(), out_dt, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&x)?;
+    a.a[1] = match w { Some(w) => addr(w)?, None => 0 };
+    a.a[2] = addr(&out)?;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[3] = kind(x.dtype())?;
+    a.u[4] = kind(out_dt)?;
+    a.f[0] = eps;
+    launch(x.device(), "hy4_rms", &a, (t as u32, 1, 1), 256)?;
+    Ok(out)
+}
+
+/// Потоки `[T, S, H]` F32 из строк эмбеддинга `[T, H]` F32.
+pub fn wide_init(e: &Tensor, s: usize) -> R<Tensor> {
+    let (t, h) = (e.dims()[0], e.dims()[1]);
+    let x = empty(vec![t, s, h], DType::F32, e.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(e)?;
+    a.a[1] = addr(&x)?;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = s as u32;
+    launch(e.device(), "mistral5_wide_init", &a, (t as u32, 1, 1), 256)?;
+    Ok(x)
+}
+
+/// Чтение потоков: `Σ f_s·x_s`, затем RMSNorm с весом (`norm = None` — без нормы).
+pub fn wide_read(x: &Tensor, factors: &Tensor, norm: Option<&Tensor>, eps: f32, out_dt: DType) -> R<Tensor> {
+    let (t, s, h) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+    let out = empty(vec![t, h], out_dt, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(x)?;
+    a.a[1] = addr(&out)?;
+    a.a[2] = match norm { Some(w) => addr(w)?, None => 0 };
+    a.a[3] = addr(factors)?;
+    a.f[0] = eps;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = s as u32;
+    a.u[3] = kind(out_dt)?;
+    launch(x.device(), "mistral5_wide_read", &a, (t as u32, 1, 1), 256)?;
+    Ok(out)
+}
+
+/// Запись в потоки на месте: `x_s = x_s·ret_s + (u + u2)·wr_s` (`coef` = `[wr; ret]`).
+pub fn wide_write(x: &Tensor, u: &Tensor, u2: Option<&Tensor>, coef: &Tensor) -> R<()> {
+    let (t, s, h) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+    let u = contig(u)?;
+    let u2 = u2.map(contig).transpose()?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(x)?;
+    a.a[1] = addr(&u)?;
+    a.a[2] = match &u2 { Some(v) => addr(v)?, None => 0 };
+    a.a[3] = addr(coef)?;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = s as u32;
+    a.u[3] = kind(u.dtype())?;
+    a.u[4] = match &u2 { Some(v) => kind(v.dtype())?, None => 0 };
+    launch(x.device(), "mistral5_wide_write", &a, (t as u32, 1, 1), 256)
+}
+
+/// Причинная свёртка с состоянием и SiLU: `[T, C]` → `[T, C]` F32.
+pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize) -> R<Tensor> {
+    let x = contig(x)?;
+    let (t, c) = (x.dims()[0], x.dims()[1]);
+    let out = empty(vec![t, c], DType::F32, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&x)?;
+    a.a[1] = addr(w)?;
+    a.a[2] = addr(state)?;
+    a.a[3] = addr(&out)?;
+    a.u[0] = t as u32;
+    a.u[1] = c as u32;
+    a.u[2] = k as u32;
+    a.u[3] = kind(x.dtype())?;
+    launch(x.device(), "mistral5_conv_silu", &a, (c.div_ceil(128) as u32, 1, 1), 128)?;
+    Ok(out)
+}
+
+/// Скан GDP: свёрнутые q|k|v `[T, C]`, логиты затухания и β `[T, H + H·NH]` →
+/// выход `[T, H, 64]` F32; состояние `[H, 128, 64]` обновляется.
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &Tensor, heads: usize, nh: usize) -> R<Tensor> {
+    let t = conv.dims()[0];
+    let db = to(db, DType::F32)?;
+    let out = empty(vec![t, heads, 64], DType::F32, conv.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(conv)?;
+    a.a[1] = addr(&db)?;
+    a.a[2] = addr(a_log)?;
+    a.a[3] = addr(dt_bias)?;
+    a.a[4] = addr(state)?;
+    a.a[5] = addr(&out)?;
+    a.u[0] = t as u32;
+    a.u[1] = heads as u32;
+    a.u[2] = nh as u32;
+    launch(conv.device(), "mistral5_gdp_scan", &a, (heads as u32, 1, 1), 64)?;
+    Ok(out)
+}
+
+/// `o·silu(z)` и RMS-норма по группам `g` с весом → `out_dt`.
+pub fn gate_norm(o: &Tensor, z: &Tensor, w: &Tensor, heads: usize, g: usize, eps: f32, out_dt: DType) -> R<Tensor> {
+    let t = o.dims()[0];
+    let z = contig(z)?;
+    let out = empty(vec![t, heads * g], out_dt, o.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(o)?;
+    a.a[1] = addr(&z)?;
+    a.a[2] = addr(w)?;
+    a.a[3] = addr(&out)?;
+    a.f[0] = eps;
+    a.u[0] = t as u32;
+    a.u[1] = heads as u32;
+    a.u[2] = g as u32;
+    a.u[3] = kind(z.dtype())?;
+    a.u[4] = kind(out_dt)?;
+    launch(o.device(), "mistral5_gate_norm", &a, (t as u32, heads as u32, 1), g.next_multiple_of(32) as u32)?;
+    Ok(out)
+}
+
+/// Строки `[T, D]` в кэш `[CAP, D]` по позициям `pos` (I32 `[T]`).
+pub fn cache_put(src: &Tensor, cache: &Tensor, pos: &Tensor) -> R<()> {
+    let src = to(src, cache.dtype())?;
+    let (t, d) = (src.dims()[0], src.numel() / src.dims()[0]);
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&src)?;
+    a.a[1] = addr(cache)?;
+    a.a[2] = addr(pos)?;
+    a.u[0] = t as u32;
+    a.u[1] = d as u32;
+    a.u[3] = cache.dtype().bytes_for_numel(1) as u32;
+    launch(src.device(), "mistral5_cache_put", &a, (t as u32, 1, 1), 256)
+}
+
+/// `relu(L·tanh(x/L))²` → `out_dt`.
+pub fn relu2c(x: &Tensor, lim: f32, out_dt: DType) -> R<Tensor> {
+    let x = contig(x)?;
+    let n = x.numel();
+    let out = empty(x.dims().to_vec(), out_dt, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&x)?;
+    a.a[1] = addr(&out)?;
+    a.f[0] = lim;
+    a.u[0] = n as u32;
+    a.u[1] = (n as u64 >> 32) as u32;
+    a.u[3] = kind(x.dtype())?;
+    a.u[4] = kind(out_dt)?;
+    let blocks = n.div_ceil(256).min(4096) as u32;
+    launch(x.device(), "mistral5_relu2c", &a, (blocks.max(1), 1, 1), 256)?;
+    Ok(out)
+}

@@ -91,6 +91,10 @@ impl Hy4Kernels {
             return crate::models::gpt_oss::GptOssKernels::for_context(ctx)?
                 .launch(stream, kernel, a, grid, block);
         }
+        if kernel.starts_with("mistral5_") {
+            return crate::models::mistral5::Mistral5Kernels::for_context(ctx)?
+                .launch(stream, kernel, a, grid, block);
+        }
         if kernel.starts_with("ltx_") {
             return crate::models::ltx::LtxKernels::for_context(ctx)?
                 .launch(stream, kernel, a, grid, block);

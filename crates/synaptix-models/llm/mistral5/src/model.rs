@@ -1,0 +1,462 @@
+//! Прямой проход Mistral 5 (CUDA).
+//!
+//! Потоки широкого остатка `[T, S, H]` — F32. Блок: чтение потоков
+//! (`Σ σ(read)·x_s`, RMSNorm) → смеситель (GDP или MQA) → запись
+//! (`x_s·(1 − f·σ(−ret)) + 2σ(write)·y`); у блока с FFN — второе чтение,
+//! FFN (плотный relu² или латентный shortcut-MoE) и вторая запись. Вход
+//! роутера MoE читается из потоков ДО записи смесителя. Проекции — BF16
+//! (MXFP8 по заводской шкале у внимания и FFN), эксперты — заводской MXFP4
+//! через общий [`MoeFfn`] (активация `Relu2Clamp`, без гейта).
+
+use std::sync::Arc;
+
+use synaptix_core::device::Device;
+use synaptix_core::dtype::DType;
+use synaptix_core::tensor::Tensor;
+use synaptix_llm_common::config::Activation;
+use synaptix_llm_common::moe::{ExpertCache, ExpertSource, MoeConfig, MoeExt, MoeFfn};
+use synaptix_llm_common::{ModelError, QLinear, WeightSource};
+
+use crate::config::{Ffn, Mistral5Config, Mixer};
+use crate::kern::{self, fe, R};
+use crate::loader::Mistral5Weights;
+
+const ACT: DType = DType::BF16;
+
+fn lin(w: &dyn WeightSource, key: &str, dev: Device) -> R<QLinear> {
+    if let Some(q) = w.quant(key, dev) {
+        return Ok(QLinear::Quant(q?));
+    }
+    QLinear::build(w.tensor(key, dev, ACT)?, ACT, ACT)
+}
+
+/// Плотная BF16-проекция из нескольких матриц, склеенных по строкам.
+fn lin_cat(w: &dyn WeightSource, keys: &[String], dev: Device) -> R<QLinear> {
+    let parts: Vec<Tensor> = keys.iter().map(|k| w.tensor(k, dev, ACT)).collect::<R<_>>()?;
+    let refs: Vec<&Tensor> = parts.iter().collect();
+    let t = kern::contig(&Tensor::cat(&refs, 0).map_err(fe)?)?;
+    QLinear::build(t, ACT, ACT)
+}
+
+fn f32t(w: &dyn WeightSource, key: &str, dev: Device) -> R<Tensor> {
+    kern::contig(&w.tensor(key, dev, DType::F32)?)
+}
+
+fn sigm(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Коэффициенты порта остатка на карте: чтение `σ(read)` `[S]`, запись
+/// `[2σ(write); 1 − f·σ(−ret)]` `[2S]`.
+struct Port {
+    read: Tensor,
+    coef: Option<Tensor>,
+}
+
+impl Port {
+    fn load(w: &Mistral5Weights, prefix: &str, max_forget: f32, with_write: bool, dev: Device) -> R<Self> {
+        let r: Vec<f32> = w.host_f32(&format!("{prefix}.read_logit"))?.into_iter().map(sigm).collect();
+        let s = r.len();
+        let read = Tensor::from_vec(r, vec![s], dev).map_err(fe)?;
+        let coef = if with_write {
+            let wl = w.host_f32(&format!("{prefix}.write_logit"))?;
+            let rl = w.host_f32(&format!("{prefix}.retention_logit"))?;
+            let mut c: Vec<f32> = wl.iter().map(|x| 2.0 * sigm(*x)).collect();
+            c.extend(rl.iter().map(|x| 1.0 - max_forget * sigm(-x)));
+            Some(Tensor::from_vec(c, vec![2 * s], dev).map_err(fe)?)
+        } else {
+            None
+        };
+        Ok(Self { read, coef })
+    }
+}
+
+pub struct Gdp {
+    /// q | k | v | гейт выхода — одна BF16-проекция.
+    qkvz: QLinear,
+    /// Логиты затухания `[H]` и β `[H·NH]`.
+    db: QLinear,
+    conv_w: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    o_norm: Tensor,
+    o_proj: QLinear,
+}
+
+pub struct Attn {
+    wq: QLinear,
+    wk: QLinear,
+    wv: QLinear,
+    wo: QLinear,
+}
+
+pub enum MixerW {
+    Gdp(Gdp),
+    Attn(Attn),
+}
+
+pub enum FfnW {
+    None,
+    Dense { w1: QLinear, w2: QLinear },
+    Moe {
+        moe: MoeFfn,
+        shortcut: Port,
+        shortcut_norm: Tensor,
+        down: QLinear,
+        lat_norm: Tensor,
+        up: QLinear,
+        sh_w1: QLinear,
+        sh_w2: QLinear,
+    },
+}
+
+pub struct Block {
+    in_norm: Tensor,
+    attn_port: Port,
+    mixer: MixerW,
+    ffn_norm: Option<Tensor>,
+    ffn_port: Option<Port>,
+    ffn: FfnW,
+}
+
+/// Состояние блока в сессии.
+pub enum LayerState {
+    Gdp { conv: Tensor, ssm: Tensor },
+    Attn { k: Tensor, v: Tensor },
+}
+
+pub struct ModelCache {
+    pub layers: Vec<LayerState>,
+    pub ids: Vec<u32>,
+    pub max_seq: usize,
+}
+
+impl ModelCache {
+    pub fn seq_len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        let b = |t: &Tensor| t.dtype().bytes_for_numel(t.numel());
+        self.layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Gdp { conv, ssm } => b(conv) + b(ssm),
+                LayerState::Attn { k, v } => b(k) + b(v),
+            })
+            .sum()
+    }
+}
+
+pub struct Mistral5Model {
+    pub config: Mistral5Config,
+    pub device: Device,
+    /// Таблица эмбеддингов в RAM (BF16-биты строк).
+    embed: Vec<u16>,
+    blocks: Vec<Block>,
+    readout: Tensor,
+    norm: Tensor,
+    lm_head: QLinear,
+    expert_cache: Option<Arc<ExpertCache>>,
+}
+
+fn moe_config(cfg: &Mistral5Config, bias: Vec<f32>, chunk: usize) -> MoeConfig {
+    let m = &cfg.moe;
+    MoeConfig {
+        hidden_size: m.latent,
+        moe_intermediate_size: m.expert_hidden,
+        num_experts: m.experts,
+        num_experts_per_tok: m.top_k,
+        shared_intermediate_size: 0,
+        norm_topk_prob: true,
+        chunk,
+        skip_below: 0.0,
+        router_key: None,
+        per_expert_scale: None,
+        activation: Activation::Relu2Clamp(cfg.clamp.round() as u32),
+        ext: MoeExt { sigmoid_scoring: true, select_bias: Some(bias), routed_scale: m.routed_scale, shared_ungated: true, router_hidden: Some(cfg.hidden) },
+    }
+}
+
+impl Mistral5Model {
+    pub fn build(w: &Mistral5Weights, device: Device, expert_cache: Option<Arc<ExpertCache>>, expert_source: Option<Arc<dyn ExpertSource>>, chunk: usize) -> R<Self> {
+        let cfg = w.config.clone();
+        if cfg.moe.bias_on_logits {
+            return Err(ModelError::Load("mistral5: поправка роутера к логиту не поддержана".into()));
+        }
+        if (cfg.clamp - cfg.clamp.round()).abs() > 1e-6 {
+            return Err(ModelError::Load(format!("mistral5: зажим relu² {} не целый", cfg.clamp)));
+        }
+        if cfg.gdp.key_dim != 128 || cfg.gdp.value_dim != 64 {
+            return Err(ModelError::Load("mistral5: ядро GDP рассчитано на головы 128/64".into()));
+        }
+        let dev = device;
+        let mut blocks = Vec::with_capacity(cfg.blocks.len());
+        for (b, blk) in cfg.blocks.iter().enumerate() {
+            let p = format!("model.layers.{b}");
+            let a = format!("{p}.self_attn");
+            let mixer = match blk.mixer {
+                Mixer::Gdp => MixerW::Gdp(Gdp {
+                    qkvz: lin_cat(w, &["wq", "wk", "wv", "wo_gate"].map(|n| format!("{a}.{n}.weight")), dev)?,
+                    db: lin_cat(w, &["w_decay", "w_beta"].map(|n| format!("{a}.{n}.weight")), dev)?,
+                    conv_w: {
+                        let parts: Vec<Tensor> = ["q_conv1d", "k_conv1d", "v_conv1d"].iter().map(|n| f32t(w, &format!("{a}.{n}.weight"), dev)).collect::<R<_>>()?;
+                        let refs: Vec<&Tensor> = parts.iter().collect();
+                        kern::contig(&Tensor::cat(&refs, 0).map_err(fe)?)?
+                    },
+                    a_log: f32t(w, &format!("{a}.A_log"), dev)?,
+                    dt_bias: f32t(w, &format!("{a}.dt_bias"), dev)?,
+                    o_norm: f32t(w, &format!("{a}.o_norm.weight"), dev)?,
+                    o_proj: lin(w, &format!("{a}.o_proj.weight"), dev)?,
+                }),
+                Mixer::Attn { .. } => MixerW::Attn(Attn {
+                    wq: lin(w, &format!("{a}.wq.weight"), dev)?,
+                    wk: lin(w, &format!("{a}.wk.weight"), dev)?,
+                    wv: lin(w, &format!("{a}.wv.weight"), dev)?,
+                    wo: lin(w, &format!("{a}.o_proj.weight"), dev)?,
+                }),
+            };
+            let m = format!("{p}.mlp");
+            let ffn = match blk.ffn {
+                Ffn::None => FfnW::None,
+                Ffn::Dense => FfnW::Dense { w1: lin(w, &format!("{m}.w1.weight"), dev)?, w2: lin(w, &format!("{m}.w2.weight"), dev)? },
+                Ffn::Moe => {
+                    let bias = w.host_f32(&format!("{m}.router_biases"))?;
+                    let mc = moe_config(&cfg, bias, chunk);
+                    let moe = match (&expert_cache, &expert_source) {
+                        (Some(c), Some(s)) => MoeFfn::load_lazy(w, &m, mc, dev, DType::F16, DType::NVFP4, c.clone(), b, s.clone())?,
+                        (Some(c), None) => MoeFfn::load_offloaded(w, &m, mc, dev, DType::F16, DType::NVFP4, c.clone(), b)?,
+                        (None, _) => MoeFfn::load(w, &m, mc, dev, DType::F16, DType::NVFP4)?,
+                    };
+                    FfnW::Moe {
+                        moe,
+                        shortcut: Port::load(w, &format!("{m}.shortcut_wide_residual"), cfg.max_forget, false, dev)?,
+                        shortcut_norm: f32t(w, &format!("{m}.shortcut_norm.weight"), dev)?,
+                        down: lin(w, &format!("{m}.routed_expert_down_proj.weight"), dev)?,
+                        lat_norm: f32t(w, &format!("{m}.routed_expert_norm.weight"), dev)?,
+                        up: lin(w, &format!("{m}.routed_expert_up_proj.weight"), dev)?,
+                        sh_w1: lin(w, &format!("{m}.shared_experts.w1.weight"), dev)?,
+                        sh_w2: lin(w, &format!("{m}.shared_experts.w2.weight"), dev)?,
+                    }
+                }
+            };
+            let has_ffn = blk.ffn != Ffn::None;
+            blocks.push(Block {
+                in_norm: f32t(w, &format!("{p}.input_layernorm.weight"), dev)?,
+                attn_port: Port::load(w, &format!("{p}.attention_wide_residual"), cfg.max_forget, true, dev)?,
+                mixer,
+                ffn_norm: if has_ffn { Some(f32t(w, &format!("{p}.post_attention_layernorm.weight"), dev)?) } else { None },
+                ffn_port: if has_ffn { Some(Port::load(w, &format!("{p}.ffn_wide_residual"), cfg.max_forget, true, dev)?) } else { None },
+                ffn,
+            });
+        }
+        let readout: Vec<f32> = w.host_f32("model.wide_residual_readout.read_logit")?.into_iter().map(sigm).collect();
+        let s = readout.len();
+        Ok(Self {
+            embed: load_embed(w, &cfg)?,
+            readout: Tensor::from_vec(readout, vec![s], dev).map_err(fe)?,
+            norm: f32t(w, "model.norm.weight", dev)?,
+            lm_head: lin(w, "lm_head.weight", dev)?,
+            blocks,
+            config: cfg,
+            device,
+            expert_cache,
+        })
+    }
+
+    pub fn attach_zc(&mut self, pool: &Arc<synaptix_llm_common::moe_zc::ZcPool>) {
+        for b in &mut self.blocks {
+            if let FfnW::Moe { moe, .. } = &mut b.ffn {
+                moe.attach_zc(pool.clone());
+            }
+        }
+    }
+
+    pub fn expert_cache(&self) -> Option<&Arc<ExpertCache>> {
+        self.expert_cache.as_ref()
+    }
+
+    pub fn n_moe(&self) -> usize {
+        self.config.blocks.iter().filter(|b| b.ffn == Ffn::Moe).count()
+    }
+
+    pub fn make_cache(&self, max_seq: usize) -> R<ModelCache> {
+        let c = &self.config;
+        let cap = max_seq.max(1);
+        let mut layers = Vec::with_capacity(c.blocks.len());
+        for blk in &c.blocks {
+            layers.push(match blk.mixer {
+                Mixer::Gdp => LayerState::Gdp {
+                    conv: kern::zeros(vec![c.gdp.conv_kernel - 1, c.gdp.conv_dim()], DType::F32, self.device)?,
+                    ssm: kern::zeros(vec![c.gdp.heads, c.gdp.key_dim, c.gdp.value_dim], DType::F32, self.device)?,
+                },
+                Mixer::Attn { .. } => LayerState::Attn {
+                    k: kern::zeros(vec![cap, c.head_dim], ACT, self.device)?,
+                    v: kern::zeros(vec![cap, c.head_dim], ACT, self.device)?,
+                },
+            });
+        }
+        Ok(ModelCache { layers, ids: Vec::new(), max_seq: cap })
+    }
+
+    /// Обнулить состояние сессии (рекуррентное состояние GDP назад не откатывается).
+    pub fn reset_cache(&self, cache: &mut ModelCache) -> R<()> {
+        for l in &mut cache.layers {
+            if let LayerState::Gdp { conv, ssm } = l {
+                *conv = kern::zeros(conv.dims().to_vec(), DType::F32, self.device)?;
+                *ssm = kern::zeros(ssm.dims().to_vec(), DType::F32, self.device)?;
+            }
+        }
+        cache.ids.clear();
+        Ok(())
+    }
+
+    /// Байт KV на токен (слои внимания).
+    pub fn kv_bytes_per_token(&self) -> usize {
+        let n = self.config.blocks.iter().filter(|b| matches!(b.mixer, Mixer::Attn { .. })).count();
+        n * 2 * self.config.head_dim * ACT.bytes_for_numel(1)
+    }
+
+    fn embed_rows(&self, ids: &[u32]) -> R<Tensor> {
+        let h = self.config.hidden;
+        let mut v = vec![0f32; ids.len() * h];
+        for (i, id) in ids.iter().enumerate() {
+            let r = (*id as usize).min(self.config.vocab - 1);
+            for (o, b) in v[i * h..(i + 1) * h].iter_mut().zip(&self.embed[r * h..(r + 1) * h]) {
+                *o = f32::from_bits((*b as u32) << 16);
+            }
+        }
+        Tensor::from_vec(v, vec![ids.len(), h], self.device).map_err(fe)
+    }
+
+    /// Прогнать новые токены, дописав состояние. Возвращает скрытое после
+    /// финальной нормы `[rows, H]` BF16 (`rows = None` — все строки).
+    pub fn forward(&self, ids: &[u32], cache: &mut ModelCache, rows: Option<usize>) -> R<Tensor> {
+        let p0 = cache.ids.len();
+        let t = ids.len();
+        if p0 + t > cache.max_seq {
+            return Err(fe(format!("контекст {} > ёмкости {}", p0 + t, cache.max_seq)));
+        }
+        let out = self.forward_inner(ids, p0, cache, rows)?;
+        cache.ids.extend_from_slice(ids);
+        Ok(out)
+    }
+
+    fn forward_inner(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, rows: Option<usize>) -> R<Tensor> {
+        let c = &self.config;
+        let t = ids.len();
+        let dev = self.device;
+        let eps = c.norm_eps;
+        let pos: Vec<i32> = (p0..p0 + t).map(|p| p as i32).collect();
+        let pos = Tensor::from_vec(pos, vec![t], dev).map_err(fe)?;
+        let x = kern::wide_init(&self.embed_rows(ids)?, c.streams)?;
+        for (bi, (blk, st)) in self.blocks.iter().zip(cache.layers.iter_mut()).enumerate() {
+            let h = kern::wide_read(&x, &blk.attn_port.read, Some(&blk.in_norm), eps, ACT)?;
+            let shortcut = match &blk.ffn {
+                FfnW::Moe { shortcut, shortcut_norm, .. } => Some(kern::wide_read(&x, &shortcut.read, Some(shortcut_norm), eps, ACT)?),
+                _ => None,
+            };
+            let y = match (&blk.mixer, st) {
+                (MixerW::Gdp(g), LayerState::Gdp { conv, ssm }) => self.gdp(g, &h, conv, ssm)?,
+                (MixerW::Attn(a), LayerState::Attn { k, v }) => self.attn(a, &h, &pos, p0, k, v)?,
+                _ => return Err(fe(format!("блок {bi}: состояние не того типа"))),
+            };
+            kern::wide_write(&x, &y, None, blk.attn_port.coef.as_ref().expect("запись"))?;
+            dump(bi, "mixer", &y);
+            if let (Some(port), Some(norm)) = (&blk.ffn_port, &blk.ffn_norm) {
+                let hf = kern::wide_read(&x, &port.read, Some(norm), eps, ACT)?;
+                let coef = port.coef.as_ref().expect("запись");
+                match &blk.ffn {
+                    FfnW::Dense { w1, w2 } => {
+                        let z = w2.forward(&kern::relu2c(&w1.forward(&hf)?, c.clamp, ACT)?)?;
+                        kern::wide_write(&x, &z, None, coef)?;
+                    }
+                    FfnW::Moe { moe, down, lat_norm, up, sh_w1, sh_w2, .. } => {
+                        let sc = shortcut.as_ref().expect("вход роутера");
+                        let lat = kern::to(&down.forward(sc)?, DType::F16)?;
+                        let routed = moe.forward_routed(&lat, Some(sc))?;
+                        let routed = up.forward(&kern::rms(&routed, Some(lat_norm), eps, ACT)?)?;
+                        let shared = sh_w2.forward(&kern::relu2c(&sh_w1.forward(&hf)?, c.clamp, ACT)?)?;
+                        kern::wide_write(&x, &routed, Some(&shared), coef)?;
+                    }
+                    FfnW::None => {}
+                }
+            }
+            trace(bi, &x);
+        }
+        let x = match rows {
+            Some(r) if r < t => kern::contig(&x.narrow(0, t - r, r).map_err(fe)?)?,
+            _ => x,
+        };
+        kern::wide_read(&x, &self.readout, Some(&self.norm), eps, ACT)
+    }
+
+    pub fn logits(&self, hidden: &Tensor) -> R<Tensor> {
+        kern::to(&self.lm_head.forward(hidden)?, DType::F32)
+    }
+
+    fn gdp(&self, g: &Gdp, h: &Tensor, conv: &mut Tensor, ssm: &mut Tensor) -> R<Tensor> {
+        let c = &self.config.gdp;
+        let qkvz = g.qkvz.forward(h)?;
+        let cd = c.conv_dim();
+        let mixed = kern::contig(&qkvz.narrow(1, 0, cd).map_err(fe)?)?;
+        let z = kern::contig(&qkvz.narrow(1, cd, c.out_dim()).map_err(fe)?)?;
+        let db = g.db.forward(h)?;
+        let cv = kern::conv_silu(&mixed, &g.conv_w, conv, c.conv_kernel)?;
+        let o = kern::gdp_scan(&cv, &db, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder)?;
+        let o = kern::gate_norm(&o, &z, &g.o_norm, c.heads, c.value_dim, self.config.norm_eps, ACT)?;
+        g.o_proj.forward(&o)
+    }
+
+    fn attn(&self, a: &Attn, h: &Tensor, pos: &Tensor, p0: usize, kc: &mut Tensor, vc: &mut Tensor) -> R<Tensor> {
+        let c = &self.config;
+        let t = h.dims()[0];
+        let (nh, hd) = (c.heads, c.head_dim);
+        let q = kern::to(&a.wq.forward(h)?, ACT)?;
+        let k = a.wk.forward(h)?;
+        let v = a.wv.forward(h)?;
+        kern::cache_put(&k, kc, pos)?;
+        kern::cache_put(&v, vc, pos)?;
+        let s = p0 + t;
+        if let Some(d) = &c.dsa {
+            if s > d.topk {
+                return Err(fe(format!("контекст {s} > {}: индексатор DSA ещё не перенесён", d.topk)));
+            }
+        }
+        let q4 = kern::contig(&q.reshape(vec![1, t, nh, hd]).and_then(|q| q.transpose(1, 2)).map_err(fe)?)?;
+        let k4 = kc.narrow(0, 0, s).and_then(|k| k.reshape(vec![1, 1, s, hd])).map_err(fe)?;
+        let v4 = vc.narrow(0, 0, s).and_then(|v| v.reshape(vec![1, 1, s, hd])).map_err(fe)?;
+        let o = q4.flash_attention(&k4, &v4, 1.0 / (hd as f32).sqrt(), true).map_err(fe)?;
+        let o = kern::contig(&o.transpose(1, 2).map_err(fe)?)?.reshape(vec![t, nh * hd]).map_err(fe)?;
+        a.wo.forward(&o)
+    }
+}
+
+/// Строки BF16 таблицы эмбеддингов в RAM.
+fn load_embed(w: &Mistral5Weights, cfg: &Mistral5Config) -> R<Vec<u16>> {
+    let key = "model.embed_tokens.weight";
+    let t = w.tensor(key, Device::Cpu, DType::F32)?;
+    let v = t.flatten_all().and_then(|t| t.to_vec1::<f32>()).map_err(fe)?;
+    if v.len() != cfg.vocab * cfg.hidden {
+        return Err(ModelError::Load(format!("{key}: {} элементов", v.len())));
+    }
+    Ok(v.iter().map(|x| half::bf16::from_f32(*x).to_bits()).collect())
+}
+
+/// Сверка с эталоном: `MISTRAL5_DUMP=каталог` — потоки после каждого блока
+/// в `blockNN.f32` (`[T, S, H]`), как у `reference/mistral5_ref.py`.
+fn trace(b: usize, x: &Tensor) {
+    let Some(dir) = std::env::var_os("MISTRAL5_DUMP") else { return };
+    if let Ok(v) = x.flatten_all().and_then(|t| t.to_vec1::<f32>()) {
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("block{b:02}.f32")), bytes);
+    }
+}
+
+fn dump(b: usize, name: &str, x: &Tensor) {
+    let Some(dir) = std::env::var_os("MISTRAL5_DUMP") else { return };
+    if let Ok(v) = x.to_dtype(DType::F32).and_then(|t| t.flatten_all()).and_then(|t| t.to_vec1::<f32>()) {
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("b{b:02}_{name}.f32")), bytes);
+    }
+}

@@ -1,0 +1,47 @@
+{#- Mistral 5 (tekken v15, InstructTokenizerV15 из mistral_common).
+    <s>[SYSTEM_PROMPT]…[/SYSTEM_PROMPT] — перед первой репликой пользователя
+    [AVAILABLE_TOOLS]…[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": …}[/MODEL_SETTINGS],
+    затем [INST]…[/INST]; ответ — [THINK]…[/THINK]текст[TOOL_CALLS]имя[ARGS]{…}</s>;
+    результат инструмента — [TOOL_RESULTS]…[/TOOL_RESULTS]. -#}
+{%- if reasoning_effort is not defined or reasoning_effort not in ['low', 'high', 'max'] %}
+    {%- set reasoning_effort = 'high' %}
+{%- endif %}
+{{- bos_token }}
+{%- set ns = namespace(settings=false) %}
+{%- for message in messages %}
+    {%- if message.role == 'system' %}
+        {{- '[SYSTEM_PROMPT]' + message.content + '[/SYSTEM_PROMPT]' }}
+    {%- elif message.role == 'user' %}
+        {%- if not ns.settings %}
+            {%- if tools %}
+                {{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' }}
+            {%- endif %}
+            {{- '[MODEL_SETTINGS]{"reasoning_effort": "' + reasoning_effort + '"}[/MODEL_SETTINGS]' }}
+            {%- set ns.settings = true %}
+        {%- endif %}
+        {{- '[INST]' + message.content + '[/INST]' }}
+    {%- elif message.role == 'assistant' %}
+        {%- if message.reasoning_content %}
+            {{- '[THINK]' + message.reasoning_content + '[/THINK]' }}
+        {%- endif %}
+        {%- if message.content %}
+            {{- message.content }}
+        {%- endif %}
+        {%- if message.tool_calls %}
+            {%- for tc in message.tool_calls %}
+                {%- set fn = tc.function if tc.function is defined else tc %}
+                {{- '[TOOL_CALLS]' + fn.name + '[ARGS]' }}
+                {%- if fn.arguments is string %}
+                    {{- fn.arguments }}
+                {%- else %}
+                    {{- fn.arguments | tojson }}
+                {%- endif %}
+            {%- endfor %}
+        {%- endif %}
+        {%- if not (loop.last and continue_final_message is defined and continue_final_message) %}
+            {{- eos_token }}
+        {%- endif %}
+    {%- elif message.role == 'tool' %}
+        {{- '[TOOL_RESULTS]' + message.content + '[/TOOL_RESULTS]' }}
+    {%- endif %}
+{%- endfor %}

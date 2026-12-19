@@ -10,6 +10,7 @@ pub mod gemma3;
 pub mod gemma4;
 pub mod gigaam;
 pub mod gpt_oss;
+pub mod mistral5;
 pub mod hy4;
 pub mod inkling2;
 pub mod lfm3;

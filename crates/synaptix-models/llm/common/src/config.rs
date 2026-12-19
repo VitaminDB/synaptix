@@ -12,11 +12,19 @@ pub enum Activation {
     SwigluOai,
     /// Hy4 (`swiglu_limit`): `silu(min(gate, L))·clamp(up, ±L)`, `L` — поле.
     SiluClamp(u32),
+    /// Mistral 5: эксперт без гейта, `relu(L·tanh(x/L))²` (`L` — поле).
+    /// Стопка `gate_up` — `[E, I, H]`, а не `[E, 2I, H]`.
+    Relu2Clamp(u32),
 }
 
 impl Activation {
     pub const SWIGLU_OAI_ALPHA: f32 = 1.702;
     pub const SWIGLU_OAI_LIMIT: f32 = 7.0;
+
+    /// Есть ли у эксперта гейт (`gate_up` — две половины по `I` строк).
+    pub fn gated(self) -> bool {
+        !matches!(self, Activation::Relu2Clamp(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

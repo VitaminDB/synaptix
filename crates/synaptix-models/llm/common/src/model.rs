@@ -4684,6 +4684,7 @@ impl Mlp {
                 let g = gate.clamp(-3.0e38, lim).coerr()?;
                 Ok(g.silu().coerr()?.mul(&up.clamp(-lim, lim).coerr()?).coerr()?)
             }
+            Activation::Relu2Clamp(_) => Err(ModelError::Forward("плотный MLP с гейтом: relu²-активация без гейта не применима".into())),
         })?;
         if calib {
             let ferr = |e: SynaptixError| ModelError::Forward(format!("calib mlp: {e}"));

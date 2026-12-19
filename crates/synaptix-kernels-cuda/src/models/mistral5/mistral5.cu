@@ -1,0 +1,201 @@
+// Ядра Mistral 5 (Nano / Mistral Large 5). Аргументы — Hy4Args из common.cuh:
+// a[] — адреса, f[] — числа с плавающей точкой, u[] — целые.
+
+// ── Широкий остаток ────────────────────────────────────────────────────────
+// Потоки x [T, S, H] F32. Чтение: mix = Σ_s f_s·x_s, затем RMSNorm с весом.
+// a0 x, a1 out (kind u3), a2 norm_w F32 [H] (0 — без нормы), a3 factors F32 [S]
+// f0 eps; u0 T, u1 H, u2 S, u3 kind выхода.
+extern "C" __global__ void mistral5_wide_read(Hy4Args args) {
+    __shared__ float red[32];
+    const unsigned t = blockIdx.x, H = args.u[1], S = args.u[2];
+    const float* x = (const float*)args.a[0] + (size_t)t * S * H;
+    const float* fac = (const float*)args.a[3];
+    const float* nw = (const float*)args.a[2];
+    float ss = 0.0f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        float m = 0.0f;
+        for (unsigned s = 0; s < S; ++s) m += fac[s] * x[(size_t)s * H + i];
+        ss += m * m;
+    }
+    const float inv = nw ? rsqrtf(block_sum(ss, red) / (float)H + args.f[0]) : 1.0f;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        float m = 0.0f;
+        for (unsigned s = 0; s < S; ++s) m += fac[s] * x[(size_t)s * H + i];
+        const float y = nw ? m * inv * nw[i] : m;
+        st_any(args.a[1], (size_t)t * H + i, args.u[3], y);
+    }
+}
+
+// Запись: x_s = x_s·ret_s + (u + u2)·wr_s на месте.
+// a0 x, a1 u (kind u3), a2 u2 (kind u4, 0 — нет), a3 coef F32 [2S] (wr, ret).
+// u0 T, u1 H, u2 S.
+extern "C" __global__ void mistral5_wide_write(Hy4Args args) {
+    const unsigned t = blockIdx.x, H = args.u[1], S = args.u[2];
+    float* x = (float*)args.a[0] + (size_t)t * S * H;
+    const float* c = (const float*)args.a[3];
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        float u = ld_any(args.a[1], (size_t)t * H + i, args.u[3]);
+        if (args.a[2]) u += ld_any(args.a[2], (size_t)t * H + i, args.u[4]);
+        for (unsigned s = 0; s < S; ++s) {
+            float* p = x + (size_t)s * H + i;
+            *p = *p * c[S + s] + u * c[s];
+        }
+    }
+}
+
+// Эмбеддинг в потоки: x_s = e для всех s. a0 e F32 [T, H], a1 x [T, S, H].
+extern "C" __global__ void mistral5_wide_init(Hy4Args args) {
+    const unsigned t = blockIdx.x, H = args.u[1], S = args.u[2];
+    const float* e = (const float*)args.a[0] + (size_t)t * H;
+    float* x = (float*)args.a[1] + (size_t)t * S * H;
+    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+        const float v = e[i];
+        for (unsigned s = 0; s < S; ++s) x[(size_t)s * H + i] = v;
+    }
+}
+
+// ── Причинная свёртка GDP ─────────────────────────────────────────────────
+// in [T, C] (kind u3), w [C, K] F32, state [K-1, C] F32 (прежние входы,
+// старший — последний), out [T, C] F32 = silu(conv). Состояние обновляется.
+// u0 T, u1 C, u2 K.
+extern "C" __global__ void mistral5_conv_silu(Hy4Args args) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned T = args.u[0], C = args.u[1], K = args.u[2];
+    if (c >= C) return;
+    const float* w = (const float*)args.a[1] + (size_t)c * K;
+    float* st = (float*)args.a[2];
+    float* out = (float*)args.a[3];
+    float hist[8];
+    for (unsigned j = 0; j + 1 < K; ++j) hist[j] = st[(size_t)j * C + c];
+    for (unsigned t = 0; t < T; ++t) {
+        const float xv = ld_any(args.a[0], (size_t)t * C + c, args.u[3]);
+        float acc = w[K - 1] * xv;
+        for (unsigned j = 0; j + 1 < K; ++j) acc += w[j] * hist[j];
+        for (unsigned j = 0; j + 2 < K; ++j) hist[j] = hist[j + 1];
+        if (K > 1) hist[K - 2] = xv;
+        out[(size_t)t * C + c] = acc / (1.0f + __expf(-acc));
+    }
+    for (unsigned j = 0; j + 1 < K; ++j) st[(size_t)j * C + c] = hist[j];
+}
+
+// ── Рекуррентный скан Gated DeltaProduct ─────────────────────────────────
+// Блок — голова, нить — канал v (DV нитей), столбец состояния S[:, v] (DK)
+// в регистрах. На токен: S ·= exp(g); для j < NH: S += β_j (v_j − Sᵀk_j) k_j;
+// o = Sᵀ q. q, k нормируются по L2 (eps 1e-6), q ·= DK^-1/2.
+// a0 conv [T, C] F32 (q | k[H, NH, DK] | v[H, NH, DV]), a1 db [T, H + H·NH] F32
+// (логиты затухания и β), a2 A_log F32 [H], a3 dt_bias F32 [H],
+// a4 state F32 [H, DK, DV], a5 out F32 [T, H, DV].
+// u0 T, u1 H, u2 NH. Размеры DK = 128, DV = 64 — константы ядра.
+#define GDP_DK 128
+#define GDP_DV 64
+extern "C" __global__ void __launch_bounds__(GDP_DV) mistral5_gdp_scan(Hy4Args args) {
+    __shared__ float qs[GDP_DK];
+    __shared__ float ks[GDP_DK];
+    __shared__ float red[2][2];
+    const unsigned h = blockIdx.x, v = threadIdx.x;
+    const unsigned T = args.u[0], H = args.u[1], NH = args.u[2];
+    const unsigned C = H * GDP_DK + H * NH * GDP_DK + H * NH * GDP_DV;
+    const unsigned DB = H + H * NH;
+    const float* conv = (const float*)args.a[0];
+    const float* db = (const float*)args.a[1];
+    const float a = __expf(((const float*)args.a[2])[h]);
+    const float dtb = ((const float*)args.a[3])[h];
+    float* state = (float*)args.a[4] + (size_t)h * GDP_DK * GDP_DV;
+    float* out = (float*)args.a[5];
+    float S[GDP_DK];
+#pragma unroll
+    for (unsigned k = 0; k < GDP_DK; ++k) S[k] = state[(size_t)k * GDP_DV + v];
+    const unsigned lane = v & 31, wid = v >> 5;
+    const float qscale = rsqrtf((float)GDP_DK);
+    // Сумма квадратов вектора длины DK (по два элемента на нить).
+    auto l2 = [&](const float* src, float* dst, float mul, int slot) {
+        const float e0 = src[v], e1 = src[v + GDP_DV];
+        float s = warp_sum(e0 * e0 + e1 * e1);
+        if (lane == 0) red[slot][wid] = s;
+        __syncthreads();
+        const float inv = rsqrtf(red[slot][0] + red[slot][1] + 1e-6f) * mul;
+        dst[v] = e0 * inv;
+        dst[v + GDP_DV] = e1 * inv;
+    };
+    for (unsigned t = 0; t < T; ++t) {
+        const float* row = conv + (size_t)t * C;
+        const float dl = db[(size_t)t * DB + h] + dtb;
+        const float sp = dl > 20.0f ? dl : log1pf(__expf(dl));
+        const float decay = __expf(-a * sp);
+#pragma unroll
+        for (unsigned k = 0; k < GDP_DK; ++k) S[k] *= decay;
+        for (unsigned j = 0; j < NH; ++j) {
+            __syncthreads();
+            l2(row + H * GDP_DK + ((size_t)h * NH + j) * GDP_DK, ks, 1.0f, j & 1);
+            __syncthreads();
+            const float bl = db[(size_t)t * DB + H + h * NH + j];
+            const float beta = 1.0f / (1.0f + __expf(-bl));
+            const float vv = row[H * GDP_DK + H * NH * GDP_DK + ((size_t)h * NH + j) * GDP_DV + v];
+            float pred = 0.0f;
+#pragma unroll
+            for (unsigned k = 0; k < GDP_DK; ++k) pred += S[k] * ks[k];
+            const float d = beta * (vv - pred);
+#pragma unroll
+            for (unsigned k = 0; k < GDP_DK; ++k) S[k] += d * ks[k];
+        }
+        __syncthreads();
+        l2(row + (size_t)h * GDP_DK, qs, qscale, 0);
+        __syncthreads();
+        float o = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < GDP_DK; ++k) o += S[k] * qs[k];
+        out[((size_t)t * H + h) * GDP_DV + v] = o;
+    }
+#pragma unroll
+    for (unsigned k = 0; k < GDP_DK; ++k) state[(size_t)k * GDP_DV + v] = S[k];
+}
+
+// Гейт Mamba2 и групповая RMSNorm: y = o·silu(z); y /= rms(y по группе G);
+// y ·= w. Блок — (t, h), нить — канал группы.
+// a0 o F32 [T, H·G], a1 z (kind u3) [T, H·G], a2 w F32 [H·G], a3 out (kind u4).
+// f0 eps; u0 T, u1 H, u2 G.
+extern "C" __global__ void mistral5_gate_norm(Hy4Args args) {
+    __shared__ float red[32];
+    const unsigned t = blockIdx.x, h = blockIdx.y, G = args.u[2], H = args.u[1];
+    const size_t base = ((size_t)t * H + h) * G;
+    float y = 0.0f;
+    if (threadIdx.x < G) {
+        const float o = ((const float*)args.a[0])[base + threadIdx.x];
+        const float z = ld_any(args.a[1], base + threadIdx.x, args.u[3]);
+        y = o * (z / (1.0f + __expf(-z)));
+    }
+    const float inv = rsqrtf(block_sum(y * y, red) / (float)G + args.f[0]);
+    if (threadIdx.x < G) {
+        st_any(args.a[3], base + threadIdx.x, args.u[4], y * inv * ((const float*)args.a[2])[(size_t)h * G + threadIdx.x]);
+    }
+}
+
+// Строки в кэш по позициям: cache[pos[t]] = src[t]. a0 src, a1 cache, a2 pos I32.
+// u0 T, u1 D; тип один (u3 = байт на элемент: 2 или 4).
+extern "C" __global__ void mistral5_cache_put(Hy4Args args) {
+    const unsigned t = blockIdx.x, D = args.u[1];
+    const int p = ((const int*)args.a[2])[t];
+    if (args.u[3] == 2) {
+        const unsigned short* s = (const unsigned short*)args.a[0] + (size_t)t * D;
+        unsigned short* d = (unsigned short*)args.a[1] + (size_t)p * D;
+        for (unsigned i = threadIdx.x; i < D; i += blockDim.x) d[i] = s[i];
+    } else {
+        const float* s = (const float*)args.a[0] + (size_t)t * D;
+        float* d = (float*)args.a[1] + (size_t)p * D;
+        for (unsigned i = threadIdx.x; i < D; i += blockDim.x) d[i] = s[i];
+    }
+}
+
+// relu(L·tanh(x/L))² с округлением зажатого значения до типа входа.
+// a0 in (kind u3), a1 out (kind u4); f0 L; u0 n (младшие 32 бита), u1 n >> 32.
+extern "C" __global__ void mistral5_relu2c(Hy4Args args) {
+    const size_t n = (size_t)args.u[0] | ((size_t)args.u[1] << 32);
+    const float L = args.f[0], inv = 1.0f / L;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        float c = L * tanhf(ld_any(args.a[0], i, args.u[3]) * inv);
+        if (args.u[3] == 1) c = __bfloat162float(__float2bfloat16(c));
+        else if (args.u[3] == 2) c = __half2float(__float2half(c));
+        c = fmaxf(c, 0.0f);
+        st_any(args.a[1], i, args.u[4], c * c);
+    }
+}
