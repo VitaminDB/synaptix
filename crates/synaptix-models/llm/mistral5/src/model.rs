@@ -48,7 +48,7 @@ fn sigm(x: f32) -> f32 {
 
 /// Коэффициенты порта остатка на карте: чтение `σ(read)` `[S]`, запись
 /// `[2σ(write); 1 − f·σ(−ret)]` `[2S]`.
-struct Port {
+pub struct Port {
     read: Tensor,
     coef: Option<Tensor>,
 }
@@ -134,6 +134,23 @@ pub struct ModelCache {
 impl ModelCache {
     pub fn seq_len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// Перенести тензоры состояния на `dev`.
+    pub fn move_to(&mut self, dev: Device) -> R<()> {
+        for l in &mut self.layers {
+            match l {
+                LayerState::Gdp { conv, ssm } => {
+                    *conv = conv.to_device(dev).map_err(fe)?;
+                    *ssm = ssm.to_device(dev).map_err(fe)?;
+                }
+                LayerState::Attn { k, v } => {
+                    *k = k.to_device(dev).map_err(fe)?;
+                    *v = v.to_device(dev).map_err(fe)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn device_bytes(&self) -> usize {
@@ -299,6 +316,26 @@ impl Mistral5Model {
         Ok(ModelCache { layers, ids: Vec::new(), max_seq: cap })
     }
 
+    /// Увеличить ёмкость KV до `max_seq`, сохранив прогнанное.
+    pub fn grow_cache(&self, cache: &mut ModelCache, max_seq: usize) -> R<()> {
+        let n = cache.ids.len();
+        for l in &mut cache.layers {
+            if let LayerState::Attn { k, v } = l {
+                for t in [k, v] {
+                    let fresh = kern::zeros(vec![max_seq, t.dims()[1]], t.dtype(), self.device)?;
+                    if n > 0 {
+                        let rows = kern::contig(&t.narrow(0, 0, n).map_err(fe)?)?;
+                        let pos = Tensor::from_vec((0..n as i32).collect::<Vec<_>>(), vec![n], self.device).map_err(fe)?;
+                        kern::cache_put(&rows, &fresh, &pos)?;
+                    }
+                    *t = fresh;
+                }
+            }
+        }
+        cache.max_seq = max_seq;
+        Ok(())
+    }
+
     /// Обнулить состояние сессии (рекуррентное состояние GDP назад не откатывается).
     pub fn reset_cache(&self, cache: &mut ModelCache) -> R<()> {
         for l in &mut cache.layers {
@@ -368,7 +405,11 @@ impl Mistral5Model {
                 let coef = port.coef.as_ref().expect("запись");
                 match &blk.ffn {
                     FfnW::Dense { w1, w2 } => {
-                        let z = w2.forward(&kern::relu2c(&w1.forward(&hf)?, c.clamp, ACT)?)?;
+                        let a1 = w1.forward(&hf)?;
+                        dump(bi, "ffn_in", &hf);
+                        dump(bi, "ffn_w1", &a1);
+                        let z = w2.forward(&kern::relu2c(&a1, c.clamp, ACT)?)?;
+                        dump(bi, "ffn", &z);
                         kern::wide_write(&x, &z, None, coef)?;
                     }
                     FfnW::Moe { moe, down, lat_norm, up, sh_w1, sh_w2, .. } => {

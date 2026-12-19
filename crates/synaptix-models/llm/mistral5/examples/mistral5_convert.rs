@@ -12,7 +12,7 @@ fn main() {
             let s = &r.stats;
             let n = s.mxfp8_elems.load(Relaxed).max(1);
             eprintln!("готово за {:.0} с: тензоров {}, MXFP8 {}, стопок экспертов {}", t0.elapsed().as_secs_f64(), r.tensors, r.mxfp8, r.expert_stacks);
-            eprintln!("MXFP8: мимо сетки {} из {} ({:.2e}), насыщено {}, шкал не степени 2: {}", s.off_grid.load(Relaxed), n, s.off_grid.load(Relaxed) as f64 / n as f64, s.saturated.load(Relaxed), s.bad_scales.load(Relaxed));
+            eprintln!("MXFP8 (округление RNE по заводской шкале, как vLLM): изменилось {} из {} значений ({:.2e}), насыщено {}, шкал не степени 2: {}", s.off_grid.load(Relaxed), n, s.off_grid.load(Relaxed) as f64 / n as f64, s.saturated.load(Relaxed), s.bad_scales.load(Relaxed));
         }
         Err(e) => {
             eprintln!("ошибка: {e}");

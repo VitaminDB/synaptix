@@ -113,6 +113,8 @@ pub enum LlmArch {
     Inkling2,
     Hy4Flash,
     GptOss,
+    /// Mistral 5 (Nano): GDP + MQA без RoPE, широкий остаток, латентный MoE MXFP4.
+    Mistral5,
     Ling32,
 }
 
@@ -140,6 +142,7 @@ pub fn detect_llm_arch(path: &Path) -> Result<LlmArch, String> {
         "inkling2_loop" | "inkling2_loop_text" | "inkling2" => LlmArch::Inkling2,
         "hy_v4_flash" | "hy_v4_flash_text" => LlmArch::Hy4Flash,
         "gpt_oss" => LlmArch::GptOss,
+        "mistral5" => LlmArch::Mistral5,
         "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" => LlmArch::Ling32,
         _ if has_moe_experts(path) => {
             return Err(format!(

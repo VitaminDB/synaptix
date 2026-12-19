@@ -61,9 +61,43 @@ impl synaptix_llm_common::MoeZeroCopyModel for Mistral5Pipeline {
 
 pub struct Mistral5Session {
     pub cache: ModelCache,
+    resume_at: Option<usize>,
+    parked: bool,
 }
 
 impl Mistral5Session {
+    pub fn set_resume_at(&mut self, at: Option<usize>) {
+        self.resume_at = at;
+    }
+    pub fn resume_at(&self) -> Option<usize> {
+        self.resume_at
+    }
+    /// Забыть прогнанные токены: следующий ход считается с нуля.
+    pub fn invalidate(&mut self) {
+        self.cache.ids.clear();
+    }
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+    /// Увести состояние в RAM (освободить карту под вложенную генерацию).
+    pub fn park_to_host(&mut self) -> Result<usize, PipelineError> {
+        if self.parked {
+            return Ok(0);
+        }
+        let n = self.cache.device_bytes();
+        self.cache.move_to(Device::Cpu)?;
+        self.parked = true;
+        Ok(n)
+    }
+    /// Вернуть состояние на карту.
+    pub fn unpark_to(&mut self, device: Device) -> Result<usize, PipelineError> {
+        if !self.parked {
+            return Ok(0);
+        }
+        self.cache.move_to(device)?;
+        self.parked = false;
+        Ok(self.cache.device_bytes())
+    }
     pub fn ctx_tokens(&self) -> usize {
         self.cache.max_seq
     }
@@ -71,7 +105,7 @@ impl Mistral5Session {
         self.cache.seq_len()
     }
     pub fn device_bytes(&self) -> usize {
-        self.cache.device_bytes()
+        if self.parked { 0 } else { self.cache.device_bytes() }
     }
     /// Сколько токенов `prompt_ids` можно взять из кэша: весь кэш, если
     /// промпт его продолжает (и остаётся хотя бы один новый токен), иначе 0.
@@ -195,7 +229,15 @@ impl Mistral5Pipeline {
     }
 
     pub fn new_session(&self, ctx: usize) -> Result<Mistral5Session, PipelineError> {
-        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))? })
+        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false })
+    }
+
+    /// Увеличить ёмкость сессии (KV переносится, состояние GDP сохраняется).
+    pub fn grow_session(&self, s: &mut Mistral5Session, ctx: usize) -> Result<(), PipelineError> {
+        if ctx > s.cache.max_seq {
+            self.model.grow_cache(&mut s.cache, ctx)?;
+        }
+        Ok(())
     }
 
     /// Префилл промпта (с продолжением кэша): логиты последней позиции `[1, V]`
@@ -240,9 +282,12 @@ impl Mistral5Pipeline {
     }
 
     pub fn generate_cached_streaming(&self, s: &mut Mistral5Session, prompt_ids: &[u32], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
+        if s.parked {
+            s.unpark_to(self.model.device)?;
+        }
         let need = prompt_ids.len() + cfg.max_new_tokens + 1;
         if need > s.cache.max_seq {
-            *s = self.new_session(need.min(self.max_seq.max(need)))?;
+            self.grow_session(s, need.min(self.max_seq.max(need)))?;
         }
         let eos = eos_set(cfg);
         let mut sampler = TokenSampler::new(cfg, prompt_ids);

@@ -29,6 +29,7 @@ engine = [
     "dep:synaptix-llm-inkling2",
     "dep:synaptix-llm-hy-v4-flash",
     "dep:synaptix-llm-gpt-oss",
+    "dep:synaptix-llm-mistral5",
     "dep:synaptix-llm-ling32",
     "dep:synaptix-llm-gemma4",
     "dep:synaptix-llm-gemma3",
@@ -70,6 +71,7 @@ synaptix-llm-lfm3 = { workspace = true, optional = true }
 synaptix-llm-inkling2 = { workspace = true, optional = true }
 synaptix-llm-hy-v4-flash = { workspace = true, optional = true }
 synaptix-llm-gpt-oss = { workspace = true, optional = true }
+synaptix-llm-mistral5 = { workspace = true, optional = true }
 synaptix-llm-ling32 = { workspace = true, optional = true }
 synaptix-llm-gemma4   = { workspace = true, optional = true }
 synaptix-llm-gemma3   = { workspace = true, optional = true }

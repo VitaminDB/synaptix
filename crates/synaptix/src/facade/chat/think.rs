@@ -13,11 +13,19 @@ pub struct ThinkTags {
 
 pub const DEFAULT_TAGS: ThinkTags = ThinkTags { open: OPEN, close: CLOSE, forced: "\n</think>\n\n" };
 pub const HY4_TAGS: ThinkTags = ThinkTags { open: "<think:opensource>", close: "</think:opensource>", forced: "\n</think:opensource>" };
+/// Mistral (tekken v13+): `[THINK]`/`[/THINK]` — спецтокены, но не управляющие.
+pub const MISTRAL_TAGS: ThinkTags = ThinkTags { open: "[THINK]", close: "[/THINK]", forced: "[/THINK]" };
 
 impl ThinkTags {
     /// Теги по словарю: чей закрывающий тег — один токен (`single`).
     pub fn detect(single: impl Fn(&str) -> bool) -> Self {
-        if single(HY4_TAGS.close) { HY4_TAGS } else { DEFAULT_TAGS }
+        if single(HY4_TAGS.close) {
+            HY4_TAGS
+        } else if single(MISTRAL_TAGS.close) {
+            MISTRAL_TAGS
+        } else {
+            DEFAULT_TAGS
+        }
     }
 }
 

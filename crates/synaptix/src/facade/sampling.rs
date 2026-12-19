@@ -166,6 +166,8 @@ const TOP_K64_RECOMMENDED: SamplingPreset = preset("recommended", None, 1.0, 0.9
 /// GPT-OSS (OpenAI Harmony): официальный профиль (без обрезки `top_k=20`, которая
 /// режет вероятности спецтокенов переключения канала `commentary`/`functions`).
 const GPT_OSS_RECOMMENDED: SamplingPreset = preset("recommended", None, 1.0, 1.0, 0, 0.0);
+/// Mistral 5: `temperature=1.0`, `top_p=1.0`, `min_p=0.005` (карточка модели).
+const MISTRAL5_RECOMMENDED: SamplingPreset = SamplingPreset { min_p: 0.005, ..preset("recommended", None, 1.0, 1.0, 0, 0.0) };
 /// Модель ничего не рекомендует: умеренная температура и узкое ядро — то,
 /// на чём агентный цикл synthos работал до пресетов.
 const GENERIC: SamplingPreset = preset("generic", None, 0.6, 0.95, 20, 0.0);
@@ -193,6 +195,7 @@ pub(crate) fn profile_from_parts(
         Some(LlmArch::Qwen3) if key.starts_with("qwen3") => vec![QWEN3_THINKING, QWEN3_INSTRUCT],
         Some(LlmArch::Gemma4 | LlmArch::MuseGlimmer) => vec![TOP_K64_RECOMMENDED],
         Some(LlmArch::GptOss) => vec![GPT_OSS_RECOMMENDED],
+        Some(LlmArch::Mistral5) => vec![MISTRAL5_RECOMMENDED],
         _ => Vec::new(),
     };
     // `generation_config.json` — то, что авторы положили рядом с весами.

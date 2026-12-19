@@ -9,7 +9,7 @@
 Веса MXFP8 деквантуются по заводской шкале `qscale_weight` (BF16-вес уже на
 сетке), эксперты MXFP4 — из U8 + E8M0 (чётный элемент в младшем полубайте).
 
-    python mistral5_ref.py <каталог оригинала> <ids через запятую> <каталог дампа> [--gen N]
+    python mistral5_ref.py <каталог оригинала> <ids через запятую> <каталог дампа> [--gen N] [--mxfp8] [--mxfp8-act]
 
 Дамп: `blockNN.f32` — потоки [T, S, H] после блока, `logits.f32` — [T, V].
 """
@@ -24,6 +24,20 @@ from safetensors import safe_open
 
 torch.set_grad_enabled(False)
 torch.set_num_threads(os.cpu_count() or 8)
+
+MXFP8 = "--mxfp8" in sys.argv
+# `--blocks N` — только первые N блоков (быстрая сверка начала).
+STOP = int(sys.argv[sys.argv.index("--blocks") + 1]) if "--blocks" in sys.argv else None
+# Вход MXFP8-проекций тоже в MXFP8 (динамически, блок 32, шкала 2^⌈log2(amax/448)⌉) — как vLLM.
+MXFP8_ACT = "--mxfp8-act" in sys.argv
+
+
+def q_act(x):
+    t, k = x.shape
+    xb = x.reshape(t, k // 32, 32)
+    amax = xb.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+    s = torch.pow(2.0, torch.ceil(torch.log2(amax / 448.0)))
+    return ((xb / s).clamp(-448, 448).to(torch.float8_e4m3fn).float() * s).reshape(t, k)
 
 FP4 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
 
@@ -47,9 +61,22 @@ class W:
     def f(self, name):
         return self.raw(name).float()
 
+    def mm(self, x, name):
+        """`x @ Wᵀ`; с `--mxfp8-act` вход MXFP8-проекции квантуется."""
+        if MXFP8_ACT and self.has(name + ".qscale_weight"):
+            x = q_act(x)
+        return x @ self.lin(name).T
+
     def lin(self, name):
-        """Матрица [N, K] в F32 (у MXFP8 — проверка, что вес на сетке шкалы)."""
-        return self.f(name + ".weight")
+        """Матрица [N, K] в F32. С `--mxfp8` вес с заводской шкалой
+        `qscale_weight` округляется в e4m3 по ней (как vLLM при загрузке)."""
+        w = self.f(name + ".weight")
+        if MXFP8 and self.has(name + ".qscale_weight"):
+            s = self.f(name + ".qscale_weight")
+            n, k = w.shape
+            q = (w.view(n, k // 32, 32) / s.unsqueeze(-1)).to(torch.float8_e4m3fn).float()
+            w = (q * s.unsqueeze(-1)).view(n, k)
+        return w
 
     def expert(self, sub, e, which):
         p = f"{sub}.experts.{e}.{which}"
@@ -102,12 +129,12 @@ def gdp(w, sub, x, P):
     H, dk, dv, NH = g["n_qk_heads"], g["qk_head_dim"], g["v_head_dim"], g["num_householder"]
     p = f"layers.{sub}.attention"
     T = x.shape[0]
-    q = x @ w.lin(p + ".wq").T
-    k = x @ w.lin(p + ".wk").T
-    v = x @ w.lin(p + ".wv").T
-    z = x @ w.lin(p + ".wo_gate").T
-    decay = x @ w.lin(p + ".w_decay").T  # [T, H]
-    beta = torch.sigmoid(x @ w.lin(p + ".w_beta").T).reshape(T, H, NH)
+    q = w.mm(x, p + ".wq")
+    k = w.mm(x, p + ".wk")
+    v = w.mm(x, p + ".wv")
+    z = w.mm(x, p + ".wo_gate")
+    decay = w.mm(x, p + ".w_decay")  # [T, H]
+    beta = torch.sigmoid(w.mm(x, p + ".w_beta")).reshape(T, H, NH)
     mixed = torch.cat([q, k, v], -1)  # [T, C]
     cw = torch.cat([w.f(p + ".q_conv1d.weight"), w.f(p + ".k_conv1d.weight"), w.f(p + ".v_conv1d.weight")], 0)  # [C, K]
     K = cw.shape[1]
@@ -139,23 +166,23 @@ def gdp(w, sub, x, P):
     o = out * torch.nn.functional.silu(z.reshape(T, H, dv))
     o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + P["norm_eps"])
     o = o.reshape(T, H * dv) * w.f(p + ".o_norm.weight")
-    return o @ w.lin(p + ".wo").T
+    return w.mm(o, p + ".wo")
 
 
 def attn(w, sub, x, P):
     p = f"layers.{sub}.attention"
     T = x.shape[0]
     nh, hd = P["n_heads"], P["head_dim"]
-    q = (x @ w.lin(p + ".wq").T).reshape(T, nh, hd)
-    k = x @ w.lin(p + ".wk").T  # [T, hd]
-    v = x @ w.lin(p + ".wv").T
+    q = (w.mm(x, p + ".wq")).reshape(T, nh, hd)
+    k = w.mm(x, p + ".wk")  # [T, hd]
+    v = w.mm(x, p + ".wv")
     topk = (P.get("dsa") or {}).get("topk") or T
     assert T <= topk, "эталон: индексатор DSA не реализован, нужно T <= topk"
     sc = torch.einsum("thd,sd->ths", q, k) * hd**-0.5
     mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
     sc = sc.masked_fill(mask[:, None, :], float("-inf"))
     o = torch.einsum("ths,sd->thd", torch.softmax(sc, -1), v).reshape(T, nh * hd)
-    return o @ w.lin(p + ".wo").T
+    return w.mm(o, p + ".wo")
 
 
 def moe(w, sub, routed_in, shared_in, P):
@@ -180,7 +207,7 @@ def moe(w, sub, routed_in, shared_in, P):
             w1, w2 = cache[e]
             acc[t] += wts[t, j] * (relu2c(lat[t] @ w1.T, c) @ w2.T)
     r = rms(acc, w.f(p + ".routed_expert_norm.weight"), P["norm_eps"]) @ w.f(p + ".routed_expert_up_proj.weight").T
-    s = relu2c(shared_in @ w.lin(p + ".shared_experts.w1").T, c) @ w.lin(p + ".shared_experts.w2").T
+    s = w.mm(relu2c(w.mm(shared_in, p + ".shared_experts.w1"), c), p + ".shared_experts.w2")
     return r + s, top
 
 
@@ -193,22 +220,33 @@ def forward(w, P, ids, dump):
     streams = emb[:, None, :].repeat(1, S, 1)
     c = P["squared_relu_tanh_clamp_scale"]
     for b, blk in enumerate(blocks):
+        if STOP is not None and b >= STOP:
+            break
         ms = f"layers.{blk['msub']}"
         x_in = streams
         h = rms(read(streams, w.f(ms + ".attention_connection.reader.read_logit")), w.f(ms + ".attention_norm.weight"), eps)
         shortcut = None
+        # Shortcut-MoE: веса MoE и порт FFN — при подслое смесителя (подслой E пуст).
+        fsub = blk["msub"] if blk["ffn"] == "E" else blk["fsub"]
         if blk["ffn"] == "E":
-            fs = f"layers.{blk['fsub']}"
+            fs = f"layers.{fsub}"
             shortcut = rms(read(x_in, w.f(fs + ".shortcut_moe_reader.read_logit")), w.f(fs + ".shortcut_moe_pre_norm.weight"), eps)
         y = gdp(w, blk["msub"], h, P) if blk["mixer"] == "M" else attn(w, blk["msub"], h, P)
+        if dump:
+            y.contiguous().numpy().tofile(os.path.join(dump, f"b{b:02d}_mixer.f32"))
         streams = write(streams, y, w.f(ms + ".attention_connection.writer.write_logit"), w.f(ms + ".attention_connection.writer.discount.retention_logit"), mf)
         if blk["ffn"]:
-            fs = f"layers.{blk['fsub']}"
+            fs = f"layers.{fsub}"
             hf = rms(read(streams, w.f(fs + ".ffn_connection.reader.read_logit")), w.f(fs + ".ffn_norm.weight"), eps)
             if blk["ffn"] == "E":
-                z, top = moe(w, blk["fsub"], shortcut, hf, P)
+                z, top = moe(w, fsub, shortcut, hf, P)
             else:
-                z = relu2c(hf @ w.lin(fs + ".ffn.ffn.w1").T, c) @ w.lin(fs + ".ffn.ffn.w2").T
+                a1 = w.mm(hf, fs + ".ffn.ffn.w1")
+                z = w.mm(relu2c(a1, c), fs + ".ffn.ffn.w2")
+                if dump:
+                    hf.contiguous().numpy().tofile(os.path.join(dump, f"b{b:02d}_ffn_in.f32"))
+                    a1.contiguous().numpy().tofile(os.path.join(dump, f"b{b:02d}_ffn_w1.f32"))
+                    z.contiguous().numpy().tofile(os.path.join(dump, f"b{b:02d}_ffn.f32"))
             streams = write(streams, z, w.f(fs + ".ffn_connection.writer.write_logit"), w.f(fs + ".ffn_connection.writer.discount.retention_logit"), mf)
         if dump:
             streams.contiguous().numpy().tofile(os.path.join(dump, f"block{b:02d}.f32"))

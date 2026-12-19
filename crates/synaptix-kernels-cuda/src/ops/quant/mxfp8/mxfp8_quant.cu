@@ -3,6 +3,7 @@
 
 #ifdef SYN_IN_BF16
 #include <cuda_bf16.h>
+
 typedef __nv_bfloat16 syn_in_t;
 typedef __nv_bfloat162 syn_in2_t;
 #define SYN_IN_TO_F(v) __bfloat162float(v)
@@ -12,6 +13,19 @@ typedef __half syn_in_t;
 typedef __half2 syn_in2_t;
 #define SYN_IN_TO_F(v) __half2float(v)
 #define SYN_IN2_TO_F2(v) __half22float2(v)
+#endif
+
+#ifndef SYN_MX_SCALE_BYTE
+#define SYN_MX_SCALE_BYTE
+// Шкала блока MXFP8 (E8M0): 2^ceil(log2(amax/448)) — без обрезки максимума
+// блока (как vLLM/обучение Mistral). Прежняя формула OCP 2^(floor(log2 amax)-8)
+// обрезала до 12,5 % крупнейших значений блока (x/шкала до 511 > 448).
+__device__ __forceinline__ unsigned char syn_mx_scale_byte(float amax) {
+    unsigned b = __float_as_uint(amax / 448.0f);
+    unsigned e = (b >> 23) & 0xFFu;
+    if ((b & 0x7FFFFFu) && e < 254u) e += 1u;
+    return (unsigned char)e;
+}
 #endif
 
 extern "C" __global__ void mxfp8_quant_natural(const syn_in_t *__restrict__ in,
@@ -29,7 +43,7 @@ extern "C" __global__ void mxfp8_quant_natural(const syn_in_t *__restrict__ in,
 #pragma unroll
   for (int i = 0; i < 32; i++)
     amax = fmaxf(amax, fabsf(SYN_IN_TO_F(xp[i])));
-  unsigned char sbyte = (unsigned char)((__float_as_uint(__uint_as_float(__float_as_uint(amax) & 0x7F800000u) / 256.0f)) >> 23);
+  unsigned char sbyte = syn_mx_scale_byte(amax);
   float sv = fmaxf(__uint_as_float(((unsigned)sbyte) << 23), 1e-12f);
   __nv_fp8_e4m3 *op = out_fp8 + (long)row * K + (long)kblock * 32;
 #pragma unroll
@@ -65,7 +79,7 @@ extern "C" __global__ void mxfp8_quant_natural_fast(const syn_in_t *__restrict__
     v[2 * i + 1] = f.y;
     amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
   }
-  unsigned char sbyte = (unsigned char)((__float_as_uint(__uint_as_float(__float_as_uint(amax) & 0x7F800000u) / 256.0f)) >> 23);
+  unsigned char sbyte = syn_mx_scale_byte(amax);
   float sv = fmaxf(__uint_as_float(((unsigned)sbyte) << 23), 1e-12f);
   unsigned char ob[32];
 #pragma unroll
@@ -103,7 +117,7 @@ extern "C" __global__ void mxfp8_quant_natural_fast4(const syn_in_t *__restrict_
   }
   amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
   amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-  unsigned char sbyte = (unsigned char)((__float_as_uint(__uint_as_float(__float_as_uint(amax) & 0x7F800000u) / 256.0f)) >> 23);
+  unsigned char sbyte = syn_mx_scale_byte(amax);
   float sv = fmaxf(__uint_as_float(((unsigned)sbyte) << 23), 1e-12f);
   unsigned char ob[8];
 #pragma unroll

@@ -2,6 +2,19 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#ifndef SYN_MX_SCALE_BYTE
+#define SYN_MX_SCALE_BYTE
+// Шкала блока MXFP8 (E8M0): 2^ceil(log2(amax/448)) — без обрезки максимума
+// блока (как vLLM/обучение Mistral). Прежняя формула OCP 2^(floor(log2 amax)-8)
+// обрезала до 12,5 % крупнейших значений блока (x/шкала до 511 > 448).
+__device__ __forceinline__ unsigned char syn_mx_scale_byte(float amax) {
+    unsigned b = __float_as_uint(amax / 448.0f);
+    unsigned e = (b >> 23) & 0xFFu;
+    if ((b & 0x7FFFFFu) && e < 254u) e += 1u;
+    return (unsigned char)e;
+}
+#endif
+
 typedef __nv_bfloat16 bf16_t;
 
 __device__ __forceinline__ float ldf(const bf16_t* p) { return __bfloat162float(*p); }
@@ -225,8 +238,7 @@ __device__ __forceinline__ void dq_mxfp8_row(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
         if (!valid) continue;
-        unsigned char sb = (unsigned char)((__float_as_uint(
-            __uint_as_float(__float_as_uint(amax) & 0x7F800000u) / 256.0f)) >> 23);
+        unsigned char sb = syn_mx_scale_byte(amax);
         float sv = fmaxf(__uint_as_float(((unsigned)sb) << 23), 1e-12f);
         unsigned char ob[4];
         #pragma unroll
@@ -696,9 +708,7 @@ __device__ __forceinline__ void dec_kv_store(
     float amax = fabsf(y);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
-    unsigned amax_exp_bits = __float_as_uint(amax) & 0x7F800000u;
-    float scale_f = __uint_as_float(amax_exp_bits) / 256.0f;
-    unsigned char sbyte = (unsigned char)(__float_as_uint(scale_f) >> 23);
+    unsigned char sbyte = syn_mx_scale_byte(amax);
     float sv = fmaxf(__uint_as_float(((unsigned)sbyte) << 23), 1e-12f);
     unsigned char* bytes = reinterpret_cast<unsigned char*>(cache);
     bytes[row * hd + d] = dec_fp8_encode_e4m3(y / sv);

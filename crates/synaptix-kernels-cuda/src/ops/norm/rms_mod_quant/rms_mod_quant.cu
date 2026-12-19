@@ -2,6 +2,19 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#ifndef SYN_MX_SCALE_BYTE
+#define SYN_MX_SCALE_BYTE
+// Шкала блока MXFP8 (E8M0): 2^ceil(log2(amax/448)) — без обрезки максимума
+// блока (как vLLM/обучение Mistral). Прежняя формула OCP 2^(floor(log2 amax)-8)
+// обрезала до 12,5 % крупнейших значений блока (x/шкала до 511 > 448).
+__device__ __forceinline__ unsigned char syn_mx_scale_byte(float amax) {
+    unsigned b = __float_as_uint(amax / 448.0f);
+    unsigned e = (b >> 23) & 0xFFu;
+    if ((b & 0x7FFFFFu) && e < 254u) e += 1u;
+    return (unsigned char)e;
+}
+#endif
+
 struct RmsModQuantParams {
     int   batch;
     int   batch_cov;
@@ -195,8 +208,7 @@ __device__ __forceinline__ void rmq_quant_epilogue(
                 v[2 * i + 1] = f.y;
                 amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
             }
-            unsigned char sb = (unsigned char)((__float_as_uint(
-                __uint_as_float(__float_as_uint(amax) & 0x7F800000u) / 256.0f)) >> 23);
+            unsigned char sb = syn_mx_scale_byte(amax);
             float sv = fmaxf(__uint_as_float(((unsigned)sb) << 23), 1e-12f);
             unsigned char ob[32];
             #pragma unroll

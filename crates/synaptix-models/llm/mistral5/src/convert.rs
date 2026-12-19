@@ -5,11 +5,12 @@
 //!   значения в байте, чётное в младшем полубайте, + `weight_scale` E8M0 на
 //!   блок 32). Перекладываются без потерь в стопки `ggml:mxfp4`
 //!   `[E, N, K]` (`gate_up_proj` — w1, эксперты без гейта; `down_proj` — w2).
-//! * Проекции с заводской шкалой `qscale_weight` (F32 степень двойки на блок
-//!   32 вдоль K) — модель обучалась с fake-quant FP8, BF16-веса лежат на сетке
-//!   `e4m3 × шкала`. Пишутся как MXFP8 (`.qpacked` e4m3 `[N, K]`, `.qscales`
-//!   E8M0 `[N·K/32]`) делением на ту же шкалу; что на сетку не легло, считается
-//!   и печатается.
+//! * Проекции с заводской шкалой `qscale_weight` (F32 степень двойки
+//!   `2^⌈log2(amax/448)⌉` на блок 32 вдоль K): веса — BF16, шкала — та, с
+//!   которой Mistral/vLLM подают их в MXFP8 (округление к ближайшему чётному
+//!   при загрузке; модель обучалась с MXFP8-вычислениями). Пишутся как MXFP8
+//!   (`.qpacked` e4m3 `[N, K]`, `.qscales` E8M0 `[N·K/32]`) бит в бит как у
+//!   vLLM; сколько значений изменилось при округлении — печатается.
 //! * Остальное (GDP, роутер, латентные проекции, нормы, эмбеддинг, голова,
 //!   зрение, MTP) — байт в байт BF16/F32.
 //!
@@ -110,7 +111,7 @@ fn f32le(b: &[u8], i: usize) -> f32 {
 
 #[derive(Default)]
 pub struct Stats {
-    /// Элементы MXFP8, не легшие на сетку e4m3 × шкала.
+    /// Элементы MXFP8, изменившиеся при округлении в e4m3 по заводской шкале.
     pub off_grid: AtomicU64,
     /// Из них насыщенные (|w/шкала| > 448).
     pub saturated: AtomicU64,
@@ -359,7 +360,9 @@ pub fn convert(src_dir: &Path, out: &Path, progress: Option<synaptix_bundle::Pro
     let mut stacks: Vec<(String, String)> = Vec::new();
     for (b, blk) in cfg.blocks.iter().enumerate() {
         if blk.ffn == Ffn::Moe {
-            let s = blk.ffn_sub.expect("подслой MoE");
+            // Shortcut-MoE (`shortcut_moe_pos1`): веса MoE лежат при подслое
+            // смесителя, подслой `E` пустой.
+            let s = [Some(blk.mixer_sub), blk.ffn_sub].into_iter().flatten().find(|s| has(&format!("layers.{s}.experts.0.w1.weight"))).ok_or_else(|| format!("блок {b}: нет экспертов"))?;
             stacks.push((format!("layers.{s}.experts.{{e}}"), format!("model.layers.{b}.mlp.experts")));
         }
     }
