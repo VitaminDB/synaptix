@@ -209,3 +209,66 @@ pub fn relu2c(x: &Tensor, lim: f32, out_dt: DType) -> R<Tensor> {
     launch(x.device(), "mistral5_relu2c", &a, (blocks.max(1), 1, 1), 256)?;
     Ok(out)
 }
+
+/// LayerNorm строк `[T, D]` с весом и смещением F32 → `out_dt`.
+pub fn layernorm(x: &Tensor, w: &Tensor, b: &Tensor, eps: f32, out_dt: DType) -> R<Tensor> {
+    let x = contig(x)?;
+    let d = *x.dims().last().expect("ранг ≥ 1");
+    let t = x.numel() / d;
+    let out = empty(vec![t, d], out_dt, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&x)?;
+    a.a[1] = addr(w)?;
+    a.a[2] = addr(b)?;
+    a.a[3] = addr(&out)?;
+    a.f[0] = eps;
+    a.u[0] = t as u32;
+    a.u[1] = d as u32;
+    a.u[3] = kind(x.dtype())?;
+    a.u[4] = kind(out_dt)?;
+    launch(x.device(), "mistral5_layernorm", &a, (t as u32, 1, 1), 256)?;
+    Ok(out)
+}
+
+/// Оценки индексатора `[T, S]` F32 (столбцы `s > pos` не пишутся).
+pub fn idx_score(q: &Tensor, w: &Tensor, kcache: &Tensor, pos: &Tensor, s: usize) -> R<Tensor> {
+    let (t, nh, c) = (q.dims()[0], q.dims()[1], q.dims()[2]);
+    if nh > 8 || c > 128 || c % 4 != 0 {
+        return Err(fe(format!("индексатор: {nh} голов × {c} — ядро рассчитано на ≤ 8 × 128")));
+    }
+    let out = zeros(vec![t, s], DType::F32, q.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(q)?;
+    a.a[1] = addr(w)?;
+    a.a[2] = addr(kcache)?;
+    a.a[3] = addr(&out)?;
+    a.a[4] = addr(pos)?;
+    a.u[0] = t as u32;
+    a.u[1] = nh as u32;
+    a.u[2] = c as u32;
+    a.u[3] = s as u32;
+    launch(q.device(), "mistral5_idx_score", &a, (t as u32, s.div_ceil(256) as u32, 1), 256)?;
+    Ok(out)
+}
+
+/// Разреженное MQA: `q` `[T, NH, 256]` BF16 по позициям `idx` `[T, K]` U32.
+pub fn sparse_attn(q: &Tensor, k: &Tensor, v: &Tensor, idx: &Tensor, scale: f32) -> R<Tensor> {
+    let (t, nh, d) = (q.dims()[0], q.dims()[1], q.dims()[2]);
+    if d != 256 || q.dtype() != DType::BF16 || k.dtype() != DType::BF16 {
+        return Err(fe("разреженное внимание: ждём BF16 и головы 256"));
+    }
+    let kk = idx.dims()[1];
+    let out = empty(vec![t, nh, d], DType::BF16, q.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(q)?;
+    a.a[1] = addr(k)?;
+    a.a[2] = addr(v)?;
+    a.a[3] = addr(idx)?;
+    a.a[4] = addr(&out)?;
+    a.f[0] = scale;
+    a.u[0] = t as u32;
+    a.u[1] = nh as u32;
+    a.u[2] = kk as u32;
+    launch(q.device(), "mistral5_sparse_attn", &a, (t as u32, nh as u32, 1), 256)?;
+    Ok(out)
+}

@@ -88,6 +88,18 @@ pub struct Attn {
     wk: QLinear,
     wv: QLinear,
     wo: QLinear,
+    indexer: Option<Indexer>,
+}
+
+/// Индексатор DSA: `score[t, s] = Σ_h w_h·relu(q_h·k_s)`, внимание — по top-k.
+pub struct Indexer {
+    q_norm_w: Tensor,
+    q_norm_b: Tensor,
+    wq_b: QLinear,
+    wk: QLinear,
+    wproj: QLinear,
+    k_norm_w: Tensor,
+    k_norm_b: Tensor,
 }
 
 pub enum MixerW {
@@ -122,7 +134,8 @@ pub struct Block {
 /// Состояние блока в сессии.
 pub enum LayerState {
     Gdp { conv: Tensor, ssm: Tensor },
-    Attn { k: Tensor, v: Tensor },
+    /// KV внимания и ключи индексатора `[CAP, 128]` F32 (если он есть).
+    Attn { k: Tensor, v: Tensor, ik: Option<Tensor> },
 }
 
 pub struct ModelCache {
@@ -144,9 +157,12 @@ impl ModelCache {
                     *conv = conv.to_device(dev).map_err(fe)?;
                     *ssm = ssm.to_device(dev).map_err(fe)?;
                 }
-                LayerState::Attn { k, v } => {
+                LayerState::Attn { k, v, ik } => {
                     *k = k.to_device(dev).map_err(fe)?;
                     *v = v.to_device(dev).map_err(fe)?;
+                    if let Some(t) = ik {
+                        *t = t.to_device(dev).map_err(fe)?;
+                    }
                 }
             }
         }
@@ -159,7 +175,7 @@ impl ModelCache {
             .iter()
             .map(|l| match l {
                 LayerState::Gdp { conv, ssm } => b(conv) + b(ssm),
-                LayerState::Attn { k, v } => b(k) + b(v),
+                LayerState::Attn { k, v, ik } => b(k) + b(v) + ik.as_ref().map_or(0, b),
             })
             .sum()
     }
@@ -226,11 +242,25 @@ impl Mistral5Model {
                     o_norm: f32t(w, &format!("{a}.o_norm.weight"), dev)?,
                     o_proj: lin(w, &format!("{a}.o_proj.weight"), dev)?,
                 }),
-                Mixer::Attn { .. } => MixerW::Attn(Attn {
+                Mixer::Attn { indexer } => MixerW::Attn(Attn {
                     wq: lin(w, &format!("{a}.wq.weight"), dev)?,
                     wk: lin(w, &format!("{a}.wk.weight"), dev)?,
                     wv: lin(w, &format!("{a}.wv.weight"), dev)?,
                     wo: lin(w, &format!("{a}.o_proj.weight"), dev)?,
+                    indexer: if indexer && cfg.dsa.is_some() {
+                        let i = format!("{a}.indexer");
+                        Some(Indexer {
+                            q_norm_w: f32t(w, &format!("{i}.q_input_norm.weight"), dev)?,
+                            q_norm_b: f32t(w, &format!("{i}.q_input_norm.bias"), dev)?,
+                            wq_b: lin(w, &format!("{i}.wq_b.weight"), dev)?,
+                            wk: lin(w, &format!("{i}.wk.weight"), dev)?,
+                            wproj: lin(w, &format!("{i}.weights_proj.weight"), dev)?,
+                            k_norm_w: f32t(w, &format!("{i}.k_norm.weight"), dev)?,
+                            k_norm_b: f32t(w, &format!("{i}.k_norm.bias"), dev)?,
+                        })
+                    } else {
+                        None
+                    },
                 }),
             };
             let m = format!("{p}.mlp");
@@ -307,9 +337,13 @@ impl Mistral5Model {
                     conv: kern::zeros(vec![c.gdp.conv_kernel - 1, c.gdp.conv_dim()], DType::F32, self.device)?,
                     ssm: kern::zeros(vec![c.gdp.heads, c.gdp.key_dim, c.gdp.value_dim], DType::F32, self.device)?,
                 },
-                Mixer::Attn { .. } => LayerState::Attn {
+                Mixer::Attn { indexer } => LayerState::Attn {
                     k: kern::zeros(vec![cap, c.head_dim], ACT, self.device)?,
                     v: kern::zeros(vec![cap, c.head_dim], ACT, self.device)?,
+                    ik: match (&c.dsa, indexer) {
+                        (Some(d), true) => Some(kern::zeros(vec![cap, d.head_dim], DType::F32, self.device)?),
+                        _ => None,
+                    },
                 },
             });
         }
@@ -320,8 +354,8 @@ impl Mistral5Model {
     pub fn grow_cache(&self, cache: &mut ModelCache, max_seq: usize) -> R<()> {
         let n = cache.ids.len();
         for l in &mut cache.layers {
-            if let LayerState::Attn { k, v } = l {
-                for t in [k, v] {
+            if let LayerState::Attn { k, v, ik } = l {
+                for t in [Some(k), Some(v), ik.as_mut()].into_iter().flatten() {
                     let fresh = kern::zeros(vec![max_seq, t.dims()[1]], t.dtype(), self.device)?;
                     if n > 0 {
                         let rows = kern::contig(&t.narrow(0, 0, n).map_err(fe)?)?;
@@ -395,7 +429,7 @@ impl Mistral5Model {
             };
             let y = match (&blk.mixer, st) {
                 (MixerW::Gdp(g), LayerState::Gdp { conv, ssm }) => self.gdp(g, &h, conv, ssm)?,
-                (MixerW::Attn(a), LayerState::Attn { k, v }) => self.attn(a, &h, &pos, p0, k, v)?,
+                (MixerW::Attn(a), LayerState::Attn { k, v, ik }) => self.attn(bi, a, &h, &pos, p0, k, v, ik.as_ref())?,
                 _ => return Err(fe(format!("блок {bi}: состояние не того типа"))),
             };
             kern::wide_write(&x, &y, None, blk.attn_port.coef.as_ref().expect("запись"))?;
@@ -449,19 +483,40 @@ impl Mistral5Model {
         g.o_proj.forward(&o)
     }
 
-    fn attn(&self, a: &Attn, h: &Tensor, pos: &Tensor, p0: usize, kc: &mut Tensor, vc: &mut Tensor) -> R<Tensor> {
+    #[allow(clippy::too_many_arguments)]
+    fn attn(&self, bi: usize, a: &Attn, h: &Tensor, pos: &Tensor, p0: usize, kc: &mut Tensor, vc: &mut Tensor, ik: Option<&Tensor>) -> R<Tensor> {
         let c = &self.config;
         let t = h.dims()[0];
         let (nh, hd) = (c.heads, c.head_dim);
         let q = kern::to(&a.wq.forward(h)?, ACT)?;
         let k = a.wk.forward(h)?;
         let v = a.wv.forward(h)?;
+        if let Some(b) = dump_block().filter(|b| *b == bi) {
+            dump(b, "attn_h", h);
+            dump(b, "attn_q", &q);
+            dump(b, "attn_k", &k);
+            dump(b, "attn_v", &v);
+        }
         kern::cache_put(&k, kc, pos)?;
         kern::cache_put(&v, vc, pos)?;
         let s = p0 + t;
-        if let Some(d) = &c.dsa {
-            if s > d.topk {
-                return Err(fe(format!("контекст {s} > {}: индексатор DSA ещё не перенесён", d.topk)));
+        if let (Some(ix), Some(ik), Some(d)) = (&a.indexer, ik, &c.dsa) {
+            // Ключи индексатора пишутся всегда: позже они понадобятся выбору.
+            let kx = kern::layernorm(&ix.wk.forward(h)?, &ix.k_norm_w, &ix.k_norm_b, d.norm_eps, DType::F32)?;
+            kern::cache_put(&kx, ik, pos)?;
+            let topk = topk_override().unwrap_or(d.topk);
+            if s > topk {
+                let qn = kern::layernorm(h, &ix.q_norm_w, &ix.q_norm_b, d.norm_eps, ACT)?;
+                let qx = kern::to(&ix.wq_b.forward(&qn)?, DType::F32)?.reshape(vec![t, d.heads, d.head_dim]).map_err(fe)?;
+                let wscale = 1.0 / ((d.head_dim as f32).sqrt() * (d.heads as f32).sqrt());
+                let wx = kern::contig(&kern::to(&ix.wproj.forward(h)?, DType::F32)?.mul_scalar(wscale).map_err(fe)?)?;
+                let scores = kern::idx_score(&kern::contig(&qx)?, &wx, ik, pos, s)?;
+                let valid: Vec<u32> = (p0..p0 + t).map(|p| p as u32 + 1).collect();
+                let valid = Tensor::from_vec(valid, vec![t], self.device).map_err(fe)?;
+                let sel = kern::contig(&scores.topk_wide(&valid, topk).map_err(fe)?)?;
+                let q3 = kern::contig(&q.reshape(vec![t, nh, hd]).map_err(fe)?)?;
+                let o = kern::sparse_attn(&q3, kc, vc, &sel, 1.0 / (hd as f32).sqrt())?;
+                return a.wo.forward(&o.reshape(vec![t, nh * hd]).map_err(fe)?);
             }
         }
         let q4 = kern::contig(&q.reshape(vec![1, t, nh, hd]).and_then(|q| q.transpose(1, 2)).map_err(fe)?)?;
@@ -469,8 +524,18 @@ impl Mistral5Model {
         let v4 = vc.narrow(0, 0, s).and_then(|v| v.reshape(vec![1, 1, s, hd])).map_err(fe)?;
         let o = q4.flash_attention(&k4, &v4, 1.0 / (hd as f32).sqrt(), true).map_err(fe)?;
         let o = kern::contig(&o.transpose(1, 2).map_err(fe)?)?.reshape(vec![t, nh * hd]).map_err(fe)?;
+        if let Some(b) = dump_block().filter(|b| *b == bi) {
+            dump(b, "attn_o", &o);
+        }
         a.wo.forward(&o)
     }
+}
+
+/// Отладка: свой порог top-k индексатора (`MISTRAL5_TOPK`) — сверка
+/// разреженного пути на коротком промпте.
+fn topk_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MISTRAL5_TOPK").ok().and_then(|v| v.parse().ok()))
 }
 
 /// Строки BF16 таблицы эмбеддингов в RAM.
@@ -492,6 +557,11 @@ fn trace(b: usize, x: &Tensor) {
         let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("block{b:02}.f32")), bytes);
     }
+}
+
+/// Номер блока для дампа стадий внимания (`MISTRAL5_DUMP_ATTN`).
+fn dump_block() -> Option<usize> {
+    std::env::var("MISTRAL5_DUMP_ATTN").ok().and_then(|v| v.parse().ok())
 }
 
 fn dump(b: usize, name: &str, x: &Tensor) {

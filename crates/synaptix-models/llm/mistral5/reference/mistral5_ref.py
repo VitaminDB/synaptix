@@ -26,6 +26,8 @@ torch.set_grad_enabled(False)
 torch.set_num_threads(os.cpu_count() or 8)
 
 MXFP8 = "--mxfp8" in sys.argv
+# `--topk N` — свой порог top-k индексатора DSA (сверка разреженного пути).
+TOPK = int(sys.argv[sys.argv.index("--topk") + 1]) if "--topk" in sys.argv else None
 # `--blocks N` — только первые N блоков (быстрая сверка начала).
 STOP = int(sys.argv[sys.argv.index("--blocks") + 1]) if "--blocks" in sys.argv else None
 # Вход MXFP8-проекций тоже в MXFP8 (динамически, блок 32, шкала 2^⌈log2(amax/448)⌉) — как vLLM.
@@ -176,12 +178,33 @@ def attn(w, sub, x, P):
     q = (w.mm(x, p + ".wq")).reshape(T, nh, hd)
     k = w.mm(x, p + ".wk")  # [T, hd]
     v = w.mm(x, p + ".wv")
-    topk = (P.get("dsa") or {}).get("topk") or T
-    assert T <= topk, "эталон: индексатор DSA не реализован, нужно T <= topk"
+    if DUMP_DIR:
+        for n_, t_ in [("h", x), ("q", q), ("k", k), ("v", v)]:
+            t_.contiguous().numpy().tofile(os.path.join(DUMP_DIR, f"{sub:02d}_attn_{n_}.f32"))
+    dsa = P.get("dsa") or {}
+    topk = TOPK or dsa.get("topk") or T
     sc = torch.einsum("thd,sd->ths", q, k) * hd**-0.5
     mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
+    if T > topk and w.has(p + ".indexer.wk.weight"):
+        # Индексатор DSA: score = Σ_h w_h·relu(q_h·k_s), внимание — по top-k.
+        i = p + ".indexer"
+        eps = dsa.get("norm_eps", 1e-6)
+        nh_i, hd_i = dsa["n_heads"], dsa["head_dim"]
+        qn = layernorm(x, w.f(i + ".q_input_norm.weight"), w.f(i + ".q_input_norm.bias"), eps)
+        qi = w.mm(qn, i + ".wq_b").reshape(T, nh_i, hd_i)
+        ki = layernorm(x @ w.f(i + ".wk.weight").T, w.f(i + ".k_norm.weight"), w.f(i + ".k_norm.bias"), eps)
+        wi = (x @ w.f(i + ".weights_proj.weight").T) * (hd_i**-0.5 * nh_i**-0.5)
+        score = torch.einsum("th,ths->ts", wi, torch.relu(torch.einsum("thc,sc->ths", qi, ki)))
+        score = score.masked_fill(mask, float("-inf"))
+        keep = torch.zeros(T, T, dtype=torch.bool)
+        for t in range(T):
+            n = min(topk, t + 1)
+            keep[t, torch.topk(score[t, : t + 1], n).indices] = True
+        mask = mask | ~keep
     sc = sc.masked_fill(mask[:, None, :], float("-inf"))
     o = torch.einsum("ths,sd->thd", torch.softmax(sc, -1), v).reshape(T, nh * hd)
+    if DUMP_DIR:
+        o.contiguous().numpy().tofile(os.path.join(DUMP_DIR, f"{sub:02d}_attn_o.f32"))
     return w.mm(o, p + ".wo")
 
 
@@ -255,8 +278,13 @@ def forward(w, P, ids, dump):
     return h @ w.f("output.weight").T
 
 
+DUMP_DIR = None
+
+
 def main():
+    global DUMP_DIR
     d, ids, dump = sys.argv[1], [int(x) for x in sys.argv[2].split(",")], sys.argv[3]
+    DUMP_DIR = dump
     gen = int(sys.argv[sys.argv.index("--gen") + 1]) if "--gen" in sys.argv else 0
     os.makedirs(dump, exist_ok=True)
     P = json.load(open(os.path.join(d, "params.json")))

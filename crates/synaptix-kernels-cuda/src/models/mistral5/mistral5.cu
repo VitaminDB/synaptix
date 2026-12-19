@@ -199,3 +199,108 @@ extern "C" __global__ void mistral5_relu2c(Hy4Args args) {
         st_any(args.a[1], i, args.u[4], c * c);
     }
 }
+
+// ── Индексатор DSA ─────────────────────────────────────────────────────────
+// LayerNorm строк с весом и смещением F32: a0 in (kind u3), a1 w, a2 b, a3 out
+// (kind u4); f0 eps; u0 T, u1 D.
+extern "C" __global__ void mistral5_layernorm(Hy4Args args) {
+    __shared__ float red[32];
+    const unsigned t = blockIdx.x, D = args.u[1];
+    float s = 0.0f;
+    for (unsigned i = threadIdx.x; i < D; i += blockDim.x) s += ld_any(args.a[0], (size_t)t * D + i, args.u[3]);
+    const float mean = block_sum(s, red) / (float)D;
+    float v = 0.0f;
+    for (unsigned i = threadIdx.x; i < D; i += blockDim.x) {
+        const float d = ld_any(args.a[0], (size_t)t * D + i, args.u[3]) - mean;
+        v += d * d;
+    }
+    const float inv = rsqrtf(block_sum(v, red) / (float)D + args.f[0]);
+    const float* w = (const float*)args.a[1];
+    const float* b = (const float*)args.a[2];
+    for (unsigned i = threadIdx.x; i < D; i += blockDim.x) {
+        const float d = ld_any(args.a[0], (size_t)t * D + i, args.u[3]) - mean;
+        st_any(args.a[3], (size_t)t * D + i, args.u[4], d * inv * w[i] + b[i]);
+    }
+}
+
+// Оценки индексатора: score[t, s] = Σ_h w[t,h]·relu(q[t,h]·k[s]), s ≤ pos[t].
+// a0 q F32 [T, NH, C], a1 w F32 [T, NH] (с учётом масштаба), a2 kcache F32
+// [CAP, C], a3 out F32 [T, S], a4 pos I32 [T]. u0 T, u1 NH, u2 C, u3 S.
+extern "C" __global__ void mistral5_idx_score(Hy4Args args) {
+    __shared__ float qs[8 * 128];
+    __shared__ float ws[8];
+    const unsigned t = blockIdx.x, NH = args.u[1], C = args.u[2], S = args.u[3];
+    const int pos = ((const int*)args.a[4])[t];
+    for (unsigned i = threadIdx.x; i < NH * C; i += blockDim.x) qs[i] = CPF(0)[(size_t)t * NH * C + i];
+    if (threadIdx.x < NH) ws[threadIdx.x] = CPF(1)[(size_t)t * NH + threadIdx.x];
+    __syncthreads();
+    const unsigned s = blockIdx.y * blockDim.x + threadIdx.x;
+    if (s > (unsigned)pos || s >= S) return;
+    const float4* k4 = (const float4*)(CPF(2) + (size_t)s * C);
+    float total = 0.0f;
+    for (unsigned h = 0; h < NH; ++h) {
+        const float4* q4 = (const float4*)(qs + h * C);
+        float d = 0.0f;
+        for (unsigned c = 0; c < C / 4; ++c) {
+            const float4 a = q4[c], b = k4[c];
+            d += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+        total += ws[h] * fmaxf(d, 0.0f);
+    }
+    PF(3)[(size_t)t * S + s] = total;
+}
+
+// Разреженное MQA по выбранным позициям: блок — (t, голова), 8 варпов,
+// у нити 8 каналов головы (D = 256). Онлайн-softmax по варпам, затем слияние.
+// a0 q BF16 [T, NH, 256], a1 k BF16 [CAP, 256], a2 v BF16 [CAP, 256],
+// a3 idx U32 [T, K] (u32::MAX — пусто), a4 out BF16 [T, NH, 256].
+// f0 scale; u0 T, u1 NH, u2 K.
+extern "C" __global__ void __launch_bounds__(256) mistral5_sparse_attn(Hy4Args args) {
+    __shared__ float sm[8], sl[8];
+    __shared__ float so[8][256];
+    const unsigned t = blockIdx.x, h = blockIdx.y, NH = args.u[1], K = args.u[2];
+    const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    const __nv_bfloat16* Q = (const __nv_bfloat16*)args.a[0] + ((size_t)t * NH + h) * 256u + lane * 8u;
+    const __nv_bfloat16* Kc = (const __nv_bfloat16*)args.a[1];
+    const __nv_bfloat16* Vc = (const __nv_bfloat16*)args.a[2];
+    const unsigned* idx = (const unsigned*)args.a[3] + (size_t)t * K;
+    const float scale = args.f[0];
+    float q[8], acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { q[i] = __bfloat162float(Q[i]) * scale; acc[i] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    for (unsigned j = wid; j < K; j += 8) {
+        const unsigned s = idx[j];
+        if (s == 0xFFFFFFFFu) continue;
+        const uint4 kr = *(const uint4*)(Kc + (size_t)s * 256u + lane * 8u);
+        const __nv_bfloat16* kb = (const __nv_bfloat16*)&kr;
+        float d = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d += q[i] * __bfloat162float(kb[i]);
+        d = warp_sum(d);
+        const float mn = fmaxf(m, d);
+        const float c = __expf(m - mn), p = __expf(d - mn);
+        const uint4 vr = *(const uint4*)(Vc + (size_t)s * 256u + lane * 8u);
+        const __nv_bfloat16* vb = (const __nv_bfloat16*)&vr;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = acc[i] * c + p * __bfloat162float(vb[i]);
+        l = l * c + p;
+        m = mn;
+    }
+    if (lane == 0) { sm[wid] = m; sl[wid] = l; }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) so[wid][lane * 8 + i] = acc[i];
+    __syncthreads();
+    float M = -INFINITY;
+    for (int w = 0; w < 8; ++w) M = fmaxf(M, sm[w]);
+    const unsigned d = threadIdx.x;
+    float L = 0.0f, o = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        if (sm[w] == -INFINITY) continue;
+        const float c = __expf(sm[w] - M);
+        L += sl[w] * c;
+        o += so[w][d] * c;
+    }
+    __nv_bfloat16* out = (__nv_bfloat16*)args.a[4] + ((size_t)t * NH + h) * 256u;
+    out[d] = __float2bfloat16(L > 0.0f ? o / L : 0.0f);
+}

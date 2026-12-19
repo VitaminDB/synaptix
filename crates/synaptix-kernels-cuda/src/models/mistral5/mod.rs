@@ -21,6 +21,9 @@ const NAMES: &[&str] = &[
     "mistral5_gate_norm",
     "mistral5_cache_put",
     "mistral5_relu2c",
+    "mistral5_layernorm",
+    "mistral5_idx_score",
+    "mistral5_sparse_attn",
 ];
 
 const SRC: &str = concat!(include_str!("../hy4/common.cuh"), "\n", include_str!("mistral5.cu"));
