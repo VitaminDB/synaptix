@@ -41,6 +41,13 @@ impl TiktokenTokenizer {
         Ok(Self { inner: HfTokenizer::from_bytes(&serialize_tokenizer(&tk)?)? })
     }
 
+    /// Токенизатор Mistral `tekken.json` (tiktoken-BPE по байтам + таблица
+    /// спецтокенов). Собирается как HF-токенизатор: см. [`tekken_to_tokenizer_json`].
+    pub fn from_tekken_json(path: impl AsRef<Path>) -> Result<Self> {
+        let bytes = tekken_to_tokenizer_json(path)?;
+        Ok(Self { inner: HfTokenizer::from_bytes(&bytes)? })
+    }
+
     pub fn hf(&self) -> &HfTokenizer {
         &self.inner
     }
@@ -54,6 +61,102 @@ impl AsRef<HfTokenizer> for TiktokenTokenizer {
     fn as_ref(&self) -> &HfTokenizer {
         &self.inner
     }
+}
+
+/// `tekken.json` (Mistral) → `tokenizer.json` HF.
+///
+/// Раскладка tekken: id `0..N_SPECIAL` — спецтокены (`special_tokens[i].rank`),
+/// дальше словарь BPE со сдвигом `N_SPECIAL` (`vocab[r]` → id `r + N_SPECIAL`),
+/// обрезанный до `num_vocab_tokens - N_SPECIAL` строк. Разбиение на куски —
+/// регэксп `config.pattern`, BPE — по байтам, как tiktoken: сливается соседняя
+/// пара с наименьшим рангом результата. Чтобы HF-BPE давал то же самое, в
+/// слияния идут ВСЕ разбиения каждого токена на две части из словаря
+/// (приоритет — ранг результата), а кусок, целиком лежащий в словаре, берётся
+/// сразу (`ignore_merges`, как у tiktoken).
+pub fn tekken_to_tokenizer_json(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    use serde_json::{json, Map, Value};
+    let path = path.as_ref();
+    if !path.exists() {
+        return Err(TokenizerError::MissingFile(PathBuf::from(path)));
+    }
+    let raw = fs::read(path).map_err(|e| TokenizerError::io_at(path, e))?;
+    let v: Value = serde_json::from_slice(&raw).map_err(|e| TokenizerError::invalid_arg(format!("tekken.json: {e}")))?;
+    let bad = |m: &str| TokenizerError::invalid_arg(format!("tekken.json: {m}"));
+    let cfg = v.get("config").ok_or_else(|| bad("нет config"))?;
+    let pattern = cfg.get("pattern").and_then(Value::as_str).ok_or_else(|| bad("нет config.pattern"))?;
+    let n_special = cfg.get("default_num_special_tokens").and_then(Value::as_u64).unwrap_or(1000) as usize;
+    let n_total = cfg.get("default_vocab_size").or_else(|| cfg.get("num_vocab_tokens")).and_then(Value::as_u64).ok_or_else(|| bad("нет размера словаря"))? as usize;
+    let specials = v.get("special_tokens").and_then(Value::as_array).ok_or_else(|| bad("нет special_tokens"))?;
+    let vocab_in = v.get("vocab").and_then(Value::as_array).ok_or_else(|| bad("нет vocab"))?;
+    let n_bpe = n_total.saturating_sub(n_special).min(vocab_in.len());
+
+    // Ранги BPE: байты → ранг (без сдвига).
+    let mut ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(n_bpe);
+    let mut by_rank: Vec<Vec<u8>> = Vec::with_capacity(n_bpe);
+    for (i, t) in vocab_in.iter().take(n_bpe).enumerate() {
+        let b64 = t.get("token_bytes").and_then(Value::as_str).ok_or_else(|| bad("vocab без token_bytes"))?;
+        let bytes = base64_decode(b64).map_err(|e| bad(&format!("vocab[{i}]: {e}")))?;
+        let r = t.get("rank").and_then(Value::as_u64).unwrap_or(i as u64) as u32;
+        if r as usize != i {
+            return Err(bad(&format!("vocab[{i}].rank = {r}: ожидался порядок рангов")));
+        }
+        ranks.insert(bytes.clone(), r);
+        by_rank.push(bytes);
+    }
+
+    let mut vocab = Map::with_capacity(n_bpe);
+    let mut merges: Vec<(u32, String, String)> = Vec::new();
+    for (r, bytes) in by_rank.iter().enumerate() {
+        vocab.insert(bytes_to_string(bytes), json!(r + n_special));
+        for split in 1..bytes.len() {
+            if ranks.contains_key(&bytes[..split]) && ranks.contains_key(&bytes[split..]) {
+                merges.push((r as u32, bytes_to_string(&bytes[..split]), bytes_to_string(&bytes[split..])));
+            }
+        }
+    }
+    merges.sort_by_key(|m| m.0);
+    let merges: Vec<Value> = merges.into_iter().map(|(_, a, b)| json!([a, b])).collect();
+
+    let mut added = Vec::with_capacity(specials.len());
+    for (i, s) in specials.iter().enumerate() {
+        let content = s.get("token_str").and_then(Value::as_str).ok_or_else(|| bad("special без token_str"))?;
+        let id = s.get("rank").and_then(Value::as_u64).unwrap_or(i as u64);
+        if id as usize >= n_special {
+            return Err(bad(&format!("спецтокен {content} с id {id} ≥ {n_special}")));
+        }
+        // HF выдаёт added-токену id из словаря модели, иначе — следующий за
+        // словарём: строка спецтокена должна быть в vocab со своим id.
+        if vocab.insert(content.to_string(), json!(id)).is_some() {
+            return Err(bad(&format!("спецтокен {content} совпал с токеном словаря")));
+        }
+        added.push(json!({
+            "id": id, "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true,
+        }));
+    }
+
+    let tk = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                { "type": "Split", "pattern": { "Regex": pattern }, "behavior": "Isolated", "invert": false },
+                { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false },
+            ],
+        },
+        "post_processor": null,
+        "decoder": { "type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true },
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": true,
+            "vocab": vocab, "merges": merges,
+        },
+    });
+    serde_json::to_vec(&tk).map_err(|e| bad(&format!("сериализация: {e}")))
 }
 
 fn parse_tiktoken_bpe(raw: &str) -> Result<HashMap<Vec<u8>, u32>> {
