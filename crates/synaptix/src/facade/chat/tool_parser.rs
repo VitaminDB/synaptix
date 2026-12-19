@@ -1,5 +1,9 @@
 const OPEN_TAG: &str = "<tool_call>";
 const CLOSE_TAG: &str = "</tool_call>";
+/// Mistral (tekken v13+): `[TOOL_CALLS]имя[ARGS]{json}` без закрывающего тега —
+/// вызов кончается вместе с JSON-объектом аргументов.
+const MISTRAL_OPEN: &str = "[TOOL_CALLS]";
+const MISTRAL_ARGS: &str = "[ARGS]";
 
 #[derive(Debug, Clone)]
 pub struct RawToolCall {
@@ -17,6 +21,8 @@ pub struct ToolParseFeed {
 enum State {
     Outside,
     Inside,
+    /// Внутри вызова Mistral после `[TOOL_CALLS]`.
+    Mistral,
 }
 
 pub struct ToolCallParser {
@@ -53,13 +59,24 @@ impl ToolCallParser {
         loop {
             match self.state {
                 State::Outside => {
-                    if let Some(idx) = work.find(OPEN_TAG) {
-                        out.push_str(&work[..idx]);
-                        work.drain(..idx + OPEN_TAG.len());
-                        self.state = State::Inside;
-                        continue;
+                    let qwen = work.find(OPEN_TAG);
+                    let mistral = work.find(MISTRAL_OPEN);
+                    match (qwen, mistral) {
+                        (Some(i), m) if m.is_none_or(|m| i < m) => {
+                            out.push_str(&work[..i]);
+                            work.drain(..i + OPEN_TAG.len());
+                            self.state = State::Inside;
+                            continue;
+                        }
+                        (_, Some(m)) => {
+                            out.push_str(&work[..m]);
+                            work.drain(..m + MISTRAL_OPEN.len());
+                            self.state = State::Mistral;
+                            continue;
+                        }
+                        _ => {}
                     }
-                    let hold = potential_tag_suffix_len(&work, OPEN_TAG);
+                    let hold = potential_tag_suffix_len(&work, OPEN_TAG).max(potential_tag_suffix_len(&work, MISTRAL_OPEN));
                     let emit_end = work.len() - hold;
                     if emit_end > 0 {
                         out.push_str(&work[..emit_end]);
@@ -86,6 +103,30 @@ impl ToolCallParser {
                     }
                     break;
                 }
+                State::Mistral => {
+                    let before = self.inner.len();
+                    self.inner.push_str(&work);
+                    work.clear();
+                    match mistral_call_end(&self.inner) {
+                        Some(end) => {
+                            let rest = self.inner.split_off(end);
+                            tool_out.push_str(&self.inner[before.min(self.inner.len())..]);
+                            if let Some(call) = parse_mistral_call(&self.inner) {
+                                self.calls.push(call);
+                            } else {
+                                tracing::warn!(tool_call_body = %self.inner.trim(), "вызов [TOOL_CALLS] не разобран — пропускаем");
+                            }
+                            self.inner.clear();
+                            work = rest;
+                            self.state = State::Outside;
+                            continue;
+                        }
+                        None => {
+                            tool_out.push_str(&self.inner[before..]);
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -105,8 +146,65 @@ impl ToolCallParser {
                 self.accept_body(true);
                 (self.calls, String::new())
             }
+            State::Mistral => {
+                let buf = std::mem::take(&mut self.buf);
+                self.inner.push_str(&buf);
+                match parse_mistral_call(&self.inner) {
+                    Some(call) => self.calls.push(call),
+                    None => tracing::warn!(truncated_body = %self.inner.trim(), "поток кончился внутри [TOOL_CALLS] — отбрасываем"),
+                }
+                (self.calls, String::new())
+            }
         }
     }
+}
+
+/// Конец вызова Mistral `имя[ARGS]{…}` в `body` (байт после закрывающей
+/// скобки объекта); `None` — объект ещё не закрыт.
+fn mistral_call_end(body: &str) -> Option<usize> {
+    let a = body.find(MISTRAL_ARGS)? + MISTRAL_ARGS.len();
+    let rest = &body[a..];
+    let start = a + rest.find(|c: char| !c.is_whitespace())?;
+    let bytes = body.as_bytes();
+    if bytes[start] != b'{' && bytes[start] != b'[' {
+        return None;
+    }
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            match b {
+                _ if esc => esc = false,
+                b'\\' => esc = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `имя[ARGS]{json}` → вызов (аргументы чинятся, как у остальных форматов).
+fn parse_mistral_call(body: &str) -> Option<RawToolCall> {
+    let (name, args) = body.split_once(MISTRAL_ARGS)?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = args.trim();
+    let (v, _) = super::json_repair::parse_with_repair(args)?;
+    Some(RawToolCall { name: name.to_string(), arguments_json: v.to_string() })
 }
 
 impl ToolCallParser {
@@ -607,6 +705,25 @@ mod tests {
             tool.push_str(&t);
         }
         (body, tool)
+    }
+
+    #[test]
+    fn mistral_tool_calls_streamed() {
+        let mut p = ToolCallParser::new();
+        let parts = ["Сейчас узнаю.[TOOL", "_CALLS]get_weather[AR", "GS]{\"city\": \"Pa", "ris\", \"note\": \"a}b\"}", "[TOOL_CALLS]ls[ARGS]{}"];
+        let mut clean = String::new();
+        for d in parts {
+            clean.push_str(&p.feed(d).clean_delta);
+        }
+        let (calls, tail) = p.finish();
+        assert_eq!(clean + &tail, "Сейчас узнаю.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        let v: serde_json::Value = serde_json::from_str(&calls[0].arguments_json).unwrap();
+        assert_eq!(v["city"], "Paris");
+        assert_eq!(v["note"], "a}b");
+        assert_eq!(calls[1].name, "ls");
+        assert_eq!(calls[1].arguments_json, "{}");
     }
 
     #[test]

@@ -43,6 +43,9 @@ fn tekken_matches_mistral_common() {
         assert_eq!(back, text, "decode");
     }
     assert_eq!(bad, 0, "текстов с расхождением: {bad}");
+    // Разметка размышлений и вызовов видна при декоде без спецтокенов, BOS — нет.
+    let ids = hf.encode("<s>[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{}", false).unwrap().ids.clone();
+    assert_eq!(hf.decode(&ids, true).unwrap(), "[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{}");
     // Спецтокены шаблона.
     let ids = hf.encode("<s>[INST]Hi[/INST]", false).unwrap().ids.clone();
     assert_eq!(&ids[..2], &[1, 3]);

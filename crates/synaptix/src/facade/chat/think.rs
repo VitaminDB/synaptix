@@ -84,6 +84,9 @@ impl ThinkParser {
         if self.skip_open {
             let t = buf.trim_start();
             let lower = t.to_ascii_lowercase();
+            // Сравнение без регистра: теги бывают заглавными (`[THINK]` у Mistral).
+            let open_lc = open.to_ascii_lowercase();
+            let open = open_lc.as_str();
             if open.starts_with(lower.as_str()) && lower.len() < open.len() {
                 // Пусто или начало тега — ждём следующий кусок.
                 self.pending = buf;
@@ -229,6 +232,14 @@ mod tests {
 
     /// Шаблон открыл блок, а модель всё равно печатает `<think>` (Qwen3):
     /// тег не попадает в размышления, и по кускам тоже.
+    #[test]
+    fn mistral_tags_implicit_open_skips_leading_tag() {
+        let mut p = ThinkParser::new_implicit_open().with_tags(MISTRAL_TAGS);
+        let r = split(&mut p, &["[THI", "NK]думаю", "[/THINK]ответ"]);
+        assert_eq!(r.thinking, "думаю");
+        assert_eq!(r.body, "ответ");
+    }
+
     #[test]
     fn implicit_open_drops_echoed_open_tag() {
         let mut p = ThinkParser::new_implicit_open();

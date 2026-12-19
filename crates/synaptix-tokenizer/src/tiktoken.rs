@@ -129,9 +129,15 @@ pub fn tekken_to_tokenizer_json(path: impl AsRef<Path>) -> Result<Vec<u8>> {
         if vocab.insert(content.to_string(), json!(id)).is_some() {
             return Err(bad(&format!("спецтокен {content} совпал с токеном словаря")));
         }
+        // `special` (пропуск при декоде) — только управляющие токены tekken
+        // (`is_control`); размышления (`[THINK]`) и разметка вызовов
+        // (`[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`) остаются в тексте — их
+        // разбирают парсеры ответа.
+        let control = s.get("is_control").and_then(Value::as_bool).unwrap_or(true);
+        let special = control && !matches!(content, "[TOOL_CALLS]" | "[ARGS]" | "[CALL_ID]");
         added.push(json!({
             "id": id, "content": content, "single_word": false, "lstrip": false,
-            "rstrip": false, "normalized": false, "special": true,
+            "rstrip": false, "normalized": false, "special": special,
         }));
     }
 
