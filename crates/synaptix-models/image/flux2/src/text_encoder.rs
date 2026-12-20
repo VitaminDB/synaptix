@@ -55,7 +55,7 @@ impl PromptTokenizer {
             .map_err(|e| SynaptixError::Other(format!("tokenizer.json: {e}")))?;
         let pad_str = match arch {
             TextEncoderArch::Mistral3 => "<pad>",
-            TextEncoderArch::Qwen3 => "<|endoftext|>",
+            TextEncoderArch::Qwen3 | TextEncoderArch::Qwen3Vl => "<|endoftext|>",
         };
         let pad = tok
             .token_to_id(pad_str)
@@ -71,7 +71,7 @@ impl PromptTokenizer {
                 "<s>[SYSTEM_PROMPT]{MISTRAL_SYSTEM}[/SYSTEM_PROMPT][INST]{}[/INST]",
                 prompt.replace("[IMG]", "")
             ),
-            TextEncoderArch::Qwen3 => format!(
+            TextEncoderArch::Qwen3 | TextEncoderArch::Qwen3Vl => format!(
                 "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             ),
         }
@@ -81,7 +81,7 @@ impl PromptTokenizer {
         let text = self.render(prompt);
         let mut ids = self
             .tok
-            .encode(&text, self.arch == TextEncoderArch::Qwen3)
+            .encode(&text, self.arch != TextEncoderArch::Mistral3)
             .map_err(|e| SynaptixError::Other(format!("токенизация: {e}")))?
             .ids;
         ids.truncate(MAX_SEQ);
@@ -93,7 +93,7 @@ impl PromptTokenizer {
                 out.extend(ids);
                 PromptTokens { ids: out, real: pad..MAX_SEQ }
             }
-            TextEncoderArch::Qwen3 => {
+            TextEncoderArch::Qwen3 | TextEncoderArch::Qwen3Vl => {
                 ids.resize(MAX_SEQ, self.pad);
                 PromptTokens { ids, real: 0..n }
             }
@@ -123,10 +123,16 @@ struct Layer {
 }
 
 impl Layer {
-    fn load(w: &Weights, cfg: &TextEncoderConfig, idx: usize, dev: Device, dt: DType) -> Result<Self> {
+    /// `quant` — держать матрицы в этом формате (на CUDA): вес читается в
+    /// F16 и квантуется заново (повторный квант MXFP8 даёт те же байты).
+    fn load(w: &Weights, cfg: &TextEncoderConfig, idx: usize, dev: Device, dt: DType, quant: Option<DType>) -> Result<Self> {
         let p = format!("{}.layers.{idx}", cfg.prefix());
         let t = |n: &str| w.get(&format!("{p}.{n}"), dev, dt);
-        let l = |n: &str| QuantLinear::build(t(&format!("{n}.weight"))?, None, dt, dt);
+        let q = quant.filter(|q| q.is_quantized() && dev.is_cuda());
+        let l = |n: &str| match q {
+            Some(q) => QuantLinear::build(w.get(&format!("{p}.{n}.weight"), dev, DType::F16)?, None, q, dt),
+            None => QuantLinear::build(t(&format!("{n}.weight"))?, None, dt, dt),
+        };
         Ok(Self {
             input_norm: t("input_layernorm.weight")?,
             post_norm: t("post_attention_layernorm.weight")?,
@@ -152,6 +158,8 @@ pub struct TextEncoder {
     layers: Vec<Layer>,
     /// Сколько слоёв нужно прогнать (до последнего снимаемого).
     run: usize,
+    /// Формат матриц слоёв (`None` — плотные в `dtype`).
+    quant: Option<DType>,
 }
 
 impl TextEncoder {
@@ -159,8 +167,26 @@ impl TextEncoder {
     /// слои, пока остаётся запас под два стримящихся слоя, активации и
     /// рабочий стол; остальные читаются из `weights` в forward.
     pub fn build(w: Weights, cfg: TextEncoderConfig, run: usize, device: Device, dtype: DType) -> Result<Self> {
+        Self::build_quant(w, cfg, run, device, dtype, None)
+    }
+
+    /// Как [`Self::build`], но матрицы слоёв держатся в формате `quant`
+    /// (MXFP8/NVFP4) — вдвое-вчетверо меньше VRAM и трафика.
+    pub fn build_quant(
+        w: Weights,
+        cfg: TextEncoderConfig,
+        run: usize,
+        device: Device,
+        dtype: DType,
+        quant: Option<DType>,
+    ) -> Result<Self> {
         let run = run.min(cfg.num_layers);
-        let lb = cfg.layer_bytes();
+        let quant = quant.filter(|q| q.is_quantized() && device.is_cuda());
+        let lb = match quant {
+            Some(DType::NVFP4) => cfg.layer_bytes() * 9 / 32,
+            Some(_) => cfg.layer_bytes() * 33 / 64,
+            None => cfg.layer_bytes(),
+        };
         let act = 512usize << 20;
         let reserve = 2 * lb + act + memory::DESKTOP_MARGIN;
         let mut layers = Vec::new();
@@ -176,10 +202,10 @@ impl TextEncoder {
                         break;
                     }
                 }
-                layers.push(Layer::load(&w, &cfg, i, device, dtype)?);
+                layers.push(Layer::load(&w, &cfg, i, device, dtype, quant)?);
             }
         }
-        Ok(Self { cfg, weights: w, device, dtype, layers, run })
+        Ok(Self { cfg, weights: w, device, dtype, layers, run, quant })
     }
 
     pub fn resident_layers(&self) -> usize {
@@ -207,12 +233,12 @@ impl TextEncoder {
             let _g = memory::weights_guard(dev);
             if let (true, Some(ls)) = (on_loader, ls.as_ref()) {
                 synaptix_core::device::cuda::set_alloc_stream(Some(ls.clone()));
-                let r = Layer::load(&self.weights, &self.cfg, idx, dev, dt);
+                let r = Layer::load(&self.weights, &self.cfg, idx, dev, dt, self.quant);
                 let _ = ls.synchronize();
                 synaptix_core::device::cuda::set_alloc_stream(None);
                 r
             } else {
-                Layer::load(&self.weights, &self.cfg, idx, dev, dt)
+                Layer::load(&self.weights, &self.cfg, idx, dev, dt, self.quant)
             }
         };
         let mut staged = Some(load(first, false));
@@ -392,7 +418,7 @@ fn rope_tables(s: usize, hd: usize, theta: f64, device: Device) -> Result<(Tenso
 }
 
 /// Split-half RoPE по `[H, S, D]`.
-fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor, hd: usize) -> Result<Tensor> {
+pub fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor, hd: usize) -> Result<Tensor> {
     if x.device().is_cuda() {
         if let Ok(y) = x.rope_split_partial_fused(cos, sin, hd) {
             return Ok(y);

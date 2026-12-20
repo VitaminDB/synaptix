@@ -11,7 +11,7 @@ use crate::config::Flux2VaeConfig;
 use crate::memory;
 use crate::source::Weights;
 
-fn kl_config(c: &Flux2VaeConfig) -> AutoencoderKlConfig {
+pub fn kl_config(c: &Flux2VaeConfig) -> AutoencoderKlConfig {
     AutoencoderKlConfig {
         in_channels: 3,
         out_channels: 3,

@@ -224,7 +224,7 @@ fn modulate(x: &Tensor, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
 
 /// `acc + gate·y` одним ядром — бит-в-бит с `res_add(acc, gate·y)`
 /// (произведение коммутативно); иначе decomposed.
-fn gate_add(acc: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
+pub fn gate_add(acc: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
     let d = gate.dims()[1];
     let g = gate.reshape((1, 1, d))?;
     if acc.dtype() == y.dtype() && g.dtype() == y.dtype() {

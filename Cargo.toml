@@ -78,6 +78,7 @@ members = [
     "crates/synaptix-models/image/depth_anything",
     "crates/synaptix-models/image/flux",
     "crates/synaptix-models/image/flux2",
+    "crates/synaptix-models/image/ideogram",
     "crates/synaptix-models/image/qwen_image",
     "crates/synaptix-models/image/qwen_image21",
     "crates/synaptix-models/embedding/bge_m3",
@@ -248,6 +249,7 @@ synaptix-image-sdxl   = { path = "crates/synaptix-models/image/sdxl" }
 synaptix-depth-anything = { path = "crates/synaptix-models/image/depth_anything" }
 synaptix-image-flux   = { path = "crates/synaptix-models/image/flux" }
 synaptix-image-flux2  = { path = "crates/synaptix-models/image/flux2" }
+synaptix-image-ideogram = { path = "crates/synaptix-models/image/ideogram" }
 synaptix-image-qwen   = { path = "crates/synaptix-models/image/qwen_image" }
 synaptix-image-qwen21 = { path = "crates/synaptix-models/image/qwen_image21" }
 synaptix-video-ltx23  = { path = "crates/synaptix-models/video/ltx23" }

@@ -21,6 +21,7 @@ pub enum Family {
     Flux2,
     QwenImage,
     QwenImage21,
+    Ideogram,
 }
 
 /// Запрос; `None` — умолчание модели.
@@ -33,7 +34,7 @@ pub struct ImageRequest {
     pub steps: Option<usize>,
     pub guidance: Option<f32>,
     pub seed: u64,
-    /// Референсы (FLUX.2, Qwen-Image Edit/2.1): правка по картинкам.
+    /// Референсы (FLUX.2, Qwen-Image Edit/2.1, Ideogram): правка по картинкам.
     pub images: Vec<PathBuf>,
     /// Исходная картинка для img2img (SDXL, FLUX.1, FLUX.2).
     pub init: Option<PathBuf>,
@@ -71,7 +72,9 @@ pub fn detect(model: &Path) -> R<Family> {
         .ok()
         .and_then(|v| v.get("_class_name").and_then(|c| c.as_str()).map(str::to_string))
         .unwrap_or_default();
-    Ok(if class.contains("QwenImage21") {
+    Ok(if class.contains("Ideogram46") {
+        Family::Ideogram
+    } else if class.contains("QwenImage21") {
         Family::QwenImage21
     } else if class.starts_with("QwenImage") {
         Family::QwenImage
@@ -82,7 +85,7 @@ pub fn detect(model: &Path) -> R<Family> {
     } else if class.contains("StableDiffusionXL") {
         Family::Sdxl
     } else {
-        return Err(format!("{}: неизвестный пайплайн «{class}» (ожидались SDXL, FLUX.1, FLUX.2, Qwen-Image, Qwen-Image 2.1)", model.display()));
+        return Err(format!("{}: неизвестный пайплайн «{class}» (ожидались SDXL, FLUX.1, FLUX.2, Qwen-Image, Qwen-Image 2.1, Ideogram 4.6)", model.display()));
     })
 }
 
@@ -123,12 +126,13 @@ pub fn generate(model: &Path, device: Device, req: &ImageRequest, progress: &mut
     let m = crate::image_stages::open(model, device, req.quant.as_deref())?;
     let family = m.family;
     synaptix_core::gen_status::phase("кодирование текста");
-    // Картинки запроса: у FLUX.2 и Qwen-Image — референсы (Qwen видит их и в описании).
-    let qwen = matches!(family, Family::QwenImage | Family::QwenImage21);
+    // Картинки запроса: у FLUX.2, Qwen-Image и Ideogram — референсы (Qwen видит
+    // их и в описании; у Ideogram от них зависит шаблон промпта).
+    let qwen = matches!(family, Family::QwenImage | Family::QwenImage21 | Family::Ideogram);
     let cond_images: &[PathBuf] = if qwen { &req.images } else { &[] };
     let cond = m.encode(&req.prompt, req.negative.as_deref(), cond_images, None)?;
     let refs = match family {
-        Family::Flux2 | Family::QwenImage | Family::QwenImage21 if !req.images.is_empty() => Some(m.references(&req.images)?),
+        Family::Flux2 | Family::QwenImage | Family::QwenImage21 | Family::Ideogram if !req.images.is_empty() => Some(m.references(&req.images)?),
         Family::Sdxl | Family::Flux if !req.images.is_empty() => return Err(format!("{}: референсы не поддерживаются (есть у FLUX.2 и Qwen-Image)", m.name())),
         _ => None,
     };

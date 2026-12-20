@@ -25,6 +25,7 @@ enum Inner {
     Flux2(synaptix_image_flux2::Flux2Model),
     Qwen(synaptix_image_qwen::QwenImageModel),
     Qwen21(synaptix_image_qwen21::QwenImage21Model),
+    Ideogram(synaptix_image_ideogram::IdeogramModel),
 }
 
 /// Открытая модель: конфиги и токенайзеры, веса — по стадиям.
@@ -101,6 +102,7 @@ enum CondInner {
     Flux2(synaptix_image_flux2::Flux2Conditioning),
     Qwen(synaptix_image_qwen::QwenConditioning),
     Qwen21(synaptix_image_qwen21::Qwen21Conditioning),
+    Ideogram(synaptix_image_ideogram::IdeogramConditioning),
 }
 
 /// Референсы для правки (FLUX.2, Qwen-Image Edit, Qwen-Image 2.1).
@@ -116,6 +118,7 @@ enum RefsInner {
     Flux2(synaptix_image_flux2::Flux2References),
     Qwen(synaptix_image_qwen::QwenReferences),
     Qwen21(synaptix_image_qwen21::Qwen21References),
+    Ideogram(synaptix_image_ideogram::IdeogramReferences),
 }
 
 impl Refs {
@@ -137,6 +140,10 @@ impl Refs {
                 RefsInner::Qwen21(x) => Ok(x),
                 _ => Err("референсы разных моделей".to_string()),
             }).collect::<R<Vec<_>>>()?).map_err(err)?),
+            Some(RefsInner::Ideogram(_)) => RefsInner::Ideogram(synaptix_image_ideogram::IdeogramReferences::join(&parts.iter().map(|r| match &r.inner {
+                RefsInner::Ideogram(x) => Ok(x),
+                _ => Err("референсы разных моделей".to_string()),
+            }).collect::<R<Vec<_>>>()?).map_err(err)?),
         };
         Ok(Refs { pics, sizes, inner })
     }
@@ -148,7 +155,16 @@ pub enum Latent {
     /// 0 — по модели (или по референсу).
     Size(usize, usize),
     Image { latent: Tensor, width: usize, height: usize },
-    Sampled { latent: Tensor, width: usize, height: usize, steps: usize, label: String },
+    Sampled {
+        latent: Tensor,
+        width: usize,
+        height: usize,
+        steps: usize,
+        label: String,
+        /// Ideogram: исходник первого референса — выход приводится к его
+        /// размеру, и пиксели, которые правка не тронула, берутся из него.
+        restore: Option<Tensor>,
+    },
 }
 
 impl Latent {
@@ -214,6 +230,7 @@ pub fn open(path: &Path, device: Device, quant: Option<&str>) -> R<ImageModel> {
             use synaptix_image_qwen21::{MemoryMode, QwenImage21Model};
             Inner::Qwen21(QwenImage21Model::open(path, device, DType::BF16, quant).map_err(err)?.with_memory(MemoryMode::Auto))
         }
+        Family::Ideogram => Inner::Ideogram(synaptix_image_ideogram::IdeogramModel::open(path, device, DType::BF16, quant).map_err(err)?),
     };
     let fp8_attention = quant.is_quantized() || crate::video::stored_format(path).is_some_and(|q| q.is_quantized());
     Ok(ImageModel { family, path: path.to_path_buf(), quant, resolution: synaptix_image_qwen21::model::DEFAULT_RESOLUTION, fp8_attention, inner })
@@ -245,6 +262,7 @@ impl ImageModel {
             Inner::Flux2(m) => format!("FLUX.2 {:?}", m.variant()),
             Inner::Qwen(m) => m.variant().label().into(),
             Inner::Qwen21(_) => "Qwen-Image 2.1".into(),
+            Inner::Ideogram(_) => "Ideogram 4.6".into(),
         }
     }
 
@@ -293,6 +311,9 @@ impl ImageModel {
                 CondInner::Qwen(m.encode_prompt(prompt, Some(neg), pics.rgb()?).map_err(err)?)
             }
             Inner::Qwen21(m) => CondInner::Qwen21(m.encode_prompt(prompt, negative, pics.rgba()?, self.resolution).map_err(err)?),
+            // Шаблон промпта зависит от того, будут ли референсы (картинки
+            // энкодер не видит).
+            Inner::Ideogram(m) => CondInner::Ideogram(m.encode_prompt(prompt, !pics.is_empty()).map_err(err)?),
         };
         let pics = if matches!(self.family, Family::QwenImage | Family::QwenImage21) { pics } else { Pics::Rgb(Vec::new()) };
         Ok(Cond { prompt: prompt.to_string(), pics, inner })
@@ -329,7 +350,17 @@ impl ImageModel {
             }
             Inner::Qwen(m) => RefsInner::Qwen(m.encode_references(pics.rgb()?).map_err(err)?),
             Inner::Qwen21(m) => RefsInner::Qwen21(m.encode_references(pics.rgba()?, self.resolution).map_err(err)?),
-            _ => return Err(format!("{}: референсы не поддерживаются (есть у FLUX.2 и Qwen-Image)", self.name())),
+            Inner::Ideogram(m) => {
+                use synaptix_image_ideogram::{model::reference_size, snapback::resize_bicubic};
+                let mut fitted = Vec::with_capacity(pics.len());
+                for img in pics.rgb()? {
+                    let (w, h) = image_size(img);
+                    let (rw, rh) = reference_size(w, h);
+                    fitted.push(resize_bicubic(img, rw, rh).map_err(err)?);
+                }
+                RefsInner::Ideogram(m.encode_references(&fitted).map_err(err)?)
+            }
+            _ => return Err(format!("{}: референсы не поддерживаются (есть у FLUX.2, Qwen-Image и Ideogram)", self.name())),
         };
         Ok(Refs { pics, sizes, inner })
     }
@@ -369,6 +400,7 @@ impl ImageModel {
             _ => None,
         };
         let steps_or = |d: usize| o.steps.filter(|&s| s > 0).unwrap_or(d);
+        let mut restore: Option<Tensor> = None;
         if let (Some(r), Inner::Sdxl(_) | Inner::Flux(_)) = (refs, &self.inner) {
             let _ = r;
             return Err(format!("{}: референсы не поддерживаются", self.name()));
@@ -495,15 +527,48 @@ impl ImageModel {
                 let n = sizes.len();
                 (lat, width, height, steps, format!("Qwen-Image 2.1 {width}×{height}, {steps} шагов, референсов {n}"))
             }
+            (Inner::Ideogram(m), CondInner::Ideogram(c)) => {
+                use synaptix_image_ideogram::config::{snap_side, DEFAULT_STEPS};
+                use synaptix_image_ideogram::{IdeogramModel, SampleParams};
+                if init.is_some() {
+                    return Err("Ideogram 4.6: img2img не поддерживается — правка идёт через референсы".into());
+                }
+                let r = match refs.map(|r| &r.inner) {
+                    Some(RefsInner::Ideogram(r)) => Some(r),
+                    Some(_) => return Err("референсы другой модели".into()),
+                    None => None,
+                };
+                // Шаблон промпта у правки и у картинки по тексту разный.
+                let recoded;
+                let c = if c.edit != r.is_some() {
+                    recoded = m.encode_prompt(&cond.prompt, r.is_some()).map_err(err)?;
+                    &recoded
+                } else {
+                    c
+                };
+                let (width, height) = size_or(rw, rh, IdeogramModel::default_size(r), snap_side);
+                // Без своего размера выход правки — размера исходника.
+                let first = refs.and_then(|x| x.pics.rgb().ok()).and_then(|p| p.first().cloned());
+                if (rw, rh) == (0, 0) || first.as_ref().map(image_size) == Some((width, height)) {
+                    restore = first;
+                }
+                let steps = steps_or(DEFAULT_STEPS);
+                let t = m.load_transformer().map_err(err)?;
+                let p = SampleParams { width, height, steps, seed: o.seed };
+                let lat = m.sample(&t, c, r, None, &p, &mut |i, n| progress(i, n)).map_err(err)?;
+                drop(t);
+                let n = r.map(|r| r.len()).unwrap_or(0);
+                (lat, width, height, steps, format!("Ideogram 4.6 {width}×{height}, {steps} шагов, референсов {n}"))
+            }
             _ => return Err("условие закодировано другой моделью".into()),
         };
-        Ok(Latent::Sampled { latent, width, height, steps, label })
+        Ok(Latent::Sampled { latent, width, height, steps, label, restore })
     }
 
     /// Латент сэмплера → картинка `[C,H,W]` F32 0..1 (у Qwen-Image 2.1 —
     /// с альфой, если она есть).
     pub fn decode(&self, latent: &Latent) -> R<Tensor> {
-        let Latent::Sampled { latent, .. } = latent else {
+        let Latent::Sampled { latent, restore, .. } = latent else {
             return Err("декодеру нужен латент сэмплера".into());
         };
         match &self.inner {
@@ -511,6 +576,18 @@ impl ImageModel {
             Inner::Flux(m) => m.decode(latent).map_err(err),
             Inner::Flux2(m) => m.decode(latent).map_err(err),
             Inner::Qwen(m) => m.decode(latent).map_err(err),
+            Inner::Ideogram(m) => {
+                use synaptix_image_ideogram::snapback::{resize_bicubic, snapback};
+                let image = m.decode(latent).map_err(err)?;
+                match restore {
+                    Some(src) => {
+                        let (w, h) = image_size(src);
+                        let image = resize_bicubic(&image, w, h).map_err(err)?;
+                        snapback(&image, src).map_err(err)
+                    }
+                    None => Ok(image),
+                }
+            }
             Inner::Qwen21(m) => {
                 let image = m.decode(latent).map_err(err)?;
                 let transparent = synaptix_image_qwen21::RgbaImage::from_tensor(&image).map_err(err)?.has_transparency();

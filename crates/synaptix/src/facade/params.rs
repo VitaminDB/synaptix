@@ -283,6 +283,16 @@ pub fn param_schema(task: Task, arch: &str, id: &str, path: Option<&Path>) -> Ve
                 "flux2" => vec![steps(None, "Авто — по варианту модели (dev 50, klein 4)"), guidance(4.0, "Guidance"), w, h, seed()],
                 "qwen_image" => vec![negative(), steps(None, "Авто — по варианту модели"), guidance(4.0, "CFG"), w, h, seed()],
                 "qwen_image21" => vec![steps(None, "Авто — 40"), guidance(1.0, "CFG"), w, h, seed()],
+                "ideogram" => {
+                    // 0 — размер первого референса (у правки выход ложится на исходник), иначе 1024.
+                    let auto = "0 — по первому референсу (у картинки по тексту — 1024); кратно 16";
+                    vec![
+                        steps(None, "Авто — 12 (без CFG)"),
+                        spec("width", "Ширина", auto, int(0, 8192, 16), i(0)),
+                        spec("height", "Высота", auto, int(0, 8192, 16), i(0)),
+                        seed(),
+                    ]
+                }
                 _ => vec![negative(), steps(None, "Больше — качественнее и дольше"), w, h, seed()],
             }
         }

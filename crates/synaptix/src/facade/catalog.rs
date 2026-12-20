@@ -55,6 +55,7 @@ fn pretty(stem: &str) -> String {
         ("qwen-image-2.1", "Qwen-Image 2.1"),
         ("qwen-image-edit", "Qwen-Image Edit"),
         ("qwen-image-edit-2511", "Qwen-Image Edit 2511"),
+        ("ideogram-4.6-dev", "Ideogram 4.6 dev"),
         ("ltx-2.3-22b-dev", "LTX-2.3 22B"),
         ("ltx-2.3-22b-distilled-1.1", "LTX-2.3 22B distilled"),
         ("minimax-h3-fl2va", "MiniMax H3 (кадры → видео)"),
@@ -249,6 +250,7 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
             "sdxl" => Some(single(f, Task::Image, "sdxl", "Генерация картинок")),
             "qwen-image-2.1" => Some(single(f, Task::Image, "qwen_image21", "Генерация картинок с текстом")),
             "qwen-image-edit" => Some(single(f, Task::Image, "qwen_image", "Правка картинок по описанию")),
+            "ideogram-4.6" | "ideogram46pipeline" => Some(single(f, Task::Image, "ideogram", "Точная правка картинок по образцам (меняет только сказанное) и картинка по тексту")),
             "ltx-2.3" => {
                 let mut p = single(f, Task::Video, "ltx23", "Видео со звуком по тексту и картинке");
                 p.components.extend(ltx_encoder.iter().map(|x| ("text_encoder".to_string(), x.clone())));

@@ -37,6 +37,7 @@ enum Family {
     Flux2,
     QwenImage,
     QwenImage21,
+    Ideogram,
 }
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -58,7 +59,9 @@ fn detect(model: &Path) -> R<Family> {
         .ok()
         .and_then(|v| v.get("_class_name").and_then(|c| c.as_str()).map(str::to_string))
         .unwrap_or_default();
-    let family = if class.contains("QwenImage21") {
+    let family = if class.contains("Ideogram46") {
+        Family::Ideogram
+    } else if class.contains("QwenImage21") {
         Family::QwenImage21
     } else if class.starts_with("QwenImage") {
         Family::QwenImage
@@ -70,7 +73,7 @@ fn detect(model: &Path) -> R<Family> {
         Family::Sdxl
     } else {
         return Err(format!(
-            "{}: неизвестный пайплайн `{class}` в model_index.json (ожидались SDXL, FLUX.1, FLUX.2, Qwen-Image, Qwen-Image 2.1)",
+            "{}: неизвестный пайплайн `{class}` в model_index.json (ожидались SDXL, FLUX.1, FLUX.2, Qwen-Image, Qwen-Image 2.1, Ideogram 4.6)",
             model.display()
         )
         .into());
@@ -186,7 +189,69 @@ pub fn run(args: ImagineArgs) -> R<()> {
         Family::Flux2 => run_flux2(args),
         Family::QwenImage => run_qwen(args),
         Family::QwenImage21 => run_qwen21(args),
+        Family::Ideogram => run_ideogram(args),
     }
+}
+
+fn run_ideogram(args: ImagineArgs) -> R<()> {
+    use synaptix_image_ideogram::config::{snap_side, DEFAULT_STEPS};
+    use synaptix_image_ideogram::model::reference_size;
+    use synaptix_image_ideogram::snapback::{resize_bicubic, snapback};
+    use synaptix_image_ideogram::{IdeogramModel, SampleParams};
+
+    warn_unused(
+        Family::Ideogram,
+        &[
+            ("--negative", args.negative.is_some()),
+            ("--cfg", args.guidance_scale.is_some()),
+            ("--init-image", args.init_image.is_some()),
+            ("--strength", args.strength.is_some()),
+            ("--compute-dtype", args.compute_dtype.is_some()),
+            ("--t5-len", args.t5_len.is_some()),
+            ("--no-kv-cache", args.no_kv_cache),
+        ],
+    );
+    let dev = device::resolve(&args.device);
+    let quant = parse_quant(&args)?;
+    let started = std::time::Instant::now();
+    let m = IdeogramModel::open(&args.model, dev, DType::BF16, quant)?;
+    let sources: Vec<Tensor> = args.image.iter().map(|p| load_rgb(p)).collect::<R<_>>()?;
+    let mut references = Vec::with_capacity(sources.len());
+    for img in &sources {
+        let (w, h) = image_size(img);
+        let (rw, rh) = reference_size(w, h);
+        references.push(resize_bicubic(img, rw, rh)?);
+    }
+    let edit = !references.is_empty();
+    let cond = m.encode_prompt(&args.prompt, edit)?;
+    let refs = if edit { Some(m.encode_references(&references)?) } else { None };
+    let (width, height) = target_size(&args, IdeogramModel::default_size(refs.as_ref()), snap_side);
+    let steps = pick_steps(args.steps, DEFAULT_STEPS);
+    eprintln!(
+        "synaptix imagine [Ideogram 4.6]: {} | {width}×{height} | {steps} steps | seed {} | референсов {} | quant={quant:?} {dev:?}",
+        args.model.display(),
+        args.seed,
+        references.len(),
+    );
+    let t = m.load_transformer()?;
+    let p = SampleParams { width, height, steps, seed: args.seed };
+    let bar = progress_bar(steps);
+    let lat = m.sample(&t, &cond, refs.as_ref(), None, &p, &mut |i, _| {
+        bar.set_position(i as u64);
+        true
+    })?;
+    bar.finish_and_clear();
+    drop(t);
+    let mut image = m.decode(&lat)?;
+    // Правка без своего размера — размера исходника; неизменённое — из него.
+    if let Some(src) = sources.first() {
+        let own = (args.width.unwrap_or(0), args.height.unwrap_or(0)) == (0, 0);
+        if own || image_size(src) == (width, height) {
+            let (w, h) = image_size(src);
+            image = snapback(&resize_bicubic(&image, w, h)?, src)?;
+        }
+    }
+    finish(&image, &args.output, "Ideogram 4.6", started)
 }
 
 fn run_sdxl(args: ImagineArgs) -> R<()> {

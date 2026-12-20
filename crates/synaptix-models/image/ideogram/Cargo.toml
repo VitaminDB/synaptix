@@ -1,0 +1,26 @@
+[package]
+name = "synaptix-image-ideogram"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Ideogram 4.6 dev — правка картинок по референсам и картинка по тексту, нативно на synaptix."
+
+[features]
+default = []
+
+[dependencies]
+synaptix-core        = { workspace = true }
+synaptix-ops         = { workspace = true }
+synaptix-nn          = { workspace = true }
+synaptix-tokenizer   = { workspace = true }
+synaptix-diffusion   = { workspace = true }
+synaptix-image-flux2 = { workspace = true }
+synaptix-io          = { workspace = true, features = ["image"] }
+thiserror            = { workspace = true }
+serde_json           = { workspace = true }
+half                 = { workspace = true }
+
+[dev-dependencies]
+synaptix-kernels-cpu  = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }

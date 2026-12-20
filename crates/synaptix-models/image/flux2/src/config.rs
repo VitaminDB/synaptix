@@ -100,6 +100,10 @@ pub enum TextEncoderArch {
     Mistral3,
     /// `Qwen3ForCausalLM` (klein): ключи `model.*`, qk RMSNorm.
     Qwen3,
+    /// `Qwen3VLModel` (энкодер Ideogram 4.6): текстовая часть в
+    /// `text_config`, ключи `language_model.*`, qk RMSNorm, theta — в
+    /// `rope_parameters` (MRoPE с равными координатами — обычный RoPE).
+    Qwen3Vl,
 }
 
 /// `text_encoder/config.json`: размеры декодера и где лежат его тензоры.
@@ -129,9 +133,15 @@ impl TextEncoderConfig {
                 })?,
             ),
             "qwen3" => (TextEncoderArch::Qwen3, root.clone()),
+            "qwen3_vl" => (
+                TextEncoderArch::Qwen3Vl,
+                root.get("text_config").cloned().ok_or_else(|| {
+                    Flux2Error::Config("text_encoder/config.json: у qwen3_vl нет text_config".into())
+                })?,
+            ),
             other => {
                 return Err(Flux2Error::Config(format!(
-                    "текстовый энкодер `{other}` не поддерживается (ожидается mistral3 или qwen3)"
+                    "текстовый энкодер `{other}` не поддерживается (ожидается mistral3, qwen3 или qwen3_vl)"
                 )))
             }
         };
@@ -153,7 +163,11 @@ impl TextEncoderConfig {
             num_kv_heads: num(&v, "num_key_value_heads", heads),
             head_dim,
             rms_eps: flt(&v, "rms_norm_eps", 1e-6) as f32,
-            rope_theta: flt(&v, "rope_theta", 1e6),
+            rope_theta: v
+                .get("rope_theta")
+                .or_else(|| v.get("rope_parameters").and_then(|r| r.get("rope_theta")))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1e6),
             vocab: num(&v, "vocab_size", 0),
         })
     }
@@ -163,11 +177,12 @@ impl TextEncoderConfig {
         match self.arch {
             TextEncoderArch::Mistral3 => "language_model.model",
             TextEncoderArch::Qwen3 => "model",
+            TextEncoderArch::Qwen3Vl => "language_model",
         }
     }
 
     pub fn qk_norm(&self) -> bool {
-        self.arch == TextEncoderArch::Qwen3
+        matches!(self.arch, TextEncoderArch::Qwen3 | TextEncoderArch::Qwen3Vl)
     }
 
     /// Байт на слой в BF16.
@@ -327,6 +342,12 @@ mod tests {
             "num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rope_theta":1000000}"#;
         let c = TextEncoderConfig::from_json(q).unwrap();
         assert_eq!((c.arch, c.prefix()), (TextEncoderArch::Qwen3, "model"));
+        assert!(c.qk_norm());
+        let vl = br#"{"model_type":"qwen3_vl","text_config":{"hidden_size":4096,"intermediate_size":12288,
+            "num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+            "rope_parameters":{"mrope_interleaved":true,"rope_theta":5000000}}}"#;
+        let c = TextEncoderConfig::from_json(vl).unwrap();
+        assert_eq!((c.arch, c.prefix(), c.rope_theta), (TextEncoderArch::Qwen3Vl, "language_model", 5e6));
         assert!(c.qk_norm());
     }
 
