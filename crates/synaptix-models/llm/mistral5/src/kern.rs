@@ -120,7 +120,8 @@ pub fn wide_write(x: &Tensor, u: &Tensor, u2: Option<&Tensor>, coef: &Tensor) ->
 }
 
 /// Причинная свёртка с состоянием и SiLU: `[T, C]` → `[T, C]` F32.
-pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize) -> R<Tensor> {
+/// `per_token` — куда писать окно свёртки после каждого токена `[T, K-1, C]`.
+pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize, per_token: Option<&Tensor>) -> R<Tensor> {
     let x = contig(x)?;
     let (t, c) = (x.dims()[0], x.dims()[1]);
     let out = empty(vec![t, c], DType::F32, x.device())?;
@@ -129,6 +130,9 @@ pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize) -> R<Tensor> 
     a.a[1] = addr(w)?;
     a.a[2] = addr(state)?;
     a.a[3] = addr(&out)?;
+    if let Some(p) = per_token {
+        a.a[4] = addr(p)?;
+    }
     a.u[0] = t as u32;
     a.u[1] = c as u32;
     a.u[2] = k as u32;
@@ -138,9 +142,10 @@ pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize) -> R<Tensor> 
 }
 
 /// Скан GDP: свёрнутые q|k|v `[T, C]`, логиты затухания и β `[T, H + H·NH]` →
-/// выход `[T, H, 64]` F32; состояние `[H, 128, 64]` обновляется.
+/// выход `[T, H, 64]` F32; состояние `[H, 128, 64]` обновляется. `per_token` —
+/// куда писать состояние после каждого токена `[T, H, 128, 64]` (откат спекуляции).
 #[allow(clippy::too_many_arguments)]
-pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &Tensor, heads: usize, nh: usize) -> R<Tensor> {
+pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &Tensor, heads: usize, nh: usize, per_token: Option<&Tensor>) -> R<Tensor> {
     let t = conv.dims()[0];
     let db = to(db, DType::F32)?;
     let out = empty(vec![t, heads, 64], DType::F32, conv.device())?;
@@ -151,6 +156,9 @@ pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, st
     a.a[3] = addr(dt_bias)?;
     a.a[4] = addr(state)?;
     a.a[5] = addr(&out)?;
+    if let Some(p) = per_token {
+        a.a[6] = addr(p)?;
+    }
     a.u[0] = t as u32;
     a.u[1] = heads as u32;
     a.u[2] = nh as u32;

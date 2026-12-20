@@ -74,6 +74,12 @@ extern "C" __global__ void mistral5_conv_silu(Hy4Args args) {
         for (unsigned j = 0; j + 2 < K; ++j) hist[j] = hist[j + 1];
         if (K > 1) hist[K - 2] = xv;
         out[(size_t)t * C + c] = acc / (1.0f + __expf(-acc));
+        // a4 (необязательно) — состояние после каждого токена [T, K-1, C]
+        // (откат спекулятивного прогона на принятую длину).
+        if (args.a[4]) {
+            float* ho = (float*)args.a[4] + (size_t)t * (K - 1) * C;
+            for (unsigned j = 0; j + 1 < K; ++j) ho[(size_t)j * C + c] = hist[j];
+        }
     }
     for (unsigned j = 0; j + 1 < K; ++j) st[(size_t)j * C + c] = hist[j];
 }
@@ -84,7 +90,8 @@ extern "C" __global__ void mistral5_conv_silu(Hy4Args args) {
 // o = Sᵀ q. q, k нормируются по L2 (eps 1e-6), q ·= DK^-1/2.
 // a0 conv [T, C] F32 (q | k[H, NH, DK] | v[H, NH, DV]), a1 db [T, H + H·NH] F32
 // (логиты затухания и β), a2 A_log F32 [H], a3 dt_bias F32 [H],
-// a4 state F32 [H, DK, DV], a5 out F32 [T, H, DV].
+// a4 state F32 [H, DK, DV], a5 out F32 [T, H, DV], a6 (необязательно) состояния
+// после каждого токена F32 [T, H, DK, DV].
 // u0 T, u1 H, u2 NH. Размеры DK = 128, DV = 64 — константы ядра.
 #define GDP_DK 128
 #define GDP_DV 64
@@ -145,6 +152,12 @@ extern "C" __global__ void __launch_bounds__(GDP_DV) mistral5_gdp_scan(Hy4Args a
 #pragma unroll
         for (unsigned k = 0; k < GDP_DK; ++k) o += S[k] * qs[k];
         out[((size_t)t * H + h) * GDP_DV + v] = o;
+        // a6 (необязательно) — состояние после каждого токена [T, H, DK, DV].
+        if (args.a[6]) {
+            float* so = (float*)args.a[6] + ((size_t)t * H + h) * GDP_DK * GDP_DV;
+#pragma unroll
+            for (unsigned k = 0; k < GDP_DK; ++k) so[(size_t)k * GDP_DV + v] = S[k];
+        }
     }
 #pragma unroll
     for (unsigned k = 0; k < GDP_DK; ++k) state[(size_t)k * GDP_DV + v] = S[k];

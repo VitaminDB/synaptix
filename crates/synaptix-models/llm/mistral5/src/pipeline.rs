@@ -22,6 +22,7 @@ use synaptix_tokenizer::Tokenizer;
 
 use crate::config::Mistral5Config;
 use crate::loader::{LoadError, Mistral5Weights};
+use crate::kern;
 use crate::model::{Mistral5Model, ModelCache};
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +56,8 @@ pub struct Mistral5Pipeline {
     max_seq: usize,
     vision: Option<crate::vision::Mistral5Vision>,
     has_vision_weights: bool,
+    /// Глубина драфта MTP (0 — без спекуляции).
+    mtp_depth: usize,
 }
 
 impl synaptix_llm_common::MoeZeroCopyModel for Mistral5Pipeline {
@@ -159,6 +162,17 @@ impl Mistral5Pipeline {
         let t0 = Instant::now();
         let guard = synaptix_core::device::cuda::WeightsAllocGuard::for_device(device);
         let mut model = no_grad(|| Mistral5Model::build(&w, device, cache, source, PREFILL_CHUNK))?;
+        // MTP: `SYN_MISTRAL5_MTP=0` — выключить, `=N` — своя глубина драфта.
+        let mtp_depth = match std::env::var("SYN_MISTRAL5_MTP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(d) => d.min(w.config.mtp_depth.max(1) * 2),
+            None => w.config.mtp_depth,
+        };
+        let mtp_depth = if mtp_depth > 0 && Mistral5Model::mtp_present(&w) {
+            no_grad(|| model.load_mtp(&w))?;
+            mtp_depth
+        } else {
+            0
+        };
         drop(guard);
         if let Some(pool) = zc.pool() {
             pool.set_reset_slots_on_reclaim(true);
@@ -179,9 +193,12 @@ impl Mistral5Pipeline {
             if lazy { "из бандла (кэш на карте)" } else { "на карте" },
             if zc.pool().is_some() { ", декод MoE zero-copy" } else { "" }
         );
+        if mtp_depth > 0 {
+            eprintln!("[mistral5] спекуляция MTP: глубина драфта {mtp_depth}");
+        }
         let max_seq = max_seq.unwrap_or(32768).min(w.config.max_positions);
         let has_vision_weights = crate::vision::Mistral5Vision::present(&w);
-        Ok(Self { zc, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, max_seq, vision: None, has_vision_weights })
+        Ok(Self { zc, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, max_seq, vision: None, has_vision_weights, mtp_depth })
     }
 
     pub fn placement_probe(&self) -> Option<synaptix_llm_common::placement::PlacementProbe> {
@@ -318,13 +335,18 @@ impl Mistral5Pipeline {
     /// Префилл промпта (с продолжением кэша): логиты последней позиции `[1, V]`
     /// F32 и сколько токенов взято из кэша.
     pub fn prefill(&self, s: &mut Mistral5Session, prompt_ids: &[u32], sink: &mut dyn StreamSink) -> Result<(Tensor, usize), PipelineError> {
-        self.prefill_media(s, prompt_ids, None, sink)
+        self.prefill_media(s, prompt_ids, None, sink).map(|(l, r, _)| (l, r))
     }
 
     /// [`Self::prefill`] с картинками: `media` — признаки всех картинок `[n, H]`
     /// F32 на хосте и номер строки признаков для каждой позиции `[IMG]`
     /// промпта (`None` у остальных).
-    fn prefill_media(&self, s: &mut Mistral5Session, prompt_ids: &[u32], media: Option<(&[f32], &[Option<usize>])>, sink: &mut dyn StreamSink) -> Result<(Tensor, usize), PipelineError> {
+    ///
+    /// С поднятым слоем MTP он прогоняется по тем же позициям (вход — токен
+    /// СЛЕДУЮЩЕЙ позиции и скрытое модели), кроме последней: её следующий
+    /// токен ещё не выбран. Третье значение — скрытое модели на последней
+    /// позиции (вход первого шага драфта).
+    fn prefill_media(&self, s: &mut Mistral5Session, prompt_ids: &[u32], media: Option<(&[f32], &[Option<usize>])>, sink: &mut dyn StreamSink) -> Result<(Tensor, usize, Tensor), PipelineError> {
         if prompt_ids.is_empty() {
             return Err(PipelineError::Tokenize("пустой промпт".into()));
         }
@@ -366,7 +388,20 @@ impl Mistral5Pipeline {
                 .map(|(_, rows)| (at..end).filter_map(|p| rows[p].map(|r| (p - at, r))).collect())
                 .unwrap_or_default();
             let m = media.map(|(feats, _)| crate::model::Media { feats, inject: &inject });
-            let h = no_grad(|| self.model.forward_media(&prompt_ids[at..end], &mut s.cache, Some(1), m.as_ref()));
+            let mtp = self.mtp_active();
+            let h = no_grad(|| {
+                let h = self.model.forward_media(&prompt_ids[at..end], &mut s.cache, if mtp { None } else { Some(1) }, m.as_ref())?;
+                if !mtp {
+                    return Ok(h);
+                }
+                // MTP по позициям at..min(end, len−1): следующий токен известен.
+                let last = end.min(prompt_ids.len() - 1);
+                if last > at {
+                    let rows = kern::contig(&h.narrow(0, 0, last - at).map_err(kern::fe)?)?;
+                    self.model.mtp_forward(&prompt_ids[at + 1..last + 1], &rows, at, &mut s.cache)?;
+                }
+                kern::contig(&h.narrow(0, end - at - 1, 1).map_err(kern::fe)?)
+            });
             let h = match h {
                 Ok(h) => h,
                 Err(e) => {
@@ -384,8 +419,33 @@ impl Mistral5Pipeline {
                 s.snap = Some(s.cache.snapshot()?);
             }
         }
-        let logits = no_grad(|| self.model.logits(hidden.as_ref().expect("последний чанк")))?;
-        Ok((logits, reuse))
+        let hidden = hidden.expect("последний чанк");
+        let logits = no_grad(|| self.model.logits(&hidden))?;
+        Ok((logits, reuse, hidden))
+    }
+
+    /// Спекуляция MTP: слой поднят, и глубина драфта не 0.
+    fn mtp_active(&self) -> bool {
+        self.model.has_mtp() && self.mtp_depth > 0
+    }
+
+    /// Драфт глубины `mtp_depth`: первый шаг на позиции `p0` (вход — токен
+    /// `next` и скрытое `h`), следующие — от своего же скрытого.
+    fn draft(&self, s: &mut Mistral5Session, next: &[u32], h: &Tensor, p0: usize) -> Result<Vec<u32>, PipelineError> {
+        let mut out = Vec::with_capacity(self.mtp_depth);
+        let hm = no_grad(|| self.model.mtp_forward(next, h, p0, &mut s.cache))?;
+        let mut last = kern::contig(&hm.narrow(0, next.len() - 1, 1).map_err(kern::fe)?)?;
+        let mut pos = p0 + next.len();
+        for j in 0..self.mtp_depth {
+            let tok = argmax(&no_grad(|| self.model.logits(&last))?)?;
+            out.push(tok);
+            if j + 1 == self.mtp_depth || pos + 1 >= s.cache.max_seq {
+                break;
+            }
+            last = no_grad(|| self.model.mtp_forward(&[tok], &last, pos, &mut s.cache))?;
+            pos += 1;
+        }
+        Ok(out)
     }
 
     pub fn generate_cached_streaming(&self, s: &mut Mistral5Session, prompt_ids: &[u32], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
@@ -434,14 +494,14 @@ impl Mistral5Pipeline {
         if s.parked {
             s.unpark_to(self.model.device)?;
         }
-        let need = prompt_ids.len() + cfg.max_new_tokens + 1;
+        let need = prompt_ids.len() + cfg.max_new_tokens + 1 + self.mtp_depth;
         if need > s.cache.max_seq {
             self.grow_session(s, need.min(self.max_seq.max(need)))?;
         }
         let eos = eos_set(cfg);
         let mut sampler = TokenSampler::new(cfg, prompt_ids);
         let t0 = Instant::now();
-        let (logits, reuse) = self.prefill_media(s, prompt_ids, media, sink)?;
+        let (logits, reuse, last_h) = self.prefill_media(s, prompt_ids, media, sink)?;
         let prefill_ms = t0.elapsed().as_millis();
         let mut out = Vec::with_capacity(cfg.max_new_tokens);
         if cfg.max_new_tokens == 0 {
@@ -450,6 +510,12 @@ impl Mistral5Pipeline {
         self.size_zc_pool();
         let t1 = Instant::now();
         let mut tok = sampler.sample(&logits)?;
+        // Грамматике нужен каждый токен по очереди — спекуляция только без неё.
+        if self.mtp_active() && cfg.constraint.is_none() {
+            self.decode_mtp(s, tok, &last_h, &mut sampler, &eos, cfg, sink, &mut out)?;
+            let st = GenerationStats { prompt_tokens: prompt_ids.len(), new_tokens: out.len(), prefill_ms, decode_ms: t1.elapsed().as_millis() };
+            return Ok((out, st, reuse));
+        }
         loop {
             out.push(tok);
             if !sink.on_token(tok) || eos.contains(&tok) || out.len() >= cfg.max_new_tokens || s.cache.seq_len() + 1 >= s.cache.max_seq {
@@ -463,11 +529,73 @@ impl Mistral5Pipeline {
         Ok((out, st, reuse))
     }
 
+    /// Декод со спекуляцией MTP. Круг: драфт `d₁…d_k`, проверка моделью
+    /// `[x, d₁…d_k]` одним прогоном, выбор сэмплером по строкам подряд, пока
+    /// он совпадает с драфтом (вывод — ровно выборка модели, как без
+    /// спекуляции), откат состояний GDP на принятую длину и прогон MTP по
+    /// принятым позициям со скрытыми модели.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_mtp(&self, s: &mut Mistral5Session, first: u32, last_h: &Tensor, sampler: &mut TokenSampler, eos: &std::collections::HashSet<u32>, cfg: &GenerationConfig, sink: &mut dyn StreamSink, out: &mut Vec<u32>) -> Result<(), PipelineError> {
+        let mut x = first;
+        out.push(x);
+        if !sink.on_token(x) || eos.contains(&x) || out.len() >= cfg.max_new_tokens {
+            return Ok(());
+        }
+        let mut n = s.cache.seq_len();
+        let mut drafts = self.draft(s, &[x], last_h, n - 1).map_err(|e| PipelineError::Tokenize(format!("драфт: {e}")))?;
+        let (mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+        'gen: loop {
+            let room = s.cache.max_seq.saturating_sub(n + 1);
+            drafts.truncate(room.min(cfg.max_new_tokens - out.len()));
+            let mut feed = vec![x];
+            feed.extend_from_slice(&drafts);
+            let (hid, cap) = no_grad(|| self.model.forward_spec(&feed, &mut s.cache)).map_err(|e| PipelineError::Tokenize(format!("проверка: {e}")))?;
+            let lg = no_grad(|| self.model.logits(&hid))?;
+            let mut new = Vec::with_capacity(feed.len());
+            for j in 0..feed.len() {
+                let row = kern::contig(&lg.narrow(0, j, 1).map_err(kern::fe)?)?;
+                let y = sampler.sample(&row)?;
+                new.push(y);
+                if j >= drafts.len() || y != drafts[j] {
+                    break;
+                }
+            }
+            let keep = new.len();
+            rounds += 1;
+            drafted += drafts.len();
+            accepted += keep - 1;
+            self.model.spec_commit(&mut s.cache, cap, keep).map_err(|e| PipelineError::Tokenize(format!("откат: {e}")))?;
+            for &y in &new {
+                out.push(y);
+                if !sink.on_token(y) || eos.contains(&y) || out.len() >= cfg.max_new_tokens {
+                    break 'gen;
+                }
+            }
+            if n + keep + 1 >= s.cache.max_seq {
+                break;
+            }
+            let rows = kern::contig(&hid.narrow(0, 0, keep).map_err(kern::fe)?)?;
+            drafts = self.draft(s, &new, &rows, n)?;
+            n += keep;
+            x = *new.last().expect("хотя бы один токен");
+        }
+        if rounds > 0 && std::env::var_os("MISTRAL5_MTP_STATS").is_some() {
+            eprintln!("[mistral5] MTP: кругов {rounds}, принято {accepted} из {drafted} ({:.0} %), {:.2} ток/прогон", 100.0 * accepted as f64 / drafted.max(1) as f64, (accepted + rounds) as f64 / rounds as f64);
+        }
+        Ok(())
+    }
+
     pub fn generate_streaming(&self, prompt_ids: &[u32], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats), PipelineError> {
         let mut s = self.new_session(prompt_ids.len() + cfg.max_new_tokens + 1)?;
         let (out, st, _) = self.generate_cached_streaming(&mut s, prompt_ids, cfg, sink)?;
         Ok((out, st))
     }
+}
+
+/// Номер наибольшего логита строки `[1, V]`.
+fn argmax(logits: &Tensor) -> Result<u32, PipelineError> {
+    let v = logits.flatten_all().and_then(|t| t.to_vec1::<f32>()).map_err(|e| PipelineError::Model(kern::fe(e)))?;
+    Ok(v.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32)
 }
 
 /// Блоки картинок в промпте: (начало, конец после `[IMG_END]`, число `[IMG]`).

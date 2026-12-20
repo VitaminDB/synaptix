@@ -145,6 +145,36 @@ pub struct Media<'a> {
     pub inject: &'a [(usize, usize)],
 }
 
+/// Состояния GDP проверочного прогона спекуляции ([`Mistral5Model::forward_spec`]).
+pub struct SpecCapture {
+    p0: usize,
+    t: usize,
+    /// (блок, окно свёртки `[T, K-1, C]`, состояние `[T, H, DK, DV]`).
+    layers: Vec<(usize, Tensor, Tensor)>,
+}
+
+/// Слой MTP — драфтер в духе EAGLE (vLLM `MistralLarge5MTP`): вход —
+/// `eagle_linear([norm_e(эмб. следующего токена); norm_h(скрытое)])`, один
+/// блок с ОДНИМ потоком остатка (MQA с индексатором, латентный shortcut-MoE и
+/// shared-эксперт), финальная норма; голова — общая с моделью. Свой KV
+/// хранится последним слоем кэша сессии.
+pub struct Mtp {
+    eagle: QLinear,
+    norm_e: Tensor,
+    norm_h: Tensor,
+    attn_norm: Tensor,
+    attn: Attn,
+    ffn_norm: Tensor,
+    shortcut_norm: Tensor,
+    moe: MoeFfn,
+    down: QLinear,
+    lat_norm: Tensor,
+    up: QLinear,
+    sh_w1: QLinear,
+    sh_w2: QLinear,
+    norm: Tensor,
+}
+
 /// Снимок рекуррентного состояния кэша ([`ModelCache::snapshot`]).
 pub struct GdpSnapshot {
     /// Длина `ids` в момент снимка.
@@ -235,6 +265,7 @@ pub struct Mistral5Model {
     norm: Tensor,
     lm_head: QLinear,
     expert_cache: Option<Arc<ExpertCache>>,
+    mtp: Option<Mtp>,
 }
 
 fn moe_config(cfg: &Mistral5Config, bias: Vec<f32>, chunk: usize) -> MoeConfig {
@@ -352,7 +383,116 @@ impl Mistral5Model {
             config: cfg,
             device,
             expert_cache,
+            mtp: None,
         })
+    }
+
+    /// Есть ли слой MTP в бандле.
+    pub fn mtp_present(w: &Mistral5Weights) -> bool {
+        w.config.mtp_depth > 0 && w.contains("mtp_linear.weight") && w.contains("mtp_layers.0.experts.gate_up_proj")
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Поднять слой MTP (эксперты — целиком на карту).
+    pub fn load_mtp(&mut self, w: &Mistral5Weights) -> R<()> {
+        let dev = self.device;
+        let cfg = &self.config;
+        let p = "mtp_layers.0";
+        let a = format!("{p}.attention");
+        let i = format!("{a}.indexer");
+        let indexer = if cfg.dsa.is_some() && w.contains(&format!("{i}.wk.weight")) {
+            Some(Indexer {
+                q_norm_w: f32t(w, &format!("{i}.q_input_norm.weight"), dev)?,
+                q_norm_b: f32t(w, &format!("{i}.q_input_norm.bias"), dev)?,
+                wq_b: lin(w, &format!("{i}.wq_b.weight"), dev)?,
+                wk: lin(w, &format!("{i}.wk.weight"), dev)?,
+                wproj: lin(w, &format!("{i}.weights_proj.weight"), dev)?,
+                k_norm_w: f32t(w, &format!("{i}.k_norm.weight"), dev)?,
+                k_norm_b: f32t(w, &format!("{i}.k_norm.bias"), dev)?,
+            })
+        } else {
+            None
+        };
+        let bias = w.host_f32(&format!("{p}.router_biases"))?;
+        let mc = moe_config(cfg, bias, 64);
+        self.mtp = Some(Mtp {
+            eagle: lin(w, "mtp_linear.weight", dev)?,
+            norm_e: f32t(w, "mtp_norm_e.weight", dev)?,
+            norm_h: f32t(w, "mtp_norm_h.weight", dev)?,
+            attn_norm: f32t(w, &format!("{p}.attention_norm.weight"), dev)?,
+            attn: Attn {
+                wq: lin(w, &format!("{a}.wq.weight"), dev)?,
+                wk: lin(w, &format!("{a}.wk.weight"), dev)?,
+                wv: lin(w, &format!("{a}.wv.weight"), dev)?,
+                wo: lin(w, &format!("{a}.wo.weight"), dev)?,
+                indexer,
+            },
+            ffn_norm: f32t(w, &format!("{p}.ffn_norm.weight"), dev)?,
+            shortcut_norm: f32t(w, &format!("{p}.shortcut_moe_pre_norm.weight"), dev)?,
+            moe: MoeFfn::load(w, p, mc, dev, DType::F16, DType::NVFP4)?,
+            down: lin(w, &format!("{p}.routed_expert_down_proj.weight"), dev)?,
+            lat_norm: f32t(w, &format!("{p}.routed_expert_norm.weight"), dev)?,
+            up: lin(w, &format!("{p}.routed_expert_up_proj.weight"), dev)?,
+            sh_w1: lin(w, &format!("{p}.shared_experts.w1.weight"), dev)?,
+            sh_w2: lin(w, &format!("{p}.shared_experts.w2.weight"), dev)?,
+            norm: f32t(w, "mtp_norm.weight", dev)?,
+        });
+        Ok(())
+    }
+
+    /// Прогон слоя MTP по позициям `p0..p0+T`: `next` — токены, СЛЕДУЮЩИЕ за
+    /// позициями, `h` — скрытое модели (или прошлого шага MTP) на этих
+    /// позициях `[T, H]`. Возвращает скрытое MTP после финальной нормы `[T, H]`
+    /// (логиты — общей головой). KV слоя — последний слой `cache`.
+    pub fn mtp_forward(&self, next: &[u32], h: &Tensor, p0: usize, cache: &mut ModelCache) -> R<Tensor> {
+        let m = self.mtp.as_ref().ok_or_else(|| fe("слой MTP не загружен"))?;
+        let c = &self.config;
+        let eps = c.norm_eps;
+        let t = next.len();
+        if p0 + t > cache.max_seq {
+            return Err(fe(format!("MTP: контекст {} > ёмкости {}", p0 + t, cache.max_seq)));
+        }
+        self.ensure_mtp_state(cache)?;
+        let e = kern::rms(&self.embed_rows(next, None)?, Some(&m.norm_e), eps, ACT)?;
+        let hh = kern::rms(h, Some(&m.norm_h), eps, ACT)?;
+        let x = m.eagle.forward(&Tensor::cat(&[&e, &hh], 1).map_err(fe)?)?;
+        let x = kern::to(&x, DType::F32)?;
+        let pos: Vec<i32> = (p0..p0 + t).map(|p| p as i32).collect();
+        let pos = Tensor::from_vec(pos, vec![t], self.device).map_err(fe)?;
+        let normed = kern::rms(&x, Some(&m.attn_norm), eps, ACT)?;
+        let sc = kern::rms(&x, Some(&m.shortcut_norm), eps, ACT)?;
+        let n = self.blocks.len();
+        let Some(LayerState::Attn { k, v, ik }) = cache.layers.get_mut(n) else {
+            return Err(fe("MTP: нет KV слоя"));
+        };
+        let ao = self.attn(usize::MAX, &m.attn, &normed, &pos, p0, k, v, ik.as_ref())?;
+        let resid = x.add(&kern::to(&ao, DType::F32)?).map_err(fe)?;
+        let hf = kern::rms(&resid, Some(&m.ffn_norm), eps, ACT)?;
+        let lat = kern::to(&m.down.forward(&sc)?, DType::F16)?;
+        let routed = m.moe.forward_routed(&lat, Some(&sc))?;
+        let routed = m.up.forward(&kern::rms(&routed, Some(&m.lat_norm), eps, ACT)?)?;
+        let shared = m.sh_w2.forward(&kern::relu2c(&m.sh_w1.forward(&hf)?, c.clamp, ACT)?)?;
+        let (routed, shared) = (kern::to(&routed, DType::F32)?, kern::to(&shared, DType::F32)?);
+        let out = resid.add(&routed).and_then(|r| r.add(&shared)).map_err(fe)?;
+        kern::rms(&out, Some(&m.norm), eps, ACT)
+    }
+
+    /// KV слоя MTP — последним слоем кэша (кэш мог быть создан до подъёма MTP).
+    fn ensure_mtp_state(&self, cache: &mut ModelCache) -> R<()> {
+        if cache.layers.len() > self.blocks.len() {
+            return Ok(());
+        }
+        let c = &self.config;
+        let cap = cache.max_seq;
+        let ik = match (&c.dsa, self.mtp.as_ref().map(|m| m.attn.indexer.is_some())) {
+            (Some(d), Some(true)) => Some(kern::zeros(vec![cap, d.head_dim], DType::F32, self.device)?),
+            _ => None,
+        };
+        cache.layers.push(LayerState::Attn { k: kern::zeros(vec![cap, c.head_dim], ACT, self.device)?, v: kern::zeros(vec![cap, c.head_dim], ACT, self.device)?, ik });
+        Ok(())
     }
 
     pub fn attach_zc(&mut self, pool: &Arc<synaptix_llm_common::moe_zc::ZcPool>) {
@@ -464,12 +604,47 @@ impl Mistral5Model {
         if p0 + t > cache.max_seq {
             return Err(fe(format!("контекст {} > ёмкости {}", p0 + t, cache.max_seq)));
         }
-        let out = self.forward_inner(ids, p0, cache, rows, media)?;
+        let out = self.forward_inner(ids, p0, cache, rows, media, None)?;
         cache.ids.extend_from_slice(ids);
         Ok(out)
     }
 
-    fn forward_inner(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, rows: Option<usize>, media: Option<&Media>) -> R<Tensor> {
+    /// Проверочный прогон спекуляции: все строки скрытого `[T, H]` и состояния
+    /// GDP после каждого токена — чтобы [`Self::spec_commit`] оставил только
+    /// принятую часть.
+    pub fn forward_spec(&self, ids: &[u32], cache: &mut ModelCache) -> R<(Tensor, SpecCapture)> {
+        let p0 = cache.ids.len();
+        if p0 + ids.len() > cache.max_seq {
+            return Err(fe(format!("контекст {} > ёмкости {}", p0 + ids.len(), cache.max_seq)));
+        }
+        let mut cap = Vec::new();
+        let out = self.forward_inner(ids, p0, cache, None, None, Some(&mut cap))?;
+        cache.ids.extend_from_slice(ids);
+        Ok((out, SpecCapture { p0, t: ids.len(), layers: cap }))
+    }
+
+    /// Оставить из проверочного прогона первые `keep` токенов: состояния GDP —
+    /// после `keep`-го токена, длина кэша — `p0 + keep` (KV и ключи индексатора
+    /// дальше перепишутся следующим прогоном).
+    pub fn spec_commit(&self, cache: &mut ModelCache, cap: SpecCapture, keep: usize) -> R<()> {
+        if keep == 0 || keep > cap.t {
+            return Err(fe(format!("спекуляция: оставить {keep} из {}", cap.t)));
+        }
+        if keep < cap.t {
+            for (bi, pc, ps) in cap.layers {
+                let Some(LayerState::Gdp { conv, ssm }) = cache.layers.get_mut(bi) else {
+                    return Err(fe(format!("спекуляция: слой {bi} не GDP")));
+                };
+                let (cd, sd) = (conv.dims().to_vec(), ssm.dims().to_vec());
+                *conv = kern::contig(&pc.narrow(0, keep - 1, 1).map_err(fe)?)?.reshape(cd).map_err(fe)?;
+                *ssm = kern::contig(&ps.narrow(0, keep - 1, 1).map_err(fe)?)?.reshape(sd).map_err(fe)?;
+            }
+        }
+        cache.ids.truncate(cap.p0 + keep);
+        Ok(())
+    }
+
+    fn forward_inner(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, rows: Option<usize>, media: Option<&Media>, mut cap: Option<&mut Vec<(usize, Tensor, Tensor)>>) -> R<Tensor> {
         let c = &self.config;
         let t = ids.len();
         let dev = self.device;
@@ -484,7 +659,7 @@ impl Mistral5Model {
                 _ => None,
             };
             let y = match (&blk.mixer, st) {
-                (MixerW::Gdp(g), LayerState::Gdp { conv, ssm }) => self.gdp(g, &h, conv, ssm)?,
+                (MixerW::Gdp(g), LayerState::Gdp { conv, ssm }) => self.gdp(g, &h, conv, ssm, cap.as_deref_mut(), bi)?,
                 (MixerW::Attn(a), LayerState::Attn { k, v, ik }) => self.attn(bi, a, &h, &pos, p0, k, v, ik.as_ref())?,
                 _ => return Err(fe(format!("блок {bi}: состояние не того типа"))),
             };
@@ -526,15 +701,27 @@ impl Mistral5Model {
         kern::to(&self.lm_head.forward(hidden)?, DType::F32)
     }
 
-    fn gdp(&self, g: &Gdp, h: &Tensor, conv: &mut Tensor, ssm: &mut Tensor) -> R<Tensor> {
+    fn gdp(&self, g: &Gdp, h: &Tensor, conv: &mut Tensor, ssm: &mut Tensor, cap: Option<&mut Vec<(usize, Tensor, Tensor)>>, bi: usize) -> R<Tensor> {
         let c = &self.config.gdp;
+        let t = h.dims()[0];
         let qkvz = g.qkvz.forward(h)?;
         let cd = c.conv_dim();
         let mixed = kern::contig(&qkvz.narrow(1, 0, cd).map_err(fe)?)?;
         let z = kern::contig(&qkvz.narrow(1, cd, c.out_dim()).map_err(fe)?)?;
         let db = g.db.forward(h)?;
-        let cv = kern::conv_silu(&mixed, &g.conv_w, conv, c.conv_kernel)?;
-        let o = kern::gdp_scan(&cv, &db, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder)?;
+        // Спекулятивный прогон: состояния после каждого токена — для отката.
+        let per = match cap {
+            Some(_) => Some((
+                kern::empty(vec![t, c.conv_kernel - 1, cd], DType::F32, self.device)?,
+                kern::empty(vec![t, c.heads, c.key_dim, c.value_dim], DType::F32, self.device)?,
+            )),
+            None => None,
+        };
+        let cv = kern::conv_silu(&mixed, &g.conv_w, conv, c.conv_kernel, per.as_ref().map(|p| &p.0))?;
+        let o = kern::gdp_scan(&cv, &db, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder, per.as_ref().map(|p| &p.1))?;
+        if let (Some(cap), Some((pc, ps))) = (cap, per) {
+            cap.push((bi, pc, ps));
+        }
         let o = kern::gate_norm(&o, &z, &g.o_norm, c.heads, c.value_dim, self.config.norm_eps, ACT)?;
         g.o_proj.forward(&o)
     }
