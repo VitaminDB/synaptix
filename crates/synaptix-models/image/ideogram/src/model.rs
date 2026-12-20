@@ -147,6 +147,44 @@ pub fn reference_size(w: usize, h: usize) -> (usize, usize) {
     snap_reference_size(w, h)
 }
 
+/// Размеры набора референсов перед VAE с учётом общего предела
+/// [`MAX_REFERENCE_TOKENS`]: число картинок не ограничено, но крупные фото
+/// (12 Мп — ~11,8 тыс. токенов) вдвоём в предел не влезают. Если сумма
+/// больше предела, уменьшаются только самые крупные — до общей наибольшей
+/// площади, при которой набор влезает; мелкие остаются как есть.
+pub fn reference_sizes(sizes: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let tokens = |(w, h): (usize, usize)| (w / REF_PX) * (h / REF_PX);
+    let snapped: Vec<(usize, usize)> = sizes.iter().map(|&(w, h)| snap_reference_size(w, h)).collect();
+    if snapped.iter().map(|&s| tokens(s)).sum::<usize>() <= MAX_REFERENCE_TOKENS {
+        return snapped;
+    }
+    let capped = |cap: usize| -> Vec<(usize, usize)> {
+        snapped
+            .iter()
+            .map(|&(w, h)| {
+                let t = tokens((w, h));
+                if t <= cap {
+                    return (w, h);
+                }
+                let k = (cap as f64 / t as f64).sqrt();
+                let snap = |v: usize| ((v as f64 * k) as usize / REF_PX * REF_PX).max(REF_PX);
+                (snap(w), snap(h))
+            })
+            .collect()
+    };
+    let fits = |cap: usize| capped(cap).iter().map(|&s| tokens(s)).sum::<usize>() <= MAX_REFERENCE_TOKENS;
+    let (mut lo, mut hi) = (1usize, snapped.iter().map(|&s| tokens(s)).max().unwrap_or(1));
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    capped(lo)
+}
+
 pub use crate::config::snap_side;
 
 pub struct IdeogramModel {
@@ -493,6 +531,24 @@ impl IdeogramModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_sizes_fit_token_budget() {
+        let tok = |v: &[(usize, usize)]| v.iter().map(|&(w, h)| (w / REF_PX) * (h / REF_PX)).sum::<usize>();
+        // пять по 2048² — ровно предел, не трогаются
+        let five = reference_sizes(&[(2048, 2048); 5]);
+        assert_eq!(five, vec![(2048, 2048); 5]);
+        // три фото 12 Мп и одна маленькая: крупные ужаты поровну, маленькая цела
+        let v = reference_sizes(&[(4032, 3024), (4032, 3024), (4032, 3024), (512, 512)]);
+        assert!(tok(&v) <= MAX_REFERENCE_TOKENS, "{v:?}");
+        assert!(tok(&v) > MAX_REFERENCE_TOKENS * 9 / 10, "{v:?}");
+        assert_eq!(v[3], (512, 512));
+        assert_eq!(v[0], v[1]);
+        let (w, h) = v[0];
+        assert!((w as f64 / h as f64 - 4.0 / 3.0).abs() < 0.05, "пропорции сохранены: {v:?}");
+        // десять по 2048² — все ужаты, предел не превышен
+        assert!(tok(&reference_sizes(&[(2048, 2048); 10])) <= MAX_REFERENCE_TOKENS);
+    }
 
     #[test]
     fn reference_positions_follow_qwen_vl() {

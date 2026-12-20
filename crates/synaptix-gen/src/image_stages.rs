@@ -403,11 +403,11 @@ impl ImageModel {
             Inner::Qwen(m) => RefsInner::Qwen(m.encode_references(pics.rgb()?).map_err(err)?),
             Inner::Qwen21(m) => RefsInner::Qwen21(m.encode_references(pics.rgba()?, self.resolution).map_err(err)?),
             Inner::Ideogram(m) => {
-                use synaptix_image_ideogram::{model::reference_size, snapback::resize_bicubic};
-                let mut fitted = Vec::with_capacity(pics.len());
-                for img in pics.rgb()? {
-                    let (w, h) = image_size(img);
-                    let (rw, rh) = reference_size(w, h);
+                use synaptix_image_ideogram::{model::reference_sizes, snapback::resize_bicubic};
+                let imgs = pics.rgb()?;
+                let fit = reference_sizes(&imgs.iter().map(image_size).collect::<Vec<_>>());
+                let mut fitted = Vec::with_capacity(imgs.len());
+                for (img, &(rw, rh)) in imgs.iter().zip(&fit) {
                     fitted.push(resize_bicubic(img, rw, rh).map_err(err)?);
                 }
                 RefsInner::Ideogram(m.encode_references(&fitted).map_err(err)?)

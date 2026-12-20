@@ -199,7 +199,7 @@ pub fn run(args: ImagineArgs) -> R<()> {
 
 fn run_ideogram(args: ImagineArgs) -> R<()> {
     use synaptix_image_ideogram::config::{snap_side, DEFAULT_STEPS};
-    use synaptix_image_ideogram::model::reference_size;
+    use synaptix_image_ideogram::model::reference_sizes;
     use synaptix_image_ideogram::snapback::{resize_bicubic, snapback};
     use synaptix_image_ideogram::{IdeogramModel, SampleParams};
 
@@ -225,10 +225,9 @@ fn run_ideogram(args: ImagineArgs) -> R<()> {
     };
     let m = IdeogramModel::open(&args.model, dev, DType::BF16, quant)?.with_memory(mode);
     let sources: Vec<Tensor> = args.image.iter().map(|p| load_rgb(p)).collect::<R<_>>()?;
+    let fit = reference_sizes(&sources.iter().map(image_size).collect::<Vec<_>>());
     let mut references = Vec::with_capacity(sources.len());
-    for img in &sources {
-        let (w, h) = image_size(img);
-        let (rw, rh) = reference_size(w, h);
+    for (img, &(rw, rh)) in sources.iter().zip(&fit) {
         references.push(resize_bicubic(img, rw, rh)?);
     }
     let edit = !references.is_empty();
