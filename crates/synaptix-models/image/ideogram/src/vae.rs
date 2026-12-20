@@ -61,6 +61,26 @@ pub fn encode_reference(w: &Weights, c: &Flux2VaeConfig, dev: Device, image: &Te
     Ok((tokens, (gh, gw)))
 }
 
+/// Масштаб VAE FLUX.2: пиксель латента — 8×8 пикселей картинки.
+const VAE_SCALE: usize = 8;
+/// Перекрытие плиток декода, пикселей (швы смешиваются линейно).
+const TILE_OVERLAP: usize = 128;
+
+/// Пик активаций декодера F32 на пиксель выхода: на полном разрешении живут
+/// по два буфера на 256 и 128 каналов (замер OOM на 3072×2272: 2×7,1 + 2×3,6 ГБ).
+fn decode_bytes(w: usize, h: usize) -> usize {
+    (2 * 256 + 2 * 128) * 4 * w * h + (512 << 20)
+}
+
+/// Плитка декода (сторона, px) — если картинка целиком не влезает в
+/// свободную видеопамять; `None` — декод целиком, как у эталона.
+fn decode_tile(w: usize, h: usize, free: usize) -> Option<usize> {
+    if decode_bytes(w, h) <= free {
+        return None;
+    }
+    [2048, 1536, 1024, 768, 512].into_iter().find(|&t| t < w.max(h) && decode_bytes(t, t) <= free).or(Some(512))
+}
+
 /// Токены латента `[1, gh, gw, 128]` (нормированные) → картинка `[3, 16gh,
 /// 16gw]` F32 в [0, 1] на CPU.
 pub fn decode(w: &Weights, c: &Flux2VaeConfig, dev: Device, latent: &Tensor) -> Result<Tensor> {
@@ -84,7 +104,17 @@ pub fn decode(w: &Weights, c: &Flux2VaeConfig, dev: Device, latent: &Tensor) -> 
             let _g = memory::weights_guard(dev);
             AutoencoderKlDecoder::load(&kl_config(c), &|n| w.get(n, dev, DType::F32))?
         };
-        vae.decode(&z)?
+        let (lh, lw) = (gh * PATCH, gw * PATCH);
+        match decode_tile(lh * VAE_SCALE, lw * VAE_SCALE, memory::free_vram(dev)) {
+            None => vae.decode(&z)?,
+            Some(t) => {
+                let (tile, stride) = (t / VAE_SCALE, (t - TILE_OVERLAP) / VAE_SCALE);
+                eprintln!("[ideogram] VAE {}×{} плитками {t} px", lw * VAE_SCALE, lh * VAE_SCALE);
+                synaptix_nn::vae::tiled::tiled(lh, lw, tile, stride, VAE_SCALE, 1, &mut |y0, x0, th, tw| {
+                    vae.decode(&z.narrow(2, y0, th)?.narrow(3, x0, tw)?.contiguous()?)
+                })?
+            }
+        }
     };
     drop(z);
     let image = image.affine(0.5, 0.5)?.clamp(0.0, 1.0)?;
@@ -98,6 +128,15 @@ pub fn decode(w: &Weights, c: &Flux2VaeConfig, dev: Device, latent: &Tensor) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_tiles_only_when_memory_is_short() {
+        let gb = 1usize << 30;
+        assert_eq!(decode_tile(1024, 1024, 20 * gb), None);
+        assert_eq!(decode_tile(3072, 2272, 20 * gb), Some(2048));
+        assert_eq!(decode_tile(3072, 2272, 4 * gb), Some(1024));
+        assert_eq!(decode_tile(4320, 3232, 0), Some(512));
+    }
 
     #[test]
     fn tiled_matches_slot_order() {
