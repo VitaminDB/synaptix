@@ -1251,15 +1251,7 @@ enum Kind {
 }
 
 fn st_dtype_of(dt: DType) -> Option<StDtype> {
-    Some(match dt {
-        DType::F32 => StDtype::F32,
-        DType::F16 => StDtype::F16,
-        DType::BF16 => StDtype::BF16,
-        DType::I64 => StDtype::I64,
-        DType::I32 => StDtype::I32,
-        DType::U8 => StDtype::U8,
-        _ => return None,
-    })
+    StDtype::from_dtype(dt)
 }
 
 impl FullStream {

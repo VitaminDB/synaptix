@@ -149,16 +149,13 @@ pub struct PreparedVideo {
     pub group_timestamps: Vec<f32>,
 }
 
-pub const VIDEO_TARGET_FPS: f32 = 2.0;
-pub const VIDEO_MAX_FRAMES: usize = 96;
-pub const VIDEO_MAX_FRAME_TOKENS: usize = 144;
 
-pub fn sample_frame_indices(total: usize, src_fps: f32, tps: usize) -> Vec<usize> {
+pub fn sample_frame_indices(total: usize, src_fps: f32, tps: usize, fps: f32, max_frames: usize) -> Vec<usize> {
     if total == 0 {
         return Vec::new();
     }
-    let by_fps = ((total as f32) * VIDEO_TARGET_FPS / src_fps.max(0.01)) as usize;
-    let mut n = by_fps.min(VIDEO_MAX_FRAMES).min(total);
+    let by_fps = ((total as f32) * fps / src_fps.max(0.01)) as usize;
+    let mut n = by_fps.min(max_frames).min(total);
     n = ((n / tps) * tps).max(tps);
     n = n.min(total);
     if n <= 1 {
@@ -278,12 +275,13 @@ pub fn prepare_video(
     if total == 0 {
         return Err(PreprocessError::Load("видео без кадров".into()));
     }
-    let mut indices = sample_frame_indices(total, src_fps, cfg.patch_temporal);
+    let mut indices = sample_frame_indices(total, src_fps, cfg.patch_temporal, cfg.video_fps, cfg.video_max_frames);
     let raw = decode_frames(path, &indices, w, h)?;
     indices.truncate(raw.len());
 
-    let unit = cfg.patch_size * cfg.merge_size;
-    let (nh, nw) = smart_resize(h, w, unit, VIDEO_MAX_FRAME_TOKENS);
+    // 1.5: сетка кратна склейке × пулингу, потолок — токены после них.
+    let unit = cfg.patch_size * cfg.merge_size * cfg.video_pool.max(1);
+    let (nh, nw) = smart_resize(h, w, unit, cfg.video_max_frame_tokens);
 
     let mut frames: Vec<Vec<f32>> = Vec::with_capacity(raw.len());
     for rgb in &raw {
@@ -355,6 +353,11 @@ mod tests {
             out_hidden_size: 6144,
             projector_hidden_size: 4096,
             max_image_tokens: 4096,
+            use_ij_pos_encoding: true,
+            video_pool: 2,
+            video_fps: 2.0,
+            video_max_frames: 600,
+            video_max_frame_tokens: 256,
         }
     }
 

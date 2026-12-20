@@ -17,6 +17,22 @@ pub enum StDtype {
 }
 
 impl StDtype {
+    /// Тип движка → тип safetensors-потока; `None` — у типа нет записи
+    /// в safetensors (квант-форматы, FP8 и т. п.).
+    #[cfg(feature = "quant")]
+    pub fn from_dtype(dt: synaptix_core::dtype::DType) -> Option<Self> {
+        use synaptix_core::dtype::DType;
+        Some(match dt {
+            DType::F32 => StDtype::F32,
+            DType::F16 => StDtype::F16,
+            DType::BF16 => StDtype::BF16,
+            DType::I64 => StDtype::I64,
+            DType::I32 => StDtype::I32,
+            DType::U8 => StDtype::U8,
+            _ => return None,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             StDtype::F64 => "F64",

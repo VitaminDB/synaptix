@@ -437,7 +437,29 @@ pub(crate) fn run_linear_quant(x: &Tensor, w: &QuantWeight) -> Result<Tensor> {
 }
 
 /// [`run_linear_quant`] с `bias` в эпилоге ядра (если backend умеет; иначе — отдельным сложением).
+///
+/// Вес с общим множителем (ModelOpt NVFP4): умножение без смещения,
+/// множитель, затем смещение. F16-вход считается через BF16: коды без
+/// множителя крупнее настоящего веса в `1/global` раз, и F16-выход ядра
+/// переполнился бы.
 pub(crate) fn run_linear_quant_bias(x: &Tensor, w: &QuantWeight, bias: Option<&Tensor>) -> Result<Tensor> {
+    if !w.has_global() {
+        return linear_quant_raw(x, w, bias);
+    }
+    let in_dt = x.dtype();
+    let wide = in_dt == DType::F16 && !x.device().is_cpu();
+    let xw = if wide { x.to_dtype(DType::BF16)? } else { x.clone() };
+    let mut y = linear_quant_raw(&xw, w, None)?.mul_scalar(w.global())?;
+    if let Some(b) = bias {
+        y = y.broadcast_add(&b.to_dtype(y.dtype())?)?;
+    }
+    if wide {
+        y = y.to_dtype(in_dt)?;
+    }
+    Ok(y)
+}
+
+fn linear_quant_raw(x: &Tensor, w: &QuantWeight, bias: Option<&Tensor>) -> Result<Tensor> {
     if x.device() != w.device() {
         return Err(SynaptixError::device_mismatch(x.device(), w.device()));
     }
@@ -497,6 +519,12 @@ pub(crate) fn run_linear_quant_bias(x: &Tensor, w: &QuantWeight, bias: Option<&T
 }
 
 pub(crate) fn run_linear_quant_swiglu(x: &Tensor, w_gate: &QuantWeight, w_up: &QuantWeight) -> Result<Tensor> {
+    // Множитель стоит внутри нелинейности: гейт и вверх — по отдельности.
+    if w_gate.has_global() || w_up.has_global() {
+        let g = run_linear_quant_bias(x, w_gate, None)?;
+        let u = run_linear_quant_bias(x, w_up, None)?;
+        return g.silu()?.mul(&u);
+    }
     if x.device() != w_gate.device() || x.device() != w_up.device() {
         return Err(SynaptixError::device_mismatch(x.device(), w_gate.device()));
     }
@@ -852,6 +880,9 @@ impl Tensor {
     pub fn linear_quant_f32_into(&self, w: &QuantWeight, out: &mut Tensor) -> Result<()> {
         if out.dtype() != DType::F32 || !out.is_contiguous() {
             return Err(SynaptixError::Unsupported("linear_quant_f32_into: out must be contiguous F32"));
+        }
+        if w.has_global() {
+            return Err(SynaptixError::Unsupported("linear_quant_f32_into: вес с общим множителем — через linear_quant"));
         }
         let x_c = self.contiguous_view()?;
         let backend = registry::backend_for(self.device())?;
@@ -1835,6 +1866,15 @@ impl Tensor {
         if !matches!(out_dt, DType::F16 | DType::BF16) {
             return Err(SynaptixError::Unsupported("linear_quant_prequant: out_dt не F16/BF16"));
         }
+        if w.has_global() {
+            // Выход кодов без множителя в F16 переполнился бы — считаем в BF16.
+            let y = self.linear_quant_prequant_raw(scales, w, m, DType::BF16)?.mul_scalar(w.global())?;
+            return if out_dt == DType::BF16 { Ok(y) } else { y.to_dtype(out_dt) };
+        }
+        self.linear_quant_prequant_raw(scales, w, m, out_dt)
+    }
+
+    fn linear_quant_prequant_raw(&self, scales: &Tensor, w: &QuantWeight, m: usize, out_dt: DType) -> Result<Tensor> {
         let backend = registry::backend_for(self.device())?;
         let out_layout = Layout::contiguous(Shape::new(vec![m, w.n()]), out_dt);
         let out_bytes = out_dt.bytes_for_numel(out_layout.numel());

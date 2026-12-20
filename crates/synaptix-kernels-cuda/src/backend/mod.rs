@@ -1390,6 +1390,20 @@ impl Backend for CudaBackend {
     fn dec_flash_gqa_supported(&self, hd: usize, nrep: usize, kv_mx: bool) -> bool {
         self.dec_flash_gqa_supported_impl(hd, nrep, kv_mx)
     }
+    fn embed_gather_nvfp4(
+        &self,
+        table: &Storage,
+        scales: &Storage,
+        ids: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        vocab: usize,
+        dim: usize,
+        global: f32,
+        shuffled: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.embed_gather_nvfp4_impl(table, scales, ids, out, vocab, dim, global, shuffled)
+    }
     fn embed_gather_mxfp8(
         &self,
         table: &Storage,

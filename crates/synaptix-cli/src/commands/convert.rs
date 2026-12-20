@@ -24,6 +24,9 @@ pub fn run(args: ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
         if is_mistral5_origin(&args.input) {
             return convert_mistral5(&args);
         }
+        if synaptix_llm_muse_glimmer::convert::is_modelopt_origin(&args.input) {
+            return convert_muse_modelopt(&args);
+        }
         return convert_dir_to_syn(&args);
     }
     let from_ext = args.input.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -143,6 +146,40 @@ fn convert_mistral5(args: &ConvertArgs) -> Result<(), Box<dyn std::error::Error>
     println!("Done: {} за {:.0} с", args.output.display(), t0.elapsed().as_secs_f64());
     println!("  тензоров {}, MXFP8 {}, стопок экспертов MXFP4 {}", r.tensors, r.mxfp8, r.expert_stacks);
     println!("  MXFP8 по заводской шкале (как vLLM): изменилось при округлении {:.1} % значений, насыщено {}", 100.0 * s.off_grid.load(Relaxed) as f64 / s.mxfp8_elems.load(Relaxed).max(1) as f64, s.saturated.load(Relaxed));
+    Ok(())
+}
+
+/// ModelOpt NVFP4-пакет Muse Glimmer: коды и шкалы без переквантования.
+/// Башня зрения — из BF16-оригинала (`--mmproj <каталог>` или соседний
+/// каталог без `-NVFP4`), драфтер — соседний `<пакет>-assistant`.
+fn convert_muse_modelopt(args: &ConvertArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use synaptix_llm_muse_glimmer::convert::{convert, Sources};
+    let dir = args.input.clone();
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    // Соседний каталог годится, только если скачан целиком: все шарды из
+    // индекса на месте (недокачанные `hf download` держит в `.cache`).
+    let complete = |p: &std::path::Path| -> bool {
+        if !p.join("config.json").is_file() {
+            return false;
+        }
+        match std::fs::read(p.join("model.safetensors.index.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
+            Some(idx) => idx["weight_map"].as_object().is_some_and(|m| m.values().filter_map(|v| v.as_str()).all(|f| p.join(f).is_file())),
+            None => p.join("model.safetensors").is_file(),
+        }
+    };
+    let sibling = |n: String| -> Option<std::path::PathBuf> {
+        let p = dir.with_file_name(n);
+        complete(&p).then_some(p)
+    };
+    let bf16 = args.mmproj.clone().or_else(|| sibling(name.replace("-NVFP4", "")).filter(|p| *p != dir));
+    let draft = sibling(format!("{name}-assistant"));
+    println!("Converting {} → {} (ModelOpt NVFP4: коды и шкалы без переквантования)", dir.display(), args.output.display());
+    println!("  зрение:  {}", bf16.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "нет (бандл без зрения)".into()));
+    println!("  драфтер: {}", draft.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "нет".into()));
+    let t0 = std::time::Instant::now();
+    let r = convert(&Sources { quant: dir, bf16, draft }, &args.output, None)?;
+    println!("Done: {} за {:.0} с", args.output.display(), t0.elapsed().as_secs_f64());
+    println!("  тензоров {}, NVFP4 {}, зрение BF16 {}, драфтер {}", r.tensors, r.nvfp4, r.bf16_vision, r.draft);
     Ok(())
 }
 

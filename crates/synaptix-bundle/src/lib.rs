@@ -52,7 +52,7 @@ pub use resolver::{FsResolver, RefResolver};
 pub const SUPPORTED_MAJOR: u16 = 1;
 pub const CURRENT_MINOR: u16 = 0;
 
-pub const SUPPORTED_REQUIRED_CAPS: &[&str] = &[CAP_TENSOR_DELTA, CAP_QUANT_WEIGHTS];
+pub const SUPPORTED_REQUIRED_CAPS: &[&str] = &[CAP_TENSOR_DELTA, CAP_QUANT_WEIGHTS, CAP_QUANT_GLOBALS];
 
 pub const CAP_SHA256_MANIFEST: &str = "sha256-manifest";
 pub const CAP_BLAKE3_MANIFEST: &str = "blake3-chunks";
@@ -62,3 +62,9 @@ pub const CAP_TENSOR_DELTA: &str = "tensor-delta-overlays";
 /// описывает файл `quant_manifest.json`. Читатель без поддержки обязан
 /// отказаться открывать бандл, а не искать тензоры под прежними именами.
 pub const CAP_QUANT_WEIGHTS: &str = "syn-quant-v1";
+/// У части квант-весов есть общий множитель тензора (ModelOpt NVFP4
+/// `weight_scale_2`), записанный в `quant_globals.json`
+/// ([`quant_layout::GLOBALS_NAME`]). Читатель, который его не применит,
+/// посчитает веса в `1/множитель` раз крупнее — потому возможность
+/// обязательная.
+pub const CAP_QUANT_GLOBALS: &str = "syn-quant-globals-v1";

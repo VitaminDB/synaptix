@@ -632,6 +632,54 @@ impl CudaBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn embed_gather_nvfp4_impl(
+        &self,
+        table: &Storage,
+        scales: &Storage,
+        ids: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        vocab: usize,
+        dim: usize,
+        global: f32,
+        shuffled: bool,
+    ) -> Result<()> {
+        let (ids_st, ids_lo) = ids;
+        let (out_st, out_lo) = out;
+        if ids_lo.dtype() != DType::U32 || out_lo.dtype() != DType::F16 || !ids_lo.is_contiguous() {
+            return Err(SynaptixError::Unsupported("cuda embed_gather_nvfp4: ids U32 подряд, out F16"));
+        }
+        let n_ids = ids_lo.numel();
+        let table_buf = table.as_cuda().ok_or(SynaptixError::Unsupported("cuda embed_gather_nvfp4: table non-cuda"))?;
+        let scales_buf = scales.as_cuda().ok_or(SynaptixError::Unsupported("cuda embed_gather_nvfp4: scales non-cuda"))?;
+        let ctx = table_buf.device().clone();
+        let stream = synaptix_core::device::cuda::default_stream(table_buf.ordinal())?;
+        let kernels = crate::ops::elementwise::embed::EmbedKernels::for_context(&ctx)?;
+        let ids_buf = ids_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda embed_gather_nvfp4: ids non-cuda"))?;
+        let ids_off = ids_lo.byte_offset();
+        let ids_view = unsafe {
+            ids_buf
+                .slice()
+                .slice(ids_off..ids_off + n_ids * 4)
+                .transmute::<u32>(n_ids)
+                .ok_or_else(|| SynaptixError::Cuda("embed_gather_nvfp4: transmute ids".into()))?
+        };
+        let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("cuda embed_gather_nvfp4: out non-cuda"))?;
+        crate::ops::elementwise::embed::embed_gather_nvfp4(
+            &kernels,
+            &stream,
+            table_buf.slice(),
+            scales_buf.slice(),
+            &ids_view,
+            out_buf.slice_mut(),
+            n_ids as u32,
+            dim as u32,
+            vocab as u32,
+            global,
+            shuffled,
+        )
+    }
+
     pub(super) fn embed_gather_mxfp8_impl(
         &self,
         table: &Storage,

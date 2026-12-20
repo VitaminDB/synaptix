@@ -417,6 +417,12 @@ fn optimal_profile_blackwell(path: &Path) -> OptimalProfile {
         policy.embed_storage = d;
         policy.kv_dtype = if d == DType::BF16 { KvDtypePolicy::BF16 } else { KvDtypePolicy::F16 };
     }
+    // Заводской ModelOpt NVFP4 (общий множитель на тензор, Muse Glimmer
+    // 1.5): коды без множителя крупнее весов в 1/множитель раз, F16-выход
+    // умножения переполнился бы — счёт BF16, как и обучалась модель.
+    if crate::facade::arch::bundle_has_quant_globals(path) {
+        policy.compute = DType::BF16;
+    }
     policy.kv_dtype = dense_kv(policy.kv_dtype, policy.compute);
     let speculation = matches!(arch, Some(LlmArch::MuseGlimmer) | Some(LlmArch::Hybrid));
     // Графовый декод: шаг захватывается целиком, квантованный KV, MXFP8-голова

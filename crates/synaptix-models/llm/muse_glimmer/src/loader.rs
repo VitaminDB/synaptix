@@ -31,6 +31,9 @@ impl MuseWeights {
         if let Ok(gen_bytes) = bundle.read_file("generation_config.json") {
             config.merge_generation_config(&gen_bytes);
         }
+        if let Ok(proc_bytes) = bundle.read_file("processor_config.json") {
+            config.merge_processor_config(&proc_bytes);
+        }
         let tokenizer_json = bundle
             .read_file("tokenizer.json")
             .map_err(|e| LoadError::Io(format!("read tokenizer.json: {e}")))?
@@ -147,8 +150,25 @@ impl synaptix_llm_common::WeightSource for MuseWeights {
             key.to_string()
         } else {
             let rest = key.strip_prefix("model.")?;
-            if layer_suffix(rest, "self_attn.q_proj.weight").is_some()
-                || layer_suffix(rest, "self_attn.q_norm.weight").is_some()
+            // Заводской NVFP4 (Glimmer 1.5): q|gate склеены по головам при
+            // упаковке — квант-вес `q_proj` с удвоенными строками.
+            if layer_suffix(rest, "self_attn.q_proj.weight").is_some() {
+                let bundle_key = format!("{LM_PREFIX}{rest}");
+                let c = &self.config;
+                let fused_rows = 2 * c.num_attention_heads * c.head_dim;
+                let fused = self
+                    .loader
+                    .quant_manifest()
+                    .and_then(|m| m.entry(&bundle_key))
+                    .and_then(|e| e.dims())
+                    .is_some_and(|(_, n, _)| n == fused_rows);
+                if !fused {
+                    return None;
+                }
+                let r = self.loader.load_quant(&bundle_key, device)?;
+                return Some(r.map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string())));
+            }
+            if layer_suffix(rest, "self_attn.q_norm.weight").is_some()
                 || layer_suffix(rest, "self_attn.k_norm.weight").is_some()
                 || rest == "norm.weight"
             {

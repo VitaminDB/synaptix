@@ -24,6 +24,10 @@ pub struct QuantWeight {
     /// вытеснение эксперта не возвращает драйверу ничего (см.
     /// `synaptix_core::device::cuda::experts_pool`).
     expert_pool: std::sync::atomic::AtomicBool,
+    /// Общий множитель тензора (ModelOpt NVFP4 `weight_scale_2`): настоящий
+    /// вес = деквант кодов · `global`. Коды и блочные шкалы лежат как в
+    /// чекпойнте, множитель применяется к выходу умножения. 1 — нет множителя.
+    global: f32,
 }
 
 impl QuantWeight {
@@ -55,6 +59,7 @@ impl QuantWeight {
             device,
             shuffled: OnceCell::new(),
             expert_pool: std::sync::atomic::AtomicBool::new(false),
+            global: 1.0,
         })
     }
 
@@ -84,6 +89,7 @@ impl QuantWeight {
             device,
             shuffled: OnceCell::new(),
             expert_pool: std::sync::atomic::AtomicBool::new(false),
+            global: 1.0,
         })
     }
 
@@ -142,7 +148,12 @@ impl QuantWeight {
             }
             _ => return Err(SynaptixError::Unsupported("QuantWeight::dequantize: формат без пути деквантования")),
         }
-        Ok(Tensor::from_parts(Arc::new(out), out_layout))
+        let t = Tensor::from_parts(Arc::new(out), out_layout);
+        if self.has_global() {
+            // Коды × множитель в F32: F16 без множителя мог насытиться.
+            return t.to_dtype(DType::F32)?.mul_scalar(self.global)?.to_dtype(out_dt);
+        }
+        Ok(t)
     }
 
     /// Перемешанная раскладка NVFP4-веса (`[n, k/2]` байт) на хосте — та же,
@@ -225,6 +236,7 @@ impl QuantWeight {
             device,
             shuffled: cell,
             expert_pool: std::sync::atomic::AtomicBool::new(false),
+            global: 1.0,
         })
     }
 
@@ -286,7 +298,24 @@ impl QuantWeight {
             device: self.device,
             shuffled: OnceCell::new(),
             expert_pool: std::sync::atomic::AtomicBool::new(self.expert_pool.load(std::sync::atomic::Ordering::Relaxed)),
+            global: self.global,
         })
+    }
+
+    /// Вес с общим множителем выхода (см. поле `global`).
+    pub fn with_global(mut self, global: f32) -> Self {
+        self.global = global;
+        self
+    }
+
+    /// Общий множитель выхода; 1 — нет.
+    pub fn global(&self) -> f32 {
+        self.global
+    }
+
+    /// Есть ли множитель, который умножение обязано применить.
+    pub fn has_global(&self) -> bool {
+        self.global != 1.0
     }
 
     pub fn release_packed(&self) {
@@ -311,9 +340,14 @@ impl QuantWeight {
         use crate::tensor::layout::Layout;
         use crate::tensor::shape::Shape;
 
-        let packed = self.packed_arc().ok_or(SynaptixError::Unsupported(
-            "QuantWeight::embed_gather: packed освобождён",
-        ))?;
+        // NVFP4 может прийти уже перемешанным (зеркало бандла в pinned-RAM):
+        // тогда gather читает тайловую раскладку `shuffled`.
+        let shuffled_only = self.dtype == DType::NVFP4 && self.packed_arc().is_none() && self.shuffled.get().is_some();
+        let packed = match self.packed_arc() {
+            Some(p) => p,
+            None if shuffled_only => self.shuffled_arc().expect("проверено выше"),
+            None => return Err(SynaptixError::Unsupported("QuantWeight::embed_gather: packed освобождён")),
+        };
         let ids_c = if ids.is_contiguous() { ids.clone() } else { ids.contiguous()? };
         let n = ids_c.numel();
         if self.dtype == DType::Q8Row {
@@ -359,10 +393,28 @@ impl QuantWeight {
             )?;
             return Ok(Tensor::from_parts(Arc::new(storage), out_layout));
         }
+        if self.dtype == DType::NVFP4 {
+            let ids_u = if ids_c.dtype() == DType::U32 { ids_c } else { ids_c.to_dtype(DType::U32)? };
+            backend.embed_gather_nvfp4(
+                &packed,
+                self.scales(),
+                (&ids_u.storage, &ids_u.layout),
+                (&mut storage, &out_layout),
+                self.n,
+                self.k,
+                self.global,
+                shuffled_only,
+                &stream,
+            )?;
+            return Ok(Tensor::from_parts(Arc::new(storage), out_layout));
+        }
         if self.dtype != DType::MXFP8 {
             return Err(SynaptixError::Unsupported(
-                "QuantWeight::embed_gather: поддержаны MXFP8 и одноблобные форматы",
+                "QuantWeight::embed_gather: поддержаны NVFP4, MXFP8 и одноблобные форматы",
             ));
+        }
+        if self.has_global() {
+            return Err(SynaptixError::Unsupported("QuantWeight::embed_gather: MXFP8 с общим множителем"));
         }
         backend.embed_gather_mxfp8(
             &packed,
@@ -532,6 +584,7 @@ impl QuantWeight {
         use crate::tensor::layout::Layout;
         use crate::tensor::shape::Shape;
 
+        reject_globals(weights, "gemm_grouped: вес с общим множителем не поддержан")?;
         if weights.is_empty() || weights.len() != row_off.len() || weights.len() != rows.len() {
             return Err(SynaptixError::Unsupported("gemm_grouped: пустой или неровный батч"));
         }
@@ -576,6 +629,7 @@ impl QuantWeight {
         acts: &[(&Tensor, &Tensor)],
         x_rows: &[usize],
     ) -> Result<Tensor> {
+        reject_globals(weights, "gemv_batched: вес с общим множителем не поддержан")?;
         use crate::backend::registry;
         use crate::stream::Stream;
         use crate::tensor::layout::Layout;
@@ -627,6 +681,7 @@ impl QuantWeight {
     /// dtype `x`. Портируемый путь MoE (без перемешанных копий и
     /// пред-квантованных активаций); веса одной формы и формата.
     pub fn gemv_batched_dense(weights: &[&QuantWeight], x: &Tensor, rows: &[usize]) -> Result<Tensor> {
+        reject_globals(weights, "gemv_batched_dense: вес с общим множителем не поддержан")?;
         use crate::backend::registry;
         use crate::stream::Stream;
         use crate::tensor::layout::Layout;
@@ -749,6 +804,35 @@ impl QuantWeight {
 }
 
 
+/// Общие множители весов на выходе умножения `y [.., ΣN]`: `segs` —
+/// `(ширина, множитель)` блоков подряд по последней оси. Один множитель на
+/// всё — одно умножение; разные — по блокам.
+pub(crate) fn apply_globals(y: Tensor, segs: &[(usize, f32)]) -> Result<Tensor> {
+    let Some(&(_, g0)) = segs.first() else { return Ok(y) };
+    if segs.iter().all(|&(_, g)| g == g0) {
+        return if g0 == 1.0 { Ok(y) } else { y.mul_scalar(g0) };
+    }
+    let last = y.rank() - 1;
+    let mut parts = Vec::with_capacity(segs.len());
+    let mut off = 0usize;
+    for &(n, g) in segs {
+        let part = y.narrow(last, off, n)?;
+        parts.push(if g == 1.0 { part.contiguous()? } else { part.mul_scalar(g)? });
+        off += n;
+    }
+    let refs: Vec<&Tensor> = parts.iter().collect();
+    Tensor::cat(&refs, last)
+}
+
+/// Ошибка для путей, которые общий множитель веса (ModelOpt NVFP4) не
+/// применяют: молча посчитать без него значило бы выдать неверный результат.
+pub(crate) fn reject_globals(weights: &[&QuantWeight], what: &'static str) -> Result<()> {
+    if weights.iter().any(|w| w.has_global()) {
+        return Err(SynaptixError::Unsupported(what));
+    }
+    Ok(())
+}
+
 fn storage_addr(st: &Storage) -> Option<u64> {
     st.device_address()
 }
@@ -781,6 +865,9 @@ impl ExpertTable {
     /// (её строит `ensure_shuffled` на загрузке).
     pub fn build(weights: &[&QuantWeight]) -> Option<Self> {
         let first = weights.first()?;
+        if weights.iter().any(|w| w.has_global()) {
+            return None;
+        }
         if first.dtype != DType::NVFP4 || !first.device.is_cuda() {
             return None;
         }
@@ -903,6 +990,9 @@ impl ExpertTable {
     /// картах без FP4 MMA. `None` — формы/форматы разные или вес не на карте.
     pub fn build_dense(weights: &[&QuantWeight]) -> Option<Self> {
         let first = weights.first()?;
+        if weights.iter().any(|w| w.has_global()) {
+            return None;
+        }
         if !first.device.is_cuda() || first.k % 32 != 0 {
             return None;
         }

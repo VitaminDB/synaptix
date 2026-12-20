@@ -99,6 +99,8 @@ pub struct VisionConfigRaw {
     pub layer_norm_eps: f32,
     pub layer_types: Vec<String>,
     pub rope_parameters: RopeParameters,
+    pub use_ij_pos_encoding: bool,
+    pub video_compression_ratio: usize,
 }
 
 impl Default for VisionConfigRaw {
@@ -116,6 +118,8 @@ impl Default for VisionConfigRaw {
             layer_norm_eps: 1.0e-5,
             layer_types: Vec::new(),
             rope_parameters: RopeParameters { rope_theta: 10_000.0 },
+            use_ij_pos_encoding: false,
+            video_compression_ratio: 1,
         }
     }
 }
@@ -136,6 +140,17 @@ pub struct VisionConfig {
     pub out_hidden_size: usize,
     pub projector_hidden_size: usize,
     pub max_image_tokens: usize,
+    /// 1.5+: таблица позиций читается сеткой `ij` (строки — по высоте);
+    /// 1.0 читал её `xy` — высота и ширина менялись местами.
+    pub use_ij_pos_encoding: bool,
+    /// 1.5+: сторона пулинга признаков видео перед склейкой 2×2
+    /// (`√video_compression_ratio`; 1 — без пулинга).
+    pub video_pool: usize,
+    /// Видео из `processor_config.json`: частота выборки кадров, потолок
+    /// кадров и токенов на кадровую группу (после пулинга и склейки).
+    pub video_fps: f32,
+    pub video_max_frames: usize,
+    pub video_max_frame_tokens: usize,
 }
 
 impl VisionConfig {
@@ -283,6 +298,18 @@ impl MuseConfig {
                     .map(|v| v as usize)
                     .unwrap_or(4096),
                 max_image_tokens: 4096,
+                use_ij_pos_encoding: vraw.use_ij_pos_encoding,
+                video_pool: {
+                    let r = vraw.video_compression_ratio.max(1);
+                    let p = (r as f64).sqrt().round() as usize;
+                    if p * p != r {
+                        return Err(ConfigError::Invalid(format!("video_compression_ratio {r} — не квадрат")));
+                    }
+                    p
+                },
+                video_fps: 2.0,
+                video_max_frames: 96,
+                video_max_frame_tokens: 144,
             })
         });
         let vision = match vision {
@@ -336,6 +363,26 @@ impl MuseConfig {
             return Err(ConfigError::Invalid("sliding_window == 0".into()));
         }
         Ok(())
+    }
+
+    /// Параметры видео из `processor_config.json` (у 1.5 — 600 кадров и 256
+    /// токенов на группу; без файла — значения 1.0).
+    pub fn merge_processor_config(&mut self, bytes: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return };
+        let Some(vision) = self.vision.as_mut() else { return };
+        let vp = &v["video_processor"];
+        if let Some(f) = vp["fps"].as_f64() {
+            vision.video_fps = f as f32;
+        }
+        if let Some(n) = vp["num_frames"].as_u64() {
+            vision.video_max_frames = n as usize;
+        }
+        if let Some(n) = vp["max_video_frame_tokens"].as_u64() {
+            vision.video_max_frame_tokens = n as usize;
+        }
+        if let Some(n) = v["image_processor"]["max_image_tokens"].as_u64() {
+            vision.max_image_tokens = n as usize;
+        }
     }
 
     pub fn merge_generation_config(&mut self, bytes: &[u8]) {

@@ -32,6 +32,20 @@ use crate::inspect::QuantKind;
 /// Имя файла-манифеста внутри бандла.
 pub const MANIFEST_NAME: &str = "quant_manifest.json";
 
+/// Общие множители квант-весов: JSON `{имя: f32}`. Настоящий вес =
+/// деквант кодов и блочных шкал · множитель (ModelOpt NVFP4
+/// `weight_scale_2`). Нет записи — множителя нет.
+pub const GLOBALS_NAME: &str = "quant_globals.json";
+
+/// Прочитать множители из бандла (пусто, если файла нет).
+pub fn read_globals(bundle: &Bundle) -> BTreeMap<String, f32> {
+    bundle
+        .read_file(GLOBALS_NAME)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
 pub const PACKED_SUFFIX: &str = ".qpacked";
 pub const SCALES_SUFFIX: &str = ".qscales";
 

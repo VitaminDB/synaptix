@@ -1,6 +1,6 @@
 //! Сравнение по логитам (`synaptix_llm_common::logit_eval`) для моделей на
-//! общем `DecoderModel`: Qwen3, Llama, LFM3, Gemma-3 и гибрид (Qwen3.5/3.8,
-//! Qwen2.5-часть Audio Flamingo).
+//! общем `DecoderModel`: Qwen3, Llama, LFM3, Gemma-3, Muse Glimmer и гибрид
+//! (Qwen3.5/3.8, Qwen2.5-часть Audio Flamingo).
 //!
 //!   decoder_kl <bundle.syn> <текст.txt> --save <ref.bin> [токенов]   — эталон
 //!   decoder_kl <bundle.syn> <текст.txt> --ref  <ref.bin> [токенов]   — сравнение
@@ -62,6 +62,11 @@ fn load(path: &Path, p: PrecisionConfig, cap: usize) -> Result<(DecoderModel, Hf
         }
         LlmArch::Hybrid => {
             let x = synaptix_llm_qwen3_next_hybrid::pipeline::HybridPipeline::load_with_precision(path, dev, p, cap)?;
+            let v = x.config.vocab_size;
+            (x.model, x.tokenizer, v)
+        }
+        LlmArch::MuseGlimmer => {
+            let x = synaptix_llm_muse_glimmer::MusePipeline::load_with_precision(path, dev, p, cap)?;
             let v = x.config.vocab_size;
             (x.model, x.tokenizer, v)
         }

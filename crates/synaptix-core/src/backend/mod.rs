@@ -1886,6 +1886,25 @@ pub trait Backend: Send + Sync + 'static {
         false
     }
 
+    /// Строки NVFP4-таблицы `[vocab, dim]` (тайловые шкалы движка) по `ids`
+    /// (U32) в F16 `[n, dim]`, умноженные на общий множитель `global`.
+    /// `shuffled` — коды в перемешанной раскладке GEMV (тайлы 16 строк × 64).
+    #[allow(clippy::too_many_arguments)]
+    fn embed_gather_nvfp4(
+        &self,
+        _table: &Storage,
+        _scales: &Storage,
+        _ids: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _vocab: usize,
+        _dim: usize,
+        _global: f32,
+        _shuffled: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("embed_gather_nvfp4 не поддержан этим backend"))
+    }
+
     fn embed_gather_mxfp8(
         &self,
         _table: &Storage,

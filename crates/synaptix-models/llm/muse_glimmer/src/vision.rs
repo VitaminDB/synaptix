@@ -322,12 +322,19 @@ impl VisionTower {
         let (gh, gw) = (grid.h, grid.w);
         let n = grid.patches();
         let mut out = vec![0f32; n * dim];
-        let rows: Vec<[(usize, f32); 2]> = (0..gh).map(|r| interp_axis(r, gh, side)).collect();
-        let cols: Vec<[(usize, f32); 2]> = (0..gw).map(|c| interp_axis(c, gw, side)).collect();
+        // 1.5 (`use_ij_pos_encoding`): патч (r, c) читает таблицу сеткой
+        // `ij` — строки по высоте. 1.0 строил сетку `meshgrid(.., "xy")`:
+        // высота и ширина меняются ролями, сетка [gw, gh] разворачивается
+        // подряд, и патч номер i берёт её элемент (i / gh, i % gh).
+        let ij = self.config.use_ij_pos_encoding;
+        let (ah, aw) = if ij { (gh, gw) } else { (gw, gh) };
+        let rows: Vec<[(usize, f32); 2]> = (0..ah).map(|r| interp_axis(r, ah, side)).collect();
+        let cols: Vec<[(usize, f32); 2]> = (0..aw).map(|c| interp_axis(c, aw, side)).collect();
         for t in 0..grid.t {
-            for r in 0..gh {
-                for c in 0..gw {
-                    let base = ((t * gh + r) * gw + c) * dim;
+            for i in 0..gh * gw {
+                {
+                    let (r, c) = (i / aw, i % aw);
+                    let base = (t * gh * gw + i) * dim;
                     for (ty, wy) in rows[r] {
                         if wy == 0.0 {
                             continue;
@@ -460,6 +467,13 @@ impl VisionTower {
         self.project(&merged)
     }
 
+    /// Видео: признаки башни усредняются блоками `pool×pool` патчей перед
+    /// склейкой (1.5, `video_compression_ratio`).
+    pub fn forward_video(&self, patches: &Tensor, grid: ImageGrid, pool: usize) -> Result<Tensor, VisionError> {
+        let merged = self.forward_tower_pooled(patches, grid, pool, None)?;
+        self.project(&merged)
+    }
+
     pub fn project(&self, merged: &Tensor) -> Result<Tensor, VisionError> {
         let e = |r: Result<Tensor, synaptix_core::error::SynaptixError>| {
             r.map_err(|e| VisionError::Forward(e.to_string()))
@@ -481,6 +495,16 @@ impl VisionTower {
         &self,
         patches: &Tensor,
         grid: ImageGrid,
+        probe: Option<&mut Vec<(String, Tensor)>>,
+    ) -> Result<Tensor, VisionError> {
+        self.forward_tower_pooled(patches, grid, 1, probe)
+    }
+
+    pub fn forward_tower_pooled(
+        &self,
+        patches: &Tensor,
+        grid: ImageGrid,
+        pool: usize,
         mut probe: Option<&mut Vec<(String, Tensor)>>,
     ) -> Result<Tensor, VisionError> {
         let cfg = &self.config;
@@ -555,8 +579,26 @@ impl VisionTower {
         x = e(x.index_select(0, &inv))?;
         x = self.ln_post.forward(&x, eps)?;
 
+        // Пулинг видео: среднее блоков `pool×pool` патчей (растр кадра), в F32.
+        let pool = pool.max(1);
+        let (gh, gw) = if pool > 1 {
+            if grid.h % (pool * cfg.merge_size) != 0 || grid.w % (pool * cfg.merge_size) != 0 {
+                return Err(VisionError::Forward(format!("сетка {}×{} не кратна пулингу {pool} × склейке", grid.h, grid.w)));
+            }
+            let (ph, pw) = (grid.h / pool, grid.w / pool);
+            let d = cfg.hidden_size;
+            let xf = e(x.to_dtype(DType::F32))?;
+            let xf = e(xf.reshape(vec![grid.t * ph, pool, pw, pool, d]))?;
+            let xf = e(xf.permute(vec![0, 2, 1, 3, 4]).and_then(|t| t.contiguous()))?;
+            let xf = e(xf.reshape(vec![grid.t * ph * pw, pool * pool, d]))?;
+            let xf = e(xf.mean_keepdim(1))?;
+            x = e(xf.reshape(vec![grid.t * ph * pw, d]).and_then(|t| t.to_dtype(self.dtype)))?;
+            (ph, pw)
+        } else {
+            (grid.h, grid.w)
+        };
+        let n = grid.t * gh * gw;
         let m = cfg.merge_size;
-        let (gh, gw) = (grid.h, grid.w);
         let mut shuffle = Vec::with_capacity(n);
         for t in 0..grid.t {
             let off = (t * gh * gw) as u32;

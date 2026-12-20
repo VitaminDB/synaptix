@@ -165,7 +165,9 @@ fn parse_recipient(header: &str) -> Channel {
         .unwrap_or(rest.len());
     match rest[..end].trim() {
         "self" => Channel::SelfChannel,
-        "user" | "" => Channel::User,
+        // `commentary` (Muse Glimmer 1.5) — промежуточные сообщения
+        // пользователю между вызовами инструментов: обычный видимый текст.
+        "user" | "commentary" | "" => Channel::User,
         name => Channel::Tool(name.to_string()),
     }
 }
@@ -520,6 +522,7 @@ mod tests {
     fn recipient_parsing() {
         assert_eq!(parse_recipient(" to=self"), Channel::SelfChannel);
         assert_eq!(parse_recipient("assistant to=user"), Channel::User);
+        assert_eq!(parse_recipient("assistant to=commentary"), Channel::User);
         assert_eq!(parse_recipient("assistant"), Channel::User);
         assert_eq!(parse_recipient(" to=web.search "), Channel::Tool("web.search".into()));
     }

@@ -39,6 +39,10 @@ pub enum ReasoningVar {
     /// `reasoning_strength` — Muse Glimmer (`low` … `xhigh`), строкой
     /// `Reasoning strength: …` в системном блоке.
     Strength,
+    /// `reasoning_effort` канального шаблона Muse Glimmer 1.5 (`low` …
+    /// `xhigh`, число в `Reasoning strength: …`). Выключить размышления
+    /// протокол не позволяет — «без размышлений» значит `low`.
+    EffortChannel,
 }
 
 /// Уровни глубины размышлений, которые принимает шаблон модели.
@@ -271,6 +275,16 @@ pub fn reasoning_levels(arch: Option<LlmArch>, template: &str) -> Option<Reasoni
             .unwrap_or_else(|| levels.last().cloned().unwrap_or_default());
         return Some(ReasoningLevels { var: ReasoningVar::Effort, levels: by_depth(levels), default, instruct_default: None });
     }
+    // Muse Glimmer 1.5: `reasoning_effort_map = {'low': 8, …}`, умолчание —
+    // `reasoning_effort | default('xhigh', true)`, неизвестный уровень —
+    // `raise_exception`.
+    if matches!(arch, Some(LlmArch::MuseGlimmer)) && template.contains("reasoning_effort_map") {
+        let (levels, _) = effort_map_levels(template)?;
+        let default = quoted_after(template, "reasoning_effort | default('")
+            .filter(|d| levels.contains(d))
+            .unwrap_or_else(|| levels.last().cloned().unwrap_or_default());
+        return Some(ReasoningLevels { var: ReasoningVar::EffortChannel, levels: by_depth(levels), default, instruct_default: None });
+    }
     if template.contains("reasoning_effort") && !template.contains("reasoning_effort not in (") {
         // Inkling-2: уровни — ключи `effort_map` (строка → число в системной
         // реплике), по умолчанию число `… is not none else 0.9`.
@@ -403,6 +417,10 @@ pub(crate) fn with_thinking_vars(
                 .filter(|l| !enable_thinking && l.var == ReasoningVar::Effort && l.instruct_default.is_none())
                 .and_then(|l| l.resolve(Some("none")).or_else(|| l.resolve(Some("no_think"))))
         });
+    // Канальный шаблон 1.5 без режима «без размышлений»: самый низкий уровень.
+    let chosen = chosen.or_else(|| {
+        levels.filter(|l| !enable_thinking && l.var == ReasoningVar::EffortChannel).and_then(|l| l.levels.first().map(String::as_str))
+    });
     let strength = match levels {
         _ if !enable_thinking => "low",
         Some(l) if l.var == ReasoningVar::Strength => chosen.unwrap_or(&l.default),
@@ -412,7 +430,7 @@ pub(crate) fn with_thinking_vars(
         .with_var("enable_thinking", Json::Bool(enable_thinking))
         .with_var("reasoning_strength", Json::String(strength.into()));
     if let (Some(l), Some(level)) = (levels, chosen) {
-        if l.var == ReasoningVar::Effort {
+        if matches!(l.var, ReasoningVar::Effort | ReasoningVar::EffortChannel) {
             opts = opts.with_var("reasoning_effort", Json::String(level.into()));
         }
     }
@@ -432,6 +450,8 @@ mod tests {
         include_str!("../../../synaptix-tokenizer/tests/fixtures/muse_glimmer_chat_template.jinja");
     const INKLING2: &str =
         include_str!("../../../synaptix-tokenizer/tests/fixtures/inkling2_chat_template.jinja");
+    const MUSE15: &str =
+        include_str!("../../../synaptix-tokenizer/tests/fixtures/muse_glimmer_15_chat_template.jinja");
 
     fn render(template: &str, arch: LlmArch, thinking: bool, effort: Option<&str>) -> String {
         let levels = reasoning_levels(Some(arch), template);
@@ -578,6 +598,19 @@ mod tests {
             .expect("render");
         assert!(out.contains("Qwen Deep Research"), "{out}");
         assert!(out.ends_with("<think>\n"), "{out}");
+    }
+
+    /// Muse Glimmer 1.5: `reasoning_effort` low…xhigh (число в системном
+    /// блоке), по умолчанию xhigh; «без размышлений» — самый низкий уровень.
+    #[test]
+    fn muse15_effort_levels() {
+        let l = reasoning_levels(Some(LlmArch::MuseGlimmer), MUSE15).expect("levels");
+        assert_eq!(l.var, ReasoningVar::EffortChannel);
+        assert_eq!(l.levels, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(l.default, "xhigh");
+        assert!(render(MUSE15, LlmArch::MuseGlimmer, true, Some("high")).contains("Reasoning strength: 256."));
+        assert!(render(MUSE15, LlmArch::MuseGlimmer, true, None).contains("Reasoning strength: 512."));
+        assert!(render(MUSE15, LlmArch::MuseGlimmer, false, Some("xhigh")).contains("Reasoning strength: 8."));
     }
 
     #[test]

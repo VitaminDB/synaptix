@@ -159,7 +159,21 @@ impl ChatTemplate {
     }
 
     pub fn render(&self, msgs: &[Message], opts: &RenderOptions) -> Result<String> {
-        let messages_for_template = self.prepare_messages(msgs, opts);
+        let mut messages_for_template = self.prepare_messages(msgs, opts);
+        // Шаблон ломает `<|` в тексте (Muse Glimmer 1.5: так пользовательский
+        // текст не станет спецтокеном). Блоки медиа, которые движок вставил
+        // в текст до рендера, при этом защищаются и возвращаются после.
+        let guard = self.source.contains(ESCAPES_SPECIALS);
+        if guard {
+            for m in &mut messages_for_template {
+                m.content = protect_media_blocks(&m.content);
+            }
+        }
+        let out = self.render_raw(messages_for_template, opts)?;
+        Ok(if guard { out.replace(MEDIA_GUARD, "<|") } else { out })
+    }
+
+    fn render_raw(&self, messages_for_template: Vec<Message>, opts: &RenderOptions) -> Result<String> {
         let mut messages_json: Vec<JsonValue> = messages_for_template
             .iter()
             .map(serde_json::to_value)
@@ -226,6 +240,44 @@ impl ChatTemplate {
     }
 }
 
+
+/// Признак шаблона, который экранирует спецтокены в тексте сообщений.
+const ESCAPES_SPECIALS: &str = "replace('<|', '< |')";
+
+/// Подмена `<|` внутри блоков медиа на время рендера (символ из области
+/// частного использования — в тексте пользователя его не бывает).
+const MEDIA_GUARD: &str = "\u{F8F0}";
+
+/// Блоки медиа в тексте: картинка и видео Muse Glimmer.
+const MEDIA_BLOCKS: [(&str, &str); 2] = [("<|image_start|>", "<|image_end|>"), ("<|vid_start|>", "<|vid_end|>")];
+
+/// `<|` внутри блоков [`MEDIA_BLOCKS`] → [`MEDIA_GUARD`]; вне блоков текст
+/// не меняется (его шаблон экранирует как положено).
+fn protect_media_blocks(text: &str) -> String {
+    if !MEDIA_BLOCKS.iter().any(|(open, _)| text.contains(open)) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = MEDIA_BLOCKS
+            .iter()
+            .filter_map(|(open, close)| rest.find(open).map(|at| (at, *close)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, close)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        let Some(end) = rest[at..].find(close).map(|e| at + e + close.len()) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        out.push_str(&rest[at..end].replace("<|", MEDIA_GUARD));
+        rest = &rest[end..];
+    }
+    out
+}
 
 /// `ToolCallFunction::arguments` хранит JSON строкой (так их отдаёт API), а
 /// шаблоны перебирают аргументы как объект (`tool_call.arguments|items` у

@@ -45,6 +45,15 @@ pub fn bundle_quant_formats(path: &Path) -> Vec<(String, usize)> {
     v
 }
 
+/// В бандле есть квант-веса с общим множителем (`quant_globals.json`,
+/// заводской ModelOpt NVFP4).
+pub fn bundle_has_quant_globals(path: &Path) -> bool {
+    if path.is_dir() || !synaptix_io::weights::is_model_file(path) || synaptix_io::weights::is_gguf_model(path) {
+        return false;
+    }
+    Bundle::open(path).is_ok_and(|b| !synaptix_bundle::quant_layout::read_globals(&b).is_empty())
+}
+
 /// `arch` из метаданных `.syn`-бандла (fallback). None для HF-каталога/пустого.
 fn bundle_arch(path: &Path) -> Option<String> {
     if path.is_dir() || synaptix_io::weights::is_gguf_model(path) {

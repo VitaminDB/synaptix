@@ -59,6 +59,8 @@ pub struct SynBundleLoader {
     /// Манифест квантованных весов. `None` внутри — бандл собран обычным
     /// образом; читается лениво, один раз.
     quant: OnceLock<Option<QuantManifest>>,
+    /// Общие множители квант-весов (`quant_globals.json`).
+    quant_globals: OnceLock<std::collections::BTreeMap<String, f32>>,
     /// Перекодированные веса поверх источника (см. [`super::transcode`]):
     /// все квант-запросы сперва смотрят сюда.
     overlay: Option<Arc<super::transcode::Overlay>>,
@@ -119,6 +121,7 @@ impl SynBundleLoader {
                 default_device: Device::Cpu,
                 index: OnceLock::new(),
                 quant: OnceLock::new(),
+                quant_globals: OnceLock::new(),
                 overlay: None,
             });
         }
@@ -130,6 +133,7 @@ impl SynBundleLoader {
             default_device: Device::Cpu,
             index: OnceLock::new(),
             quant: OnceLock::new(),
+            quant_globals: OnceLock::new(),
             overlay: None,
         })
     }
@@ -145,6 +149,7 @@ impl SynBundleLoader {
             default_device: Device::Cpu,
             index: OnceLock::new(),
             quant: OnceLock::new(),
+            quant_globals: OnceLock::new(),
             overlay: None,
         })
     }
@@ -255,6 +260,7 @@ impl SynBundleLoader {
             default_device: Device::Cpu,
             index: OnceLock::new(),
             quant: OnceLock::new(),
+            quant_globals: OnceLock::new(),
             overlay: None,
         }
     }
@@ -704,7 +710,20 @@ impl SynBundleLoader {
         let packed_all = take(&manifest.packed_name(key))?;
         // У одноблобных форматов блоба масштабов нет.
         let scales_all: &[u8] = if kind.has_scales() { take(&manifest.scales_name(key))? } else { &[] };
-        Self::quant_from_blobs(key, entry, slice, device, packed_all, scales_all)
+        let w = Self::quant_from_blobs(key, entry, slice, device, packed_all, scales_all)?;
+        Ok(match self.quant_global(key) {
+            Some(g) => w.with_global(g),
+            None => w,
+        })
+    }
+
+    /// Общий множитель квант-веса из `quant_globals.json`, если он есть.
+    pub fn quant_global(&self, key: &str) -> Option<f32> {
+        let bundle = self.bundle.as_ref()?;
+        self.quant_globals
+            .get_or_init(|| synaptix_bundle::quant_layout::read_globals(bundle))
+            .get(key)
+            .copied()
     }
 
     /// [`QuantWeight`] среза `slice` из блобов `packed_all`/`scales_all`

@@ -340,11 +340,36 @@ impl MusePipeline {
         let PreparedVideo { patches, grid, group_timestamps } =
             prepare_video(path, &tower.config, self.model.device)
                 .map_err(|e| PipelineError::Load(format!("video: {e}")))?;
-        let feats = no_grad(|| tower.forward(&patches, grid))
-            .map_err(|e| PipelineError::Forward(format!("vision forward: {e}")))?;
+        // Группы кадров кодируются независимо (внимание башни — внутри
+        // группы), поэтому длинное видео идёт кусками по группам: та же
+        // математика, но пик памяти ограничен (как у vLLM — 16384 патча).
+        const MAX_PATCHES_PER_CHUNK: usize = 16384;
+        let pool = tower.config.video_pool.max(1);
+        let frame = grid.h * grid.w;
+        let per_chunk = (MAX_PATCHES_PER_CHUNK / frame.max(1)).max(1);
+        let mut parts = Vec::new();
+        let mut g0 = 0usize;
+        while g0 < grid.t {
+            let g1 = (g0 + per_chunk).min(grid.t);
+            let sub = crate::preprocess::ImageGrid { t: g1 - g0, ..grid };
+            let p = patches
+                .narrow(0, g0 * frame, (g1 - g0) * frame)
+                .and_then(|t| t.contiguous())
+                .map_err(|e| PipelineError::Forward(format!("video chunk: {e}")))?;
+            let f = no_grad(|| tower.forward_video(&p, sub, pool))
+                .map_err(|e| PipelineError::Forward(format!("vision forward: {e}")))?;
+            parts.push(f);
+            g0 = g1;
+        }
+        let feats = if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            Tensor::cat(&refs, 0).map_err(|e| PipelineError::Forward(format!("video cat: {e}")))?
+        };
         let info = VideoPromptInfo {
             groups: grid.t,
-            tokens_per_group: (grid.h * grid.w) / tower.config.merge_unit(),
+            tokens_per_group: (grid.h / pool) * (grid.w / pool) / tower.config.merge_unit(),
             timestamps: group_timestamps,
         };
         Ok((feats, info))

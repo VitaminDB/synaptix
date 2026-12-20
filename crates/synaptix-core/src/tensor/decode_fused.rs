@@ -456,7 +456,9 @@ impl Tensor {
         let mut out = alloc(backend, dev, x.dtype().bytes_for_numel(n))?;
         let stream = Stream::default_for(dev)?;
         backend.quant_gemv_grouped(&groups, dtype, k, (&xr.storage, xr.layout.byte_offset()), (&mut out, &out_layout), &stream)?;
-        Ok(Tensor::from_parts(Arc::new(out), out_layout))
+        let y = Tensor::from_parts(Arc::new(out), out_layout);
+        let segs: Vec<(usize, f32)> = weights.iter().map(|w| (w.n(), w.global())).collect();
+        crate::tensor::quant::apply_globals(y, &segs)
     }
 
     /// Нормы голов + RoPE + запись K/V в кэш. `q`/`k`/`v` — (тензор bf16,
@@ -581,6 +583,26 @@ impl Tensor {
     /// блоки групп подряд. `router = Some((w F32[e, K], x BF16[K]))` — логиты
     /// роутера MoE тем же запуском (второй элемент результата, F32[e]).
     pub fn dec_gemv_grouped(
+        groups: &[&QuantWeight],
+        x_packed: &Tensor,
+        x_scales: &Tensor,
+        out_dtype: DType,
+        router: Option<(&Tensor, &Tensor)>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        groups.first().ok_or(SynaptixError::Unsupported("dec_gemv_grouped: пустая группа"))?;
+        if groups.iter().any(|w| w.has_global()) {
+            // Коды без множителя крупнее веса в 1/global раз: F16-выход
+            // переполнился бы — считаем в BF16 и применяем множители.
+            let (y, logits) = Self::dec_gemv_grouped_raw(groups, x_packed, x_scales, DType::BF16, router)?;
+            let segs: Vec<(usize, f32)> = groups.iter().map(|w| (w.n(), w.global())).collect();
+            let y = crate::tensor::quant::apply_globals(y, &segs)?;
+            let y = if out_dtype == DType::BF16 { y } else { y.to_dtype(out_dtype)? };
+            return Ok((y, logits));
+        }
+        Self::dec_gemv_grouped_raw(groups, x_packed, x_scales, out_dtype, router)
+    }
+
+    fn dec_gemv_grouped_raw(
         groups: &[&QuantWeight],
         x_packed: &Tensor,
         x_scales: &Tensor,

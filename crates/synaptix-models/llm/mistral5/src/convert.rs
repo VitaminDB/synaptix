@@ -222,15 +222,7 @@ impl TensorStream for Stream {
 }
 
 fn st_dtype(dt: DType) -> Result<StDtype, String> {
-    Ok(match dt {
-        DType::F32 => StDtype::F32,
-        DType::F16 => StDtype::F16,
-        DType::BF16 => StDtype::BF16,
-        DType::U8 => StDtype::U8,
-        DType::I32 => StDtype::I32,
-        DType::I64 => StDtype::I64,
-        o => return Err(format!("тип {o:?} не поддержан")),
-    })
+    StDtype::from_dtype(dt).ok_or_else(|| format!("тип {dt:?} не поддержан"))
 }
 
 /// Имя в бандле для веса подслоя (`rest` — хвост после `layers.<подслой>.`).
