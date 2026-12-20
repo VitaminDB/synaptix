@@ -66,19 +66,21 @@ const VAE_SCALE: usize = 8;
 /// Перекрытие плиток декода, пикселей (швы смешиваются линейно).
 const TILE_OVERLAP: usize = 128;
 
-/// Пик активаций декодера F32 на пиксель выхода: на полном разрешении живут
-/// по два буфера на 256 и 128 каналов (замер OOM на 3072×2272: 2×7,1 + 2×3,6 ГБ).
+/// Пик активаций декодера F32 на пиксель выхода с запасом: замер OOM на
+/// 3072×2272 — 24,6 ГБ живых буферов (2×7,1 + 2×3,6 ГБ на 256 и 128 каналов
+/// и мелочь), ≈3,5 КБ на пиксель; берём 4 КБ.
 fn decode_bytes(w: usize, h: usize) -> usize {
-    (2 * 256 + 2 * 128) * 4 * w * h + (512 << 20)
+    4096 * w * h + (1 << 30)
 }
 
-/// Плитка декода (сторона, px) — если картинка целиком не влезает в
-/// свободную видеопамять; `None` — декод целиком, как у эталона.
+/// Плитка декода (сторона, px) — если картинка целиком не влезает в 85 %
+/// свободной видеопамяти; `None` — декод целиком, как у эталона.
 fn decode_tile(w: usize, h: usize, free: usize) -> Option<usize> {
-    if decode_bytes(w, h) <= free {
+    let budget = free / 100 * 85;
+    if decode_bytes(w, h) <= budget {
         return None;
     }
-    [2048, 1536, 1024, 768, 512].into_iter().find(|&t| t < w.max(h) && decode_bytes(t, t) <= free).or(Some(512))
+    [2048, 1536, 1024, 768, 512].into_iter().find(|&t| t < w.max(h) && decode_bytes(t, t) <= budget).or(Some(512))
 }
 
 /// Токены латента `[1, gh, gw, 128]` (нормированные) → картинка `[3, 16gh,
@@ -133,8 +135,9 @@ mod tests {
     fn decode_tiles_only_when_memory_is_short() {
         let gb = 1usize << 30;
         assert_eq!(decode_tile(1024, 1024, 20 * gb), None);
-        assert_eq!(decode_tile(3072, 2272, 20 * gb), Some(2048));
-        assert_eq!(decode_tile(3072, 2272, 4 * gb), Some(1024));
+        // замер: 3072×2272 при 23,4 ГБ свободных падал по памяти целиком
+        assert_eq!(decode_tile(3072, 2272, 23 * gb + 400 * (1 << 20)), Some(2048));
+        assert_eq!(decode_tile(3072, 2272, 6 * gb), Some(1024));
         assert_eq!(decode_tile(4320, 3232, 0), Some(512));
     }
 
