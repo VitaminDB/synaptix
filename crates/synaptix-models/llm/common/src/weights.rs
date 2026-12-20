@@ -164,10 +164,73 @@ impl QLinear {
         }
     }
 
+    pub fn forward_prequant_scaled(
+        &self,
+        packed: &Tensor,
+        scales: &Tensor,
+        row_scale: Option<&Tensor>,
+        m: usize,
+        out_dt: DType,
+    ) -> Result<Tensor, ModelError> {
+        match self {
+            QLinear::Quant(w) if matches!(w.dtype(), DType::NVFP4 | DType::MXFP8 | DType::MXFP6) => packed
+                .linear_quant_prequant_scaled(scales, row_scale, w, m, out_dt)
+                .map_err(|e| ModelError::Forward(e.to_string())),
+            _ => Err(ModelError::Forward("forward_prequant_scaled: unsupported weight dtype".into())),
+        }
+    }
+
     pub fn forward_many(x: &Tensor, ls: &[&QLinear]) -> Result<Vec<Tensor>, ModelError> {
         let dt = x.dtype();
         let k = *x.dims().last().unwrap_or(&0);
         let m = if k > 0 { x.numel() / k } else { 0 };
+        let all_w4a16 = ls.len() >= 2
+            && ls.len() <= 3
+            && m >= 1
+            && m <= 16
+            && dt == DType::BF16
+            && ls.iter().all(|l| {
+                l.quant_weight().is_some_and(|w| w.dtype() == DType::NVFP4 && w.is_a16())
+                    && !l.has_lora()
+            });
+        if all_w4a16 {
+            let ws: Vec<&synaptix_core::tensor::quant::QuantWeight> =
+                ls.iter().filter_map(|l| l.quant_weight()).collect();
+            if let Ok(ys) = x.linear_quant_w4a16_grouped(&ws) {
+                let lead = &x.dims()[..x.rank() - 1];
+                let mut out = Vec::with_capacity(ys.len());
+                for y in ys {
+                    let mut shape = lead.to_vec();
+                    shape.push(y.dims()[y.rank() - 1]);
+                    out.push(y.reshape(shape).map_err(|e| ModelError::Forward(e.to_string()))?);
+                }
+                return Ok(out);
+            }
+        }
+        let all_nvfp4_prescale = ls.len() > 1
+            && m > 0
+            && dt == DType::BF16
+            && ls.iter().all(|l| {
+                l.quant_weight().is_some_and(|w| w.dtype() == DType::NVFP4 && w.has_global() && !w.is_a16())
+                    && !l.has_lora()
+            });
+        if all_nvfp4_prescale {
+            if let Ok((p, s, rs)) = x.nvfp4_prescale_quant(2688.0) {
+                let lead = &x.dims()[..x.rank() - 1];
+                let mut out = Vec::with_capacity(ls.len());
+                for l in ls {
+                    match l.forward_prequant_scaled(&p, &s, Some(&rs), m, dt) {
+                        Ok(y) => {
+                            let mut shape = lead.to_vec();
+                            shape.push(y.dims()[y.rank() - 1]);
+                            out.push(y.reshape(shape).map_err(|e| ModelError::Forward(e.to_string()))?);
+                        }
+                        Err(_) => out.push(l.forward(x)?),
+                    }
+                }
+                return Ok(out);
+            }
+        }
         let all_mx = ls.len() > 1
             && m > 4
             && dt == DType::BF16
@@ -281,10 +344,19 @@ impl QLinear {
         if in_dt == DType::F16 {
             return x.linear_quant(w).map_err(|e| ModelError::Forward(e.to_string()));
         }
-        // BF16-активация: квант-ядра умеют читать её и писать выход в
-        // BF16 сами (NVFP4 — везде, MXFP8 — на декоде); cast'ы туда-обратно
-        // стоили по два ядра на проекцию. Где нативного пути нет
-        // (`Unsupported`), остаётся прежний обход через F16.
+        if in_dt == DType::BF16 && w.dtype() == DType::NVFP4 && w.has_global() && !w.is_a16() && x.device().is_cuda() {
+            let k = *x.dims().last().unwrap_or(&0);
+            if k > 0 {
+                let m = x.numel() / k;
+                if let Ok((p, sc, rs)) = x.nvfp4_prescale_quant(2688.0) {
+                    if let Ok(y) = p.linear_quant_prequant_scaled(&sc, Some(&rs), w, m, DType::BF16) {
+                        let mut dims = x.dims().to_vec();
+                        *dims.last_mut().unwrap() = w.n();
+                        return y.reshape(dims).map_err(|e| ModelError::Forward(e.to_string()));
+                    }
+                }
+            }
+        }
         if (in_dt == DType::BF16 && bf16_native_on()) || in_dt == DType::F32 {
             match x.linear_quant(w) {
                 Ok(y) => return Ok(y),

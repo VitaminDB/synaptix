@@ -24,6 +24,8 @@ pub struct LlmDecodeKernels {
     geglu_plain_f16: CudaFunction,
     geglu_plain_bf16: CudaFunction,
     router_logits: CudaFunction,
+    logit_scale_softcap_bf16: CudaFunction,
+    logit_scale_softcap_f16: CudaFunction,
 }
 
 static CACHE: OnceLock<Mutex<Vec<(usize, Arc<LlmDecodeKernels>)>>> = OnceLock::new();
@@ -59,6 +61,8 @@ impl LlmDecodeKernels {
             geglu_plain_f16: load_fn(&module, "dec_geglu_f16")?,
             geglu_plain_bf16: load_fn(&module, "dec_geglu_bf16")?,
             router_logits: load_fn(&module, "dec_router_logits_bf16")?,
+            logit_scale_softcap_bf16: load_fn(&module, "dec_logit_scale_softcap_bf16")?,
+            logit_scale_softcap_f16: load_fn(&module, "dec_logit_scale_softcap_f16")?,
             _module: module,
         });
         cache.lock().push((key, new.clone()));
@@ -86,10 +90,10 @@ pub struct Nvfp4Out {
     pub w: u64,
     pub packed: u64,
     pub scales: u64,
-
     pub bf16: u64,
-
     pub mx: bool,
+    pub prescale_target: f32,
+    pub row_scale: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,6 +143,8 @@ pub fn attn_tail(
         .arg(&a.scales)
         .arg(&a.bf16)
         .arg(&a_mx)
+        .arg(&a.prescale_target)
+        .arg(&a.row_scale)
         .arg(&b.w)
         .arg(&b.packed)
         .arg(&b.scales)
@@ -311,6 +317,7 @@ pub fn attn_prep(
     hd: u32,
     q_stride: u32,
     eps: f32,
+    kv_fmt: u8,
 ) -> Result<()> {
     if hd == 0 || hd > 1024 || hd % 32 != 0 {
         return Err(SynaptixError::Cuda(format!("attn_prep: hd={hd} (кратно 32, ≤1024)")));
@@ -322,8 +329,8 @@ pub fn attn_prep(
     } else {
         rotary_dim as i32
     };
-    let (ms, nhi, nkvi, hdi, qsi) =
-        (max_seq as i32, nh as i32, nkv as i32, hd as i32, q_stride as i32);
+    let (ms, nhi, nkvi, hdi, qsi, kvfi) =
+        (max_seq as i32, nh as i32, nkv as i32, hd as i32, q_stride as i32, kv_fmt as i32);
     let cfg = LaunchConfig {
         grid_dim: (nh + 2 * nkv, 1, 1),
         block_dim: (hd, 1, 1),
@@ -351,7 +358,8 @@ pub fn attn_prep(
         .arg(&nkvi)
         .arg(&hdi)
         .arg(&qsi)
-        .arg(&eps);
+        .arg(&eps)
+        .arg(&kvfi);
     unsafe { bld.launch(cfg) }.map_err(|e| launch_err("dec_attn_prep", e)).map(|_| ())
 }
 
@@ -413,4 +421,28 @@ pub fn router_logits(k: &LlmDecodeKernels, stream: &Arc<CudaStream>, bf16: bool,
     let mut bld = stream.launch_builder(if bf16 { &k.router_logits } else { &k.router_logits_f16 });
     bld.arg(&w).arg(&x).arg(&out).arg(&ei).arg(&hi);
     unsafe { bld.launch(cfg) }.map_err(|e| launch_err("dec_router_logits", e)).map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn logit_scale_softcap(
+    k: &LlmDecodeKernels,
+    stream: &Arc<CudaStream>,
+    bf16: bool,
+    x: u64,
+    y: u64,
+    n: usize,
+    scale: f32,
+    cap: f32,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let block = 256u32;
+    let grid = (n as u64).div_ceil(block as u64) as u32;
+    let ni = n as i64;
+    let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
+    let f = if bf16 { &k.logit_scale_softcap_bf16 } else { &k.logit_scale_softcap_f16 };
+    let mut bld = stream.launch_builder(f);
+    bld.arg(&x).arg(&y).arg(&ni).arg(&scale).arg(&cap);
+    unsafe { bld.launch(cfg) }.map_err(|e| launch_err("dec_logit_scale_softcap", e)).map(|_| ())
 }

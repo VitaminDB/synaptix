@@ -32,10 +32,9 @@ pub struct Nvfp4QuantKernels {
     quantize_f16_to_nvfp4: CudaFunction,
     quantize_f16_to_nvfp4_fast: CudaFunction,
     silu_mul_quantize_nvfp4_fast: CudaFunction,
+    silu_mul_quantize_nvfp4_rowscale: CudaFunction,
     nvfp4_dequant_f16: CudaFunction,
-    quantize_prescaled_fast: CudaFunction,
-    prescale_absmax: CudaFunction,
-    prescale_finalize: CudaFunction,
+    quantize_nvfp4_rowscale: CudaFunction,
 }
 
 static CACHE: OnceLock<Mutex<Vec<(usize, Arc<Nvfp4QuantKernels>)>>> = OnceLock::new();
@@ -76,10 +75,9 @@ impl Nvfp4QuantKernels {
             quantize_f16_to_nvfp4: load_fn(&module, "quantize_f16_to_nvfp4")?,
             quantize_f16_to_nvfp4_fast: load_fn(&module, "quantize_f16_to_nvfp4_fast")?,
             silu_mul_quantize_nvfp4_fast: load_fn(&module, "silu_mul_quantize_nvfp4_fast")?,
+            silu_mul_quantize_nvfp4_rowscale: load_fn(&module, "silu_mul_quantize_nvfp4_rowscale")?,
             nvfp4_dequant_f16: load_fn(&module, "nvfp4_dequant_f16")?,
-            quantize_prescaled_fast: load_fn(&module, "quantize_prescaled_to_nvfp4_fast")?,
-            prescale_absmax: load_fn(&module, "prescale_absmax")?,
-            prescale_finalize: load_fn(&module, "prescale_finalize")?,
+            quantize_nvfp4_rowscale: load_fn(&module, "quantize_nvfp4_rowscale")?,
             _module: module,
         });
         cache.lock().push((key, new.clone()));
@@ -102,7 +100,6 @@ pub fn nvfp4_prescale_quant(
     x: &CudaView<'_, f16>,
     packed: &mut CudaSlice<u8>,
     scales_e4m3: &mut CudaSlice<u8>,
-    inv_out: &mut CudaSlice<u8>,
     scale_out: &mut CudaSlice<u8>,
     outer_dim: u32,
     inner_dim: u32,
@@ -111,25 +108,83 @@ pub fn nvfp4_prescale_quant(
     if inner_dim % 16 != 0 {
         return Err(SynaptixError::Unsupported("nvfp4_prescale_quant: K%16"));
     }
-    let n = (outer_dim as u64) * (inner_dim as u64);
-    let mut amax: CudaSlice<u32> = stream.alloc_zeros(1).map_err(|e| SynaptixError::Cuda(format!("prescale amax: {e:?}")))?;
-    let blocks = (n.div_ceil(256 * 8)).clamp(1, 4096) as u32;
-    let cfg = LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-    let mut b = stream.launch_builder(&kernels.prescale_absmax);
-    b.arg(x).arg(&n).arg(&mut amax);
-    unsafe { b.launch(cfg) }.map_err(|e| SynaptixError::Cuda(format!("launch prescale_absmax: {e:?}")))?;
-    let inv_target = 1.0f32 / target;
-    let one = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 };
-    let mut b = stream.launch_builder(&kernels.prescale_finalize);
-    b.arg(&amax).arg(&inv_target).arg(&mut *inv_out).arg(&mut *scale_out);
-    unsafe { b.launch(one) }.map_err(|e| SynaptixError::Cuda(format!("launch prescale_finalize: {e:?}")))?;
+    if outer_dim == 0 {
+        return Ok(());
+    }
     let sf_inner_dim = inner_dim.div_ceil(64) * 4;
-    let outer_cov = outer_dim.div_ceil(128) * 128;
-    let total = (outer_cov as u64) * ((inner_dim / 16) as u64);
-    let cfg = LaunchConfig { grid_dim: (total.div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-    let mut b = stream.launch_builder(&kernels.quantize_prescaled_fast);
-    b.arg(x).arg(&mut *packed).arg(&mut *scales_e4m3).arg(&outer_dim).arg(&inner_dim).arg(&sf_inner_dim).arg(&outer_cov).arg(&*inv_out);
-    unsafe { b.launch(cfg) }.map_err(|e| SynaptixError::Cuda(format!("launch quantize_prescaled: {e:?}")))?;
+    let (grid_x, block_x) = if outer_dim == 1 {
+        (1, 1024)
+    } else {
+        (outer_dim.div_ceil(128) * 128, 256)
+    };
+    let cfg = LaunchConfig {
+        grid_dim: (grid_x, 1, 1),
+        block_dim: (block_x, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = stream.launch_builder(&kernels.quantize_nvfp4_rowscale);
+    b.arg(x)
+        .arg(&mut *packed)
+        .arg(&mut *scales_e4m3)
+        .arg(&mut *scale_out)
+        .arg(&outer_dim)
+        .arg(&inner_dim)
+        .arg(&sf_inner_dim)
+        .arg(&target);
+    unsafe { b.launch(cfg) }
+        .map_err(|e| SynaptixError::Cuda(format!("launch quantize_nvfp4_rowscale: {e:?}")))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn silu_mul_quantize_nvfp4_rowscale_u8(
+    kernels: &Nvfp4QuantKernels,
+    stream: &Arc<CudaStream>,
+    x: &CudaSlice<u8>,
+    x_off_bytes: usize,
+    packed: &mut CudaSlice<u8>,
+    scales_e4m3: &mut CudaSlice<u8>,
+    scale_out: &mut CudaSlice<u8>,
+    outer_dim: u32,
+    inner_dim: u32,
+    target: f32,
+    act: u32,
+) -> Result<()> {
+    if inner_dim % 16 != 0 {
+        return Err(SynaptixError::Unsupported("silu_mul_quantize_nvfp4_rowscale: K%16"));
+    }
+    if outer_dim == 0 {
+        return Ok(());
+    }
+    let n = (outer_dim as usize) * (inner_dim as usize) * 2;
+    let x_v = unsafe {
+        x.slice(x_off_bytes..x_off_bytes + n * 2)
+            .transmute::<f16>(n)
+            .ok_or_else(|| SynaptixError::Cuda("silu_mul_quantize_nvfp4_rowscale: transmute x".into()))?
+    };
+    let sf_inner_dim = inner_dim.div_ceil(64) * 4;
+    let (grid_x, block_x) = if outer_dim == 1 {
+        (1, 1024)
+    } else {
+        (outer_dim.div_ceil(128) * 128, 256)
+    };
+    let cfg = LaunchConfig {
+        grid_dim: (grid_x, 1, 1),
+        block_dim: (block_x, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = stream.launch_builder(&kernels.silu_mul_quantize_nvfp4_rowscale);
+    b.arg(&x_v)
+        .arg(&mut *packed)
+        .arg(&mut *scales_e4m3)
+        .arg(&mut *scale_out)
+        .arg(&outer_dim)
+        .arg(&inner_dim)
+        .arg(&sf_inner_dim)
+        .arg(&target)
+        .arg(&act);
+    unsafe { b.launch(cfg) }
+        .map_err(|e| SynaptixError::Cuda(format!("launch silu_mul_quantize_nvfp4_rowscale: {e:?}")))?;
     Ok(())
 }
 

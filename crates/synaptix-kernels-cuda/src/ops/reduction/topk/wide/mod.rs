@@ -10,7 +10,7 @@ use crate::runtime::compile::{compile_module, load_fn};
 
 const BLOCK: u32 = 1024;
 const MB_BLOCK: u32 = 256;
-const MAX_SMALL_ROWS: usize = 8;
+const MAX_SMALL_ROWS: usize = 16;
 const BINS12: usize = 4096;
 const CAND_CAP: usize = 16384;
 const MAX_GRID: usize = 128;

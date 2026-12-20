@@ -436,14 +436,11 @@ pub(crate) fn run_linear_quant(x: &Tensor, w: &QuantWeight) -> Result<Tensor> {
     run_linear_quant_bias(x, w, None)
 }
 
-/// [`run_linear_quant`] с `bias` в эпилоге ядра (если backend умеет; иначе — отдельным сложением).
-///
-/// Вес с общим множителем (ModelOpt NVFP4): умножение без смещения,
-/// множитель, затем смещение. F16-вход считается через BF16: коды без
-/// множителя крупнее настоящего веса в `1/global` раз, и F16-выход ядра
-/// переполнился бы.
 pub(crate) fn run_linear_quant_bias(x: &Tensor, w: &QuantWeight, bias: Option<&Tensor>) -> Result<Tensor> {
-    if !w.has_global() {
+    let fused_global = w.dtype() == DType::NVFP4
+        && x.device().is_cuda()
+        && registry::backend_for(x.device()).is_ok_and(|b| b.quant_native(DType::NVFP4, x.device()));
+    if !w.has_global() || fused_global {
         return linear_quant_raw(x, w, bias);
     }
     let in_dt = x.dtype();
@@ -1379,9 +1376,6 @@ impl Tensor {
         ))
     }
 
-    /// Предмасштаб + NVFP4-квант активации (QuantLinear): `(packed, scales,
-    /// scale)`, `scale` — `[1]` dtype входа: `y = prequant_gemm · scale`.
-    /// Бит-в-бит с abs → max → affine → recip → broadcast_mul → квант.
     pub fn nvfp4_prescale_quant(&self, target: f32) -> Result<(Tensor, Tensor, Tensor)> {
         let dt = self.dtype();
         let k = *self.dims().last().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: scalar"))?;
@@ -1395,13 +1389,13 @@ impl Tensor {
         let backend = registry::backend_for(self.device())?;
         let mut packed_st = backend.alloc_uninit(packed_bytes, self.device())?;
         let mut scales_st = backend.alloc_uninit(scales_bytes, self.device())?;
-        let mut scale_st = backend.alloc_uninit(2, self.device())?;
+        let mut scale_st = backend.alloc_uninit(m.max(1) * 4, self.device())?;
         let stream = Stream::default_for(self.device())?;
         backend.nvfp4_prescale_quant((&x.storage, &x.layout), &mut packed_st, &mut scales_st, &mut scale_st, m, k, target, &stream)?;
         Ok((
             Tensor::from_parts(Arc::new(packed_st), Layout::contiguous(Shape::new(vec![packed_bytes]), DType::U8)),
             Tensor::from_parts(Arc::new(scales_st), Layout::contiguous(Shape::new(vec![scales_bytes]), DType::U8)),
-            Tensor::from_parts(Arc::new(scale_st), Layout::contiguous(Shape::new(vec![1]), dt)),
+            Tensor::from_parts(Arc::new(scale_st), Layout::contiguous(Shape::new(vec![m]), DType::F32)),
         ))
     }
 
@@ -1852,10 +1846,6 @@ impl Tensor {
         ))
     }
 
-    /// GEMM/GEMV из УЖЕ квантованной активации (`self` = packed от
-    /// [`Self::nvfp4_quantize_act`] | [`Self::mxfp8_quantize_act`] — формат по
-    /// `w.dtype()`). `m` — число строк (decode = 1). Возвращает
-    /// `[m, w.n()]` F16. `Unsupported` если backend не поддержал prequant-путь.
     pub fn linear_quant_prequant(
         &self,
         scales: &Tensor,
@@ -1863,26 +1853,51 @@ impl Tensor {
         m: usize,
         out_dt: DType,
     ) -> Result<Tensor> {
+        self.linear_quant_prequant_scaled(scales, None, w, m, out_dt)
+    }
+
+    pub fn linear_quant_prequant_scaled(
+        &self,
+        scales: &Tensor,
+        row_scale: Option<&Tensor>,
+        w: &QuantWeight,
+        m: usize,
+        out_dt: DType,
+    ) -> Result<Tensor> {
         if !matches!(out_dt, DType::F16 | DType::BF16) {
             return Err(SynaptixError::Unsupported("linear_quant_prequant: out_dt не F16/BF16"));
         }
+        let backend = registry::backend_for(self.device())?;
+        let fused = w.dtype() == DType::NVFP4
+            && self.device().is_cuda()
+            && backend.quant_native(DType::NVFP4, self.device());
+        if fused {
+            return self.linear_quant_prequant_raw(scales, row_scale, w, m, out_dt);
+        }
         if w.has_global() {
-            // Выход кодов без множителя в F16 переполнился бы — считаем в BF16.
-            let y = self.linear_quant_prequant_raw(scales, w, m, DType::BF16)?.mul_scalar(w.global())?;
+            let y = self.linear_quant_prequant_raw(scales, row_scale, w, m, DType::BF16)?.mul_scalar(w.global())?;
             return if out_dt == DType::BF16 { Ok(y) } else { y.to_dtype(out_dt) };
         }
-        self.linear_quant_prequant_raw(scales, w, m, out_dt)
+        self.linear_quant_prequant_raw(scales, row_scale, w, m, out_dt)
     }
 
-    fn linear_quant_prequant_raw(&self, scales: &Tensor, w: &QuantWeight, m: usize, out_dt: DType) -> Result<Tensor> {
+    fn linear_quant_prequant_raw(
+        &self,
+        scales: &Tensor,
+        row_scale: Option<&Tensor>,
+        w: &QuantWeight,
+        m: usize,
+        out_dt: DType,
+    ) -> Result<Tensor> {
         let backend = registry::backend_for(self.device())?;
         let out_layout = Layout::contiguous(Shape::new(vec![m, w.n()]), out_dt);
         let out_bytes = out_dt.bytes_for_numel(out_layout.numel());
         let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
         let stream = Stream::default_for(self.device())?;
-        backend.linear_quant_prequant(
+        backend.linear_quant_prequant_scaled(
             &self.storage,
             &scales.storage,
+            row_scale.map(|t| &*t.storage),
             w,
             (&mut storage, &out_layout),
             m,
@@ -3936,6 +3951,69 @@ impl Tensor {
         )
     }
 
+    pub fn flash_attention_nvfp4kv(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        k_scale: &Tensor,
+        v_scale: &Tensor,
+        scale: f32,
+        causal: bool,
+    ) -> Result<Self> {
+        if self.rank() != 4 {
+            return Err(SynaptixError::Unsupported("flash_attention_nvfp4kv: q rank != 4"));
+        }
+        let dims = self.dims();
+        let (b, nh, t_q, d) = (dims[0], dims[1], dims[2], dims[3]);
+        let q = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(vec![b, nh, t_q, d]), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.flash_attention_nvfp4kv(
+            (&q.storage, &q.layout),
+            (&k.storage, &k.layout),
+            (&v.storage, &v.layout),
+            (&k_scale.storage, &k_scale.layout),
+            (&v_scale.storage, &v_scale.layout),
+            (&mut storage, &out_layout),
+            scale,
+            causal,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
+    pub fn kv_append_quant_nvfp4_inplace(
+        &mut self,
+        scale: &mut Tensor,
+        src: &Tensor,
+        seq_pos: usize,
+    ) -> Result<()> {
+        if self.device() != src.device() || self.device() != scale.device() {
+            return Err(SynaptixError::device_mismatch(self.device(), src.device()));
+        }
+        let src_c = if src.is_contiguous() { src.clone() } else { src.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let dst_layout = self.layout.clone();
+        let scale_layout = scale.layout.clone();
+        let dst_storage = Arc::get_mut(&mut self.storage).ok_or_else(|| {
+            SynaptixError::Other("kv_append_quant_nvfp4_inplace: NVFP4-буфер aliased".into())
+        })?;
+        let scale_storage = Arc::get_mut(&mut scale.storage).ok_or_else(|| {
+            SynaptixError::Other("kv_append_quant_nvfp4_inplace: scale-буфер aliased".into())
+        })?;
+        backend.kv_append_quant_nvfp4(
+            (dst_storage, &dst_layout),
+            (scale_storage, &scale_layout),
+            (&src_c.storage, &src_c.layout),
+            seq_pos,
+            &stream,
+        )
+    }
+
     /// Device-resident-position Split RoPE (CUDA-graph decode). `self`
     /// `[b,h,t,head_dim]`; `cos`/`sin` — dtype `self`, дублированный layout
     /// `[max_seq, rotary_dim]` (см. [`Backend::rope_apply_dev`]); `start_pos` —
@@ -4169,6 +4247,74 @@ impl Tensor {
         let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
         let stream = Stream::default_for(self.device())?;
         backend.flash_attention_mxfp8kv_dev(
+            (&q.storage, &q.layout),
+            (&k.storage, &k.layout),
+            (&v.storage, &v.layout),
+            (&k_scale.storage, &k_scale.layout),
+            (&v_scale.storage, &v_scale.layout),
+            (&t_cache.storage, &t_cache.layout),
+            (&mut storage, &out_layout),
+            scale,
+            causal,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
+    pub fn kv_append_quant_nvfp4_dev(
+        &mut self,
+        scale: &mut Tensor,
+        src: &Tensor,
+        seq_pos: &Tensor,
+    ) -> Result<()> {
+        if self.device() != src.device() || self.device() != scale.device() {
+            return Err(SynaptixError::device_mismatch(self.device(), src.device()));
+        }
+        let src_c = if src.is_contiguous() { src.clone() } else { src.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let dst_layout = self.layout.clone();
+        let scale_layout = scale.layout.clone();
+        let sp_storage = &seq_pos.storage;
+        let sp_layout = &seq_pos.layout;
+        let dst_storage = Arc::get_mut(&mut self.storage).ok_or_else(|| {
+            SynaptixError::Other("kv_append_quant_nvfp4_dev: NVFP4-буфер aliased".into())
+        })?;
+        let scale_storage = Arc::get_mut(&mut scale.storage).ok_or_else(|| {
+            SynaptixError::Other("kv_append_quant_nvfp4_dev: scale-буфер aliased".into())
+        })?;
+        backend.kv_append_quant_nvfp4_dev(
+            (dst_storage, &dst_layout),
+            (scale_storage, &scale_layout),
+            (&src_c.storage, &src_c.layout),
+            (sp_storage, sp_layout),
+            &stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_nvfp4kv_dev(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        k_scale: &Tensor,
+        v_scale: &Tensor,
+        t_cache: &Tensor,
+        scale: f32,
+        causal: bool,
+    ) -> Result<Self> {
+        if self.rank() != 4 {
+            return Err(SynaptixError::Unsupported("flash_attention_nvfp4kv_dev: q rank != 4"));
+        }
+        let dims = self.dims();
+        let (b, nh, t_q, d) = (dims[0], dims[1], dims[2], dims[3]);
+        let q = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(vec![b, nh, t_q, d]), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.flash_attention_nvfp4kv_dev(
             (&q.storage, &q.layout),
             (&k.storage, &k.layout),
             (&v.storage, &v.layout),
@@ -4710,5 +4856,103 @@ impl Tensor {
             &stream,
         )?;
         Ok(Tensor::from_parts(Arc::new(out_storage), out_layout))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_block_conv(
+        &self,
+        delta: &Tensor,
+        base: &Tensor,
+        side: usize,
+        taps: usize,
+        groups: usize,
+        group: usize,
+    ) -> Result<Self> {
+        let dev = self.device();
+        if delta.device() != dev || base.device() != dev {
+            return Err(SynaptixError::device_mismatch(dev, delta.device()));
+        }
+        let dt = self.dtype();
+        if delta.dtype() != dt || base.dtype() != dt {
+            return Err(SynaptixError::Unsupported("dflash_block_conv: dtype mismatch"));
+        }
+        let dims = self.dims();
+        if dims.len() != 2 {
+            return Err(SynaptixError::Unsupported("dflash_block_conv: x rank != 2"));
+        }
+        let (bs, h) = (dims[0], dims[1]);
+        if groups * group != h {
+            return Err(SynaptixError::Unsupported("dflash_block_conv: groups * group != h"));
+        }
+        let x_c = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let d_c = if delta.is_contiguous() { delta.clone() } else { delta.contiguous()? };
+        let b_c = if base.is_contiguous() { base.clone() } else { base.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(vec![bs, h]), dt);
+        let out_bytes = dt.bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(dev)?;
+        let stream = Stream::default_for(dev)?;
+        let mut out_storage = backend.alloc_uninit(out_bytes, dev)?;
+        backend.dflash_block_conv(
+            (&x_c.storage, &x_c.layout),
+            (&d_c.storage, &d_c.layout),
+            (&b_c.storage, &b_c.layout),
+            (&mut out_storage, &out_layout),
+            bs,
+            h,
+            taps,
+            groups,
+            group,
+            side,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(out_storage), out_layout))
+    }
+
+    pub fn linear_quant_w4a16_grouped(&self, weights: &[&QuantWeight]) -> Result<Vec<Self>> {
+        if weights.is_empty() || weights.len() > 3 {
+            return Err(SynaptixError::Unsupported(
+                "linear_quant_w4a16_grouped: 1..=3 weights",
+            ));
+        }
+        let dev = self.device();
+        let dt = self.dtype();
+        let dims = self.dims();
+        if dims.is_empty() {
+            return Err(SynaptixError::Unsupported("linear_quant_w4a16_grouped: scalar x"));
+        }
+        let k = *dims.last().unwrap();
+        let m = self.numel() / k.max(1);
+        if m == 0 || m > 16 {
+            return Err(SynaptixError::Unsupported("linear_quant_w4a16_grouped: m not in 1..=16"));
+        }
+        let x_c = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let backend = registry::backend_for(dev)?;
+        let stream = Stream::default_for(dev)?;
+        let mut storages = Vec::with_capacity(weights.len());
+        let mut layouts = Vec::with_capacity(weights.len());
+        for w in weights {
+            if w.k() != k || w.dtype() != DType::NVFP4 || !w.is_a16() {
+                return Err(SynaptixError::Unsupported("linear_quant_w4a16_grouped: incompatible weight"));
+            }
+            let lo = Layout::contiguous(Shape::new(vec![m, w.n()]), dt);
+            let st = backend.alloc_uninit(dt.bytes_for_numel(lo.numel()), dev)?;
+            storages.push(st);
+            layouts.push(lo);
+        }
+        {
+            let mut out_refs: Vec<(&mut Storage, &Layout)> =
+                storages.iter_mut().zip(layouts.iter()).collect();
+            backend.linear_quant_w4a16_grouped(
+                (&x_c.storage, &x_c.layout),
+                weights,
+                &mut out_refs,
+                &stream,
+            )?;
+        }
+        Ok(storages
+            .into_iter()
+            .zip(layouts)
+            .map(|(st, lo)| Tensor::from_parts(Arc::new(st), lo))
+            .collect())
     }
 }

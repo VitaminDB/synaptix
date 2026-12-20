@@ -797,4 +797,156 @@ impl CudaBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flash_attention_nvfp4kv_impl(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        k_scale: (&Storage, &Layout),
+        v_scale: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        causal: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (q_st, q_lo) = q;
+        let (k_st, k_lo) = k;
+        let (v_st, v_lo) = v;
+        let (ks_st, ks_lo) = k_scale;
+        let (vs_st, vs_lo) = v_scale;
+        let (out_st, _out_lo) = out;
+        let q_dtype = q_lo.dtype();
+        if !matches!(q_dtype, DType::BF16 | DType::F16) {
+            return Err(SynaptixError::Unsupported("cuda flash nvfp4: q must be BF16/F16"));
+        }
+        if k_lo.dtype() != DType::U8 || v_lo.dtype() != DType::U8 || ks_lo.dtype() != DType::U8 || vs_lo.dtype() != DType::U8 {
+            return Err(SynaptixError::Unsupported("cuda flash nvfp4: k/v/scales must be U8"));
+        }
+        if q_lo.dims().len() != 4 || k_lo.dims().len() != 4 || v_lo.dims() != k_lo.dims() {
+            return Err(SynaptixError::Unsupported("cuda flash nvfp4: rank-4"));
+        }
+        let (b, nh, t_q, d) = (q_lo.dims()[0], q_lo.dims()[1], q_lo.dims()[2], q_lo.dims()[3]);
+        let (nkv, t_kv, half_d) = (k_lo.dims()[1], k_lo.dims()[2], k_lo.dims()[3]);
+        if d != 128 || half_d != 64 || k_lo.dims()[0] != b || nkv == 0 || nh % nkv != 0 {
+            return Err(SynaptixError::Unsupported("cuda flash nvfp4: hd=128 and GQA"));
+        }
+        if !q_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        let nb = d / 16;
+        let derive_tstride = |lo: &Layout| -> Option<u32> {
+            let s = lo.strides().as_slice();
+            let dd = lo.dims();
+            let hd_i = dd[3] as isize;
+            let nkv_i = dd[1] as isize;
+            if hd_i > 0
+                && s[3] == 1
+                && s[2] == hd_i
+                && s[1] > 0
+                && s[1] % hd_i == 0
+                && s[0] == nkv_i * s[1]
+            {
+                Some((s[1] / hd_i) as u32)
+            } else {
+                None
+            }
+        };
+        let t_stride = derive_tstride(k_lo).ok_or(SynaptixError::NonContiguous)?;
+        if derive_tstride(v_lo) != Some(t_stride) {
+            return Err(SynaptixError::Unsupported("cuda flash nvfp4: k/v t_stride mismatch"));
+        }
+        let scale_tstride_ok = |lo: &Layout| -> bool {
+            let s = lo.strides().as_slice();
+            let dd = lo.dims();
+            dd.len() == 4
+                && dd[3] == nb
+                && s[3] == 1
+                && s[2] == nb as isize
+                && s[1] == (t_stride as isize) * (nb as isize)
+                && s[0] == (dd[1] as isize) * s[1]
+        };
+        if !scale_tstride_ok(ks_lo) || !scale_tstride_ok(vs_lo) {
+            return Err(SynaptixError::Unsupported("cuda flash nvfp4: scale layout/t_stride"));
+        }
+        let (ctx, stream) = ctx_stream_of(q_st, "flash_nvfp4kv")?;
+        if t_q == 1 && b == 1 && causal && t_kv > 256 && nh / nkv == 16 {
+            let kk = crate::ops::attention::decode::gqa::FlashDecodeGqaKernels::for_context(&ctx)?;
+            if kk.supports(d as u32, 16, 2) {
+                let splits = (t_kv.div_ceil(2048)).clamp(8, 32);
+                let s_part = synaptix_core::tensor::decode_fused::dec_flash_gqa_partials(16, splits);
+                let dev = q_st.device();
+                let mut tc = self.alloc_uninit(4, dev)?;
+                let tc_bytes = (t_kv as u32).to_ne_bytes();
+                if let Some(cb) = tc.as_cuda_mut() {
+                    stream.memcpy_htod(&tc_bytes, cb.slice_mut())
+                        .map_err(|e| SynaptixError::Cuda(format!("flash_nvfp4kv tkv htod: {e:?}")))?;
+                }
+                let pm = self.alloc_uninit(nh * s_part * 4, dev)?;
+                let pl = self.alloc_uninit(nh * s_part * 4, dev)?;
+                let pa = self.alloc_uninit(nh * s_part * d * 4, dev)?;
+                return crate::ops::attention::decode::gqa::flash_decode_gqa(
+                    &kk,
+                    &stream,
+                    q_dtype == DType::F16,
+                    dptr(q_st, q_lo.byte_offset(), "flash_nvfp4kv: q")?,
+                    dptr(k_st, k_lo.byte_offset(), "flash_nvfp4kv: k")?,
+                    dptr(v_st, v_lo.byte_offset(), "flash_nvfp4kv: v")?,
+                    dptr(ks_st, ks_lo.byte_offset(), "flash_nvfp4kv: ks")?,
+                    dptr(vs_st, vs_lo.byte_offset(), "flash_nvfp4kv: vs")?,
+                    2,
+                    dptr(&tc, 0, "flash_nvfp4kv: tc")?,
+                    scale,
+                    0,
+                    t_stride,
+                    nh as u32,
+                    nkv as u32,
+                    d as u32,
+                    splits as u32,
+                    dptr(&pm, 0, "flash_nvfp4kv: pm")?,
+                    dptr(&pl, 0, "flash_nvfp4kv: pl")?,
+                    dptr(&pa, 0, "flash_nvfp4kv: pa")?,
+                    0,
+                    0,
+                    dptr(out_st, 0, "flash_nvfp4kv: out")?,
+                    0,
+                    0,
+                );
+            }
+        }
+        let q_buf = q_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: q non-cuda"))?;
+        let k_buf = k_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: k non-cuda"))?;
+        let v_buf = v_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: v non-cuda"))?;
+        let ks_buf = ks_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: ks non-cuda"))?;
+        let vs_buf = vs_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: vs non-cuda"))?;
+        let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: out non-cuda"))?;
+        let kernels = crate::ops::attention::prefill::nvfp4::splitq::FlashNvfp4SplitqKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::nvfp4::splitq::flash_nvfp4_splitq_u8(
+            &kernels,
+            &stream,
+            q_buf.slice(),
+            q_lo.byte_offset(),
+            k_buf.slice(),
+            k_lo.byte_offset(),
+            v_buf.slice(),
+            v_lo.byte_offset(),
+            ks_buf.slice(),
+            ks_lo.byte_offset(),
+            vs_buf.slice(),
+            vs_lo.byte_offset(),
+            out_buf.slice_mut(),
+            0,
+            b as u32,
+            nh as u32,
+            nkv as u32,
+            t_q as u32,
+            t_kv as u32,
+            d as u32,
+            scale,
+            causal,
+            t_stride,
+            q_dtype,
+        )
+    }
+
 }

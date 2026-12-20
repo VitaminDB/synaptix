@@ -9,15 +9,16 @@ use synaptix_core::tensor::quant::QuantWeight;
 use synaptix_core::tensor::storage::{CudaBuf, Storage};
 
 use crate::ops::gemm::nvfp4::gemm::{
-    gemm_nvfp4_full_cfg_view, GemmNvfp4FullKernels, Nvfp4FullCfg,
+    gemm_nvfp4_full_cfg_view_scaled, GemmNvfp4FullKernels, Nvfp4FullCfg,
 };
 use crate::ops::gemm::nvfp4::gemm::{
-    nvfp4_mma_gemm_shuf_2d_f16_view, nvfp4_mma_gemm_shuf_2dr_f16_view,
-    nvfp4_mma_gemm_shuf_f16_view, nvfp4_mma_gemm_shuf_n8_f16_view, Gemm2drConfig,
-    Nvfp4MmaGemmShufKernels,
+    nvfp4_mma_gemm_shuf_2d_f16_view_scaled, nvfp4_mma_gemm_shuf_2dr_f16_view_scaled,
+    nvfp4_mma_gemm_shuf_f16_view_scaled, nvfp4_mma_gemm_shuf_n16_f16_view_scaled,
+    nvfp4_mma_gemm_shuf_n8_f16_view_scaled, Gemm2drConfig, Nvfp4MmaGemmShufKernels,
 };
 use crate::ops::gemm::nvfp4::gemv::{
-    nvfp4_mma_gemv_shuf_f16_view, nvfp4_w_repack, Nvfp4MmaGemvShufKernels,
+    nvfp4_mma_gemv_shuf_f16_view_scaled, nvfp4_mma_gemv_shuf_rows_f16_view_scaled,
+    nvfp4_w_repack, Nvfp4MmaGemvShufKernels,
 };
 use crate::ops::quant::mxfp8::{
     nvfp4_scale_buffer_size, quantize_f16_to_nvfp4_view, Nvfp4QuantKernels,
@@ -30,6 +31,7 @@ pub enum Nvfp4Plan {
     Reg,
     Coop,
     N8,
+    N16,
     Broadcast,
     Full(Nvfp4FullCfg),
 }
@@ -41,6 +43,7 @@ impl Nvfp4Plan {
             Nvfp4Plan::Reg => "2dr",
             Nvfp4Plan::Coop => "2d_coop",
             Nvfp4Plan::N8 => "n8",
+            Nvfp4Plan::N16 => "n16",
             Nvfp4Plan::Broadcast => "4a_broadcast",
             Nvfp4Plan::Full(cfg) => cfg.fname(),
         }
@@ -163,6 +166,12 @@ pub fn pick_nvfp4(m: u32, n: u32, k: u32) -> Nvfp4Plan {
     if m == 1 {
         return Nvfp4Plan::Gemv;
     }
+    if m <= 8 && n % 64 == 0 {
+        return Nvfp4Plan::N8;
+    }
+    if m <= 16 && n % 64 == 0 {
+        return Nvfp4Plan::N16;
+    }
 
     if m >= 32 && k % 128 == 0 {
         if let Some(cfg) = pick_nvfp4_full(m, n, k) {
@@ -198,8 +207,8 @@ pub fn nvfp4_linear_f16(
     w: &QuantWeight,
     m: u32,
     out_bf16: bool,
-
     prequant: Option<(&CudaSlice<u8>, &CudaSlice<u8>)>,
+    row_scale: Option<&CudaSlice<u8>>,
 ) -> Result<Nvfp4Plan> {
     if w.dtype() != DType::NVFP4 {
         return Err(SynaptixError::Unsupported(
@@ -217,12 +226,22 @@ pub fn nvfp4_linear_f16(
         return Ok(pick_nvfp4(m.max(1), n, k));
     }
 
+    let global_scale = w.global();
+    let rs_ptr: u64 = match row_scale {
+        Some(rs) => {
+            use cudarc::driver::DevicePtr;
+            let (p, _g) = rs.device_ptr(stream);
+            p
+        }
+        None => 0,
+    };
+
     let rows_gemv = prequant.is_none()
         && m > 1
         && m <= small_m_rows()
         && gemv_rows_on()
         && crate::ops::gemm::nvfp4::gemv::gemv_rows_fits(gemv_k, n, k, m);
-    if !rows_gemv && prequant.is_none() && m > 1 && m <= small_m_rows() {
+    if !rows_gemv && prequant.is_none() && m > 1 && m <= small_m_rows() && n % 64 != 0 {
         let es = 2usize;
         let (kk, nn) = (k as usize, n as usize);
         let mut plan = None;
@@ -232,7 +251,7 @@ pub fn nvfp4_linear_f16(
                 .memcpy_dtod(&x_u8.slice(r * kk * es..(r + 1) * kk * es), &mut xr)
                 .map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: копия строки: {e:?}")))?;
             let mut yr = unsafe { stream.alloc::<u8>(nn * es) }.map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: строка y: {e:?}")))?;
-            plan = Some(nvfp4_linear_f16(gemm_k, gemv_k, quant_k, ctx, stream, ordinal, &xr, &mut yr, w, 1, out_bf16, None)?);
+            plan = Some(nvfp4_linear_f16(gemm_k, gemv_k, quant_k, ctx, stream, ordinal, &xr, &mut yr, w, 1, out_bf16, None, None)?);
             stream
                 .memcpy_dtod(&yr, &mut out_u8.slice_mut(r * nn * es..(r + 1) * nn * es))
                 .map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: копия выхода: {e:?}")))?;
@@ -240,10 +259,11 @@ pub fn nvfp4_linear_f16(
         return Ok(plan.expect("m > 1"));
     }
 
+    let direct_n = m > 1 && m <= 16 && n % 64 == 0;
     let full_direct = m >= 32
         && k % 128 == 0
         && pick_nvfp4_full(m, n, k).map(|c| !c.persistent).unwrap_or(false);
-    let m_run = if full_direct || rows_gemv {
+    let m_run = if full_direct || rows_gemv || direct_n {
         m
     } else if m > 1 {
         if m >= 1280 {
@@ -302,10 +322,34 @@ pub fn nvfp4_linear_f16(
         }
         _ => None,
     };
-    let (packed_x, scales_x): (&CudaSlice<u8>, &CudaSlice<u8>) = match (&owned_self, &owned_pad_p, prequant) {
-        (Some((p, s)), _, _) => (p, s),
-        (None, Some(pp), Some((_, s))) => (pp, s),
-        (None, None, Some((p, s))) => (p, s),
+    let owned_pad_s: Option<CudaSlice<u8>> = match prequant {
+        Some((_, s)) if padded => {
+            let need_s = nvfp4_scale_buffer_size(m_run as usize, k as usize);
+            if s.len() < need_s {
+                let mut padded_s = unsafe { stream.ws_alloc::<u8>(need_s) }
+                    .map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: alloc padded scales: {e:?}")))?;
+                {
+                    let mut tail = padded_s.slice_mut(s.len()..);
+                    stream
+                        .memset_zeros(&mut tail)
+                        .map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: zero scales tail: {e:?}")))?;
+                }
+                stream
+                    .memcpy_dtod(s, &mut padded_s.slice_mut(0..s.len()))
+                    .map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: copy scales pad: {e:?}")))?;
+                Some(padded_s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let (packed_x, scales_x): (&CudaSlice<u8>, &CudaSlice<u8>) = match (&owned_self, &owned_pad_p, &owned_pad_s, prequant) {
+        (Some((p, s)), _, _, _) => (p, s),
+        (None, Some(pp), Some(ps), Some(_)) => (pp, ps),
+        (None, Some(pp), None, Some((_, s))) => (pp, s),
+        (None, None, Some(ps), Some((p, _))) => (p, ps),
+        (None, None, None, Some((p, s))) => (p, s),
         _ => return Err(SynaptixError::Cuda("nvfp4_linear: нет источника активации".into())),
     };
 
@@ -319,8 +363,8 @@ pub fn nvfp4_linear_f16(
         ))?
         .slice();
 
-    let mut owned_out: Option<CudaSlice<u8>> = if padded {
-
+    let need_out_pad = padded && !matches!(plan, Nvfp4Plan::N8 | Nvfp4Plan::N16 | Nvfp4Plan::Reg | Nvfp4Plan::Coop | Nvfp4Plan::Full(_));
+    let mut owned_out: Option<CudaSlice<u8>> = if need_out_pad {
         Some(unsafe { stream.ws_alloc::<u8>(mn_run * 2) }
             .map_err(|e| SynaptixError::Cuda(format!("nvfp4_linear: alloc out_pad: {e:?}")))?)
     } else {
@@ -369,26 +413,29 @@ pub fn nvfp4_linear_f16(
         }
         .ok_or_else(|| SynaptixError::Cuda("nvfp4_linear: transmute out→f16".into()))?;
         if rows_gemv {
-            crate::ops::gemm::nvfp4::gemv::nvfp4_mma_gemv_shuf_rows_f16_view(
-                gemv_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m,
+            nvfp4_mma_gemv_shuf_rows_f16_view_scaled(
+                gemv_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m, global_scale, rs_ptr,
             )?;
             return Ok(Nvfp4Plan::Gemv);
         }
         match plan {
-            Nvfp4Plan::Gemv => nvfp4_mma_gemv_shuf_f16_view(
-                gemv_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k,
+            Nvfp4Plan::Gemv => nvfp4_mma_gemv_shuf_f16_view_scaled(
+                gemv_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, global_scale, rs_ptr,
             )?,
-            Nvfp4Plan::Reg => nvfp4_mma_gemm_shuf_2dr_f16_view(
-                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run,
+            Nvfp4Plan::Reg => nvfp4_mma_gemm_shuf_2dr_f16_view_scaled(
+                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run, m, global_scale, rs_ptr,
             )?,
-            Nvfp4Plan::Coop => nvfp4_mma_gemm_shuf_2d_f16_view(
-                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run,
+            Nvfp4Plan::Coop => nvfp4_mma_gemm_shuf_2d_f16_view_scaled(
+                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run, m, global_scale, rs_ptr,
             )?,
-            Nvfp4Plan::N8 => nvfp4_mma_gemm_shuf_n8_f16_view(
-                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run,
+            Nvfp4Plan::N8 => nvfp4_mma_gemm_shuf_n8_f16_view_scaled(
+                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m, global_scale, rs_ptr,
             )?,
-            Nvfp4Plan::Broadcast => nvfp4_mma_gemm_shuf_f16_view(
-                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run,
+            Nvfp4Plan::N16 => nvfp4_mma_gemm_shuf_n16_f16_view_scaled(
+                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m, global_scale, rs_ptr,
+            )?,
+            Nvfp4Plan::Broadcast => nvfp4_mma_gemm_shuf_f16_view_scaled(
+                gemm_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k, m_run, global_scale, rs_ptr,
             )?,
             Nvfp4Plan::Full(cfg) => {
                 let full_k = if out_bf16 {
@@ -396,9 +443,9 @@ pub fn nvfp4_linear_f16(
                 } else {
                     GemmNvfp4FullKernels::for_context(ctx)?
                 };
-                gemm_nvfp4_full_cfg_view(
+                gemm_nvfp4_full_cfg_view_scaled(
                     &full_k, stream, shuf_w, scales_w, packed_x, scales_x, &mut out_view, n, k,
-                    m_run, cfg,
+                    m_run, m, global_scale, rs_ptr, cfg,
                 )?
             }
         }
@@ -432,4 +479,178 @@ pub fn nvfp4_quantize_act(
     let x_view = unsafe { x_u8.slice(x_off_bytes..x_off_bytes + mk * 2).transmute::<f16>(mk) }
         .ok_or_else(|| SynaptixError::Cuda("nvfp4_quantize_act: transmute x→f16".into()))?;
     quantize_f16_to_nvfp4_view(quant_k, stream, &x_view, packed_out, scales_out, m, k)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_w4a16_linear_bf16(
+    gemv_k: &Nvfp4MmaGemvShufKernels,
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    ordinal: usize,
+    x_u8: &CudaSlice<u8>,
+    out_u8: &mut CudaSlice<u8>,
+    w: &QuantWeight,
+    m: u32,
+    out_bf16: bool,
+) -> Result<()> {
+    use crate::ops::gemm::nvfp4::w4a16::{
+        nvfp4_w4a16_gemm, nvfp4_w4a16_gemv, Nvfp4W4a16Kernels,
+    };
+
+    if w.dtype() != DType::NVFP4 {
+        return Err(SynaptixError::Unsupported("nvfp4_w4a16_linear_bf16: weight must be NVFP4"));
+    }
+    let n = w.n() as u32;
+    let k = w.k() as u32;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k % 64 != 0 || n % 16 != 0 {
+        return Err(SynaptixError::Cuda(format!(
+            "nvfp4_w4a16_linear_bf16: invalid shape m={m} n={n} k={k}"
+        )));
+    }
+
+    let scales_w = w
+        .scales()
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_linear_bf16: scales W non-cuda"))?
+        .slice();
+
+    let _expert_pool = w.alloc_guard();
+    let shuf_storage = w.shuffled_or_try_init(|| {
+        let packed_arc = w.packed_arc().ok_or_else(|| {
+            SynaptixError::Cuda("nvfp4_w4a16_linear_bf16: raw W released".into())
+        })?;
+        let raw_w = packed_arc
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_linear_bf16: packed W non-cuda"))?
+            .slice();
+        let nbytes = raw_w.len();
+        let buf = stream
+            .cache_alloc_zeros::<u8>(nbytes)
+            .map_err(|e| SynaptixError::Cuda(format!("nvfp4_w4a16_linear_bf16: alloc shuf: {e:?}")))?;
+        let mut storage = Storage::Cuda(CudaBuf::new(ctx.clone(), stream.clone(), buf, ordinal));
+        {
+            let shuf = storage
+                .as_cuda_mut()
+                .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_linear_bf16: shuf non-cuda"))?
+                .slice_mut();
+            nvfp4_w_repack(gemv_k, stream, raw_w, shuf, n, k)?;
+        }
+        Ok(Arc::new(storage))
+    })?;
+    drop(_expert_pool);
+    w.release_packed();
+
+    let shuf_w = shuf_storage
+        .as_cuda()
+        .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_linear_bf16: shuf W non-cuda"))?
+        .slice();
+    let kernels = if out_bf16 {
+        Nvfp4W4a16Kernels::for_context_bf16(ctx)?
+    } else {
+        Nvfp4W4a16Kernels::for_context(ctx)?
+    };
+    if m == 1 {
+        nvfp4_w4a16_gemv(&kernels, stream, shuf_w, scales_w, x_u8, out_u8, n, k, w.global())
+    } else {
+        nvfp4_w4a16_gemm(&kernels, stream, shuf_w, scales_w, x_u8, out_u8, n, k, m, w.global())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_w4a16_grouped_bf16(
+    gemv_k: &Nvfp4MmaGemvShufKernels,
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    ordinal: usize,
+    x_u8: &CudaSlice<u8>,
+    outs_u8: &mut [&mut CudaSlice<u8>],
+    weights: &[&QuantWeight],
+    m: u32,
+    out_bf16: bool,
+) -> Result<()> {
+    use cudarc::driver::{DevicePtr, DevicePtrMut};
+    use crate::ops::gemm::nvfp4::gemv::GemvGroup;
+    use crate::ops::gemm::nvfp4::w4a16::{
+        nvfp4_w4a16_gemm_grouped, nvfp4_w4a16_gemv_grouped, Nvfp4W4a16Kernels,
+    };
+
+    if weights.is_empty() || weights.len() > 3 || weights.len() != outs_u8.len() {
+        return Err(SynaptixError::Unsupported("nvfp4_w4a16_grouped_bf16: invalid count"));
+    }
+    let k = weights[0].k() as u32;
+    if m == 0 || m > 16 || k % 64 != 0 {
+        return Err(SynaptixError::Cuda(format!(
+            "nvfp4_w4a16_grouped_bf16: invalid m={m} k={k}"
+        )));
+    }
+    let mut shuf_refs: Vec<&Storage> = Vec::with_capacity(weights.len());
+    for w in weights {
+        if w.dtype() != DType::NVFP4 || !w.is_a16() || w.k() as u32 != k || w.n() % 16 != 0 {
+            return Err(SynaptixError::Unsupported("nvfp4_w4a16_grouped_bf16: incompatible weight"));
+        }
+        let n = w.n() as u32;
+        let _expert_pool = w.alloc_guard();
+        let shuf_storage = w.shuffled_or_try_init(|| {
+            let packed_arc = w.packed_arc().ok_or_else(|| {
+                SynaptixError::Cuda("nvfp4_w4a16_grouped_bf16: raw W released".into())
+            })?;
+            let raw_w = packed_arc
+                .as_cuda()
+                .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_grouped_bf16: packed W non-cuda"))?
+                .slice();
+            let nbytes = raw_w.len();
+            let buf = stream
+                .cache_alloc_zeros::<u8>(nbytes)
+                .map_err(|e| SynaptixError::Cuda(format!("nvfp4_w4a16_grouped_bf16: alloc shuf: {e:?}")))?;
+            let mut storage = Storage::Cuda(CudaBuf::new(ctx.clone(), stream.clone(), buf, ordinal));
+            {
+                let shuf = storage
+                    .as_cuda_mut()
+                    .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_grouped_bf16: shuf non-cuda"))?
+                    .slice_mut();
+                nvfp4_w_repack(gemv_k, stream, raw_w, shuf, n, k)?;
+            }
+            Ok(Arc::new(storage))
+        })?;
+        drop(_expert_pool);
+        w.release_packed();
+        shuf_refs.push(shuf_storage);
+    }
+
+    let mut groups: Vec<GemvGroup> = Vec::with_capacity(weights.len());
+    for ((w, shuf), out) in weights.iter().zip(&shuf_refs).zip(outs_u8.iter_mut()) {
+        let shuf_s = shuf
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_grouped_bf16: shuf non-cuda"))?
+            .slice();
+        let sc_s = w
+            .scales()
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("nvfp4_w4a16_grouped_bf16: scales non-cuda"))?
+            .slice();
+        let (wp, _gw) = shuf_s.device_ptr(stream);
+        let (sp, _gs) = sc_s.device_ptr(stream);
+        let (op, _go) = out.device_ptr_mut(stream);
+        groups.push(GemvGroup {
+            w_shuf: wp,
+            scales: sp,
+            out: op,
+            n: w.n() as u32,
+            global: w.global(),
+        });
+    }
+
+    let kernels = if out_bf16 {
+        Nvfp4W4a16Kernels::for_context_bf16(ctx)?
+    } else {
+        Nvfp4W4a16Kernels::for_context(ctx)?
+    };
+    if m == 1 {
+        nvfp4_w4a16_gemv_grouped(&kernels, stream, &groups, x_u8, k)
+    } else {
+        nvfp4_w4a16_gemm_grouped(&kernels, stream, &groups, x_u8, k, m)
+    }
 }

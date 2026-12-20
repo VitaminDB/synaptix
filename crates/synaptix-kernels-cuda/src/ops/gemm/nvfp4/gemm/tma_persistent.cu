@@ -10,7 +10,10 @@ __device__ __forceinline__ void matmul_nvfp4_full_persistent_device(
     unsigned int K,
     unsigned int batch,
     unsigned int sf_inner_dim_w,
-    unsigned int sf_inner_dim_x)
+    unsigned int sf_inner_dim_x,
+    unsigned int M_valid,
+    float global_scale,
+    unsigned long long row_scale_ptr)
 {
     constexpr unsigned int CONS_WARPS   = WARPS_M * WARPS_N;
     constexpr unsigned int CONS_THREADS = CONS_WARPS * 32u;
@@ -237,6 +240,7 @@ __device__ __forceinline__ void matmul_nvfp4_full_persistent_device(
                          : "=l"(st) : "r"(EMPTY_A(buf)) : "memory");
         }
 
+        const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
         #pragma unroll
         for (unsigned int mu = 0; mu < MU; mu++) {
             unsigned int m_row_top = base_m + mu * 16u + (lane >> 2);
@@ -245,13 +249,16 @@ __device__ __forceinline__ void matmul_nvfp4_full_persistent_device(
             for (unsigned int nu = 0; nu < NU; nu++) {
                 unsigned int batch_col0 = base_n + nu * 8u + ((lane & 3u) << 1);
                 unsigned int batch_col1 = batch_col0 + 1u;
+                bool v0 = batch_col0 < M_valid, v1 = batch_col1 < M_valid;
+                float sc0 = global_scale * ((rs && v0) ? rs[batch_col0] : 1.0f);
+                float sc1 = global_scale * ((rs && v1) ? rs[batch_col1] : 1.0f);
                 if (m_row_top < N) {
-                    __stcs(out + batch_col0 * N + m_row_top, SYN_TO_OUT(d[mu][nu][0]));
-                    __stcs(out + batch_col1 * N + m_row_top, SYN_TO_OUT(d[mu][nu][1]));
+                    if (v0) __stcs(out + (size_t)batch_col0 * N + m_row_top, SYN_TO_OUT(d[mu][nu][0] * sc0));
+                    if (v1) __stcs(out + (size_t)batch_col1 * N + m_row_top, SYN_TO_OUT(d[mu][nu][1] * sc1));
                 }
                 if (m_row_bot < N) {
-                    __stcs(out + batch_col0 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][2]));
-                    __stcs(out + batch_col1 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][3]));
+                    if (v0) __stcs(out + (size_t)batch_col0 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][2] * sc0));
+                    if (v1) __stcs(out + (size_t)batch_col1 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][3] * sc1));
                 }
             }
         }
@@ -263,23 +270,23 @@ __device__ __forceinline__ void matmul_nvfp4_full_persistent_device(
 #define GN_NVFP4_FULL(NAME, WM, WN, MU, NU, ST, KCH, RDEC, RINC)                            \
     extern "C" __global__ __launch_bounds__((WM * WN + 4) * 32u, 1) void NAME(              \
         const void* w_desc, const void* x_desc, const void* sfa_desc, const void* sfb_desc, \
-        syn_out_t* out, unsigned int N, unsigned int K,                                        \
-        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,  \
-        const void* out_desc) {                                                             \
+        syn_out_t* out, unsigned int N, unsigned int K,                                     \
+        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,       \
+        const void* out_desc, float global_scale, unsigned long long row_scale_ptr) {       \
         matmul_nvfp4_full_device<WM, WN, MU, NU, ST, KCH, RDEC, RINC, 0u>(                  \
             w_desc, x_desc, sfa_desc, sfb_desc, out, N, K, sf_inner_dim_w, sf_inner_dim_x,  \
-            BATCH, out_desc);                                                                         \
+            BATCH, out_desc, global_scale, row_scale_ptr);                                  \
     }
 
 #define GN_NVFP4_FULL_SWZ(NAME, WM, WN, MU, NU, ST, KCH, RDEC, RINC, SWZ)                   \
     extern "C" __global__ __launch_bounds__((WM * WN + 4) * 32u, 1) void NAME(              \
         const void* w_desc, const void* x_desc, const void* sfa_desc, const void* sfb_desc, \
-        syn_out_t* out, unsigned int N, unsigned int K,                                        \
-        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,  \
-        const void* out_desc) {                                                             \
+        syn_out_t* out, unsigned int N, unsigned int K,                                     \
+        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,       \
+        const void* out_desc, float global_scale, unsigned long long row_scale_ptr) {       \
         matmul_nvfp4_full_device<WM, WN, MU, NU, ST, KCH, RDEC, RINC, SWZ>(                 \
             w_desc, x_desc, sfa_desc, sfb_desc, out, N, K, sf_inner_dim_w, sf_inner_dim_x,  \
-            BATCH, out_desc);                                                                         \
+            BATCH, out_desc, global_scale, row_scale_ptr);                                  \
     }
 
 GN_NVFP4_FULL(gn_nvfp4_full_128x128_s2, 2, 2, 4, 8, 2, 2, 24, 240)
@@ -293,12 +300,12 @@ GN_NVFP4_FULL_SWZ(gn_nvfp4_full_128x128_c256_s3_swz, 4, 2, 2, 8, 3, 2, 40, 232, 
 #define GN_NVFP4_FULL_SWZ_FUSED(NAME, WM, WN, MU, NU, ST, KCH, SWZ)                         \
     extern "C" __global__ __launch_bounds__(WM * WN * 32u, 1) void NAME(                    \
         const void* w_desc, const void* x_desc, const void* sfa_desc, const void* sfb_desc, \
-        syn_out_t* out, unsigned int N, unsigned int K,                                        \
-        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,  \
-        const void* out_desc) {                                                             \
+        syn_out_t* out, unsigned int N, unsigned int K,                                     \
+        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,       \
+        const void* out_desc, float global_scale, unsigned long long row_scale_ptr) {       \
         matmul_nvfp4_full_device<WM, WN, MU, NU, ST, KCH, 0, 0, SWZ, 0u>(                   \
             w_desc, x_desc, sfa_desc, sfb_desc, out, N, K, sf_inner_dim_w, sf_inner_dim_x,  \
-            BATCH, out_desc);                                                                         \
+            BATCH, out_desc, global_scale, row_scale_ptr);                                  \
     }
 
 GN_NVFP4_FULL_SWZ_FUSED(gn_nvfp4_full_128x256_s3_swz, 2, 4, 4, 8, 3, 2, 64)
@@ -307,23 +314,23 @@ GN_NVFP4_FULL_SWZ(gn_nvfp4_full_256x128_s3_swz, 4, 2, 4, 8, 3, 2, 40, 232, 64)
 #define GN_NVFP4_FULL_SWZ_FUSED_ROT(NAME, WM, WN, MU, NU, ST, KCH, SWZ)                     \
     extern "C" __global__ __launch_bounds__(WM * WN * 32u, 1) void NAME(                    \
         const void* w_desc, const void* x_desc, const void* sfa_desc, const void* sfb_desc, \
-        syn_out_t* out, unsigned int N, unsigned int K,                                        \
-        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,  \
-        const void* out_desc) {                                                             \
+        syn_out_t* out, unsigned int N, unsigned int K,                                     \
+        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,       \
+        const void* out_desc, float global_scale, unsigned long long row_scale_ptr) {       \
         matmul_nvfp4_full_device<WM, WN, MU, NU, ST, KCH, 0, 0, SWZ, 0u, 1u>(               \
             w_desc, x_desc, sfa_desc, sfb_desc, out, N, K, sf_inner_dim_w, sf_inner_dim_x,  \
-            BATCH, out_desc);                                                                         \
+            BATCH, out_desc, global_scale, row_scale_ptr);                                  \
     }
 
 #define GN_NVFP4_FULL_SWZ_DROT(NAME, WM, WN, MU, NU, ST, KCH, RDEC, RINC, SWZ)              \
     extern "C" __global__ __launch_bounds__((WM * WN + 4) * 32u, 1) void NAME(              \
         const void* w_desc, const void* x_desc, const void* sfa_desc, const void* sfb_desc, \
-        syn_out_t* out, unsigned int N, unsigned int K,                                        \
-        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,  \
-        const void* out_desc) {                                                             \
+        syn_out_t* out, unsigned int N, unsigned int K,                                     \
+        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x, unsigned int BATCH,       \
+        const void* out_desc, float global_scale, unsigned long long row_scale_ptr) {       \
         matmul_nvfp4_full_device<WM, WN, MU, NU, ST, KCH, RDEC, RINC, SWZ, 4u, 1u>(         \
             w_desc, x_desc, sfa_desc, sfb_desc, out, N, K, sf_inner_dim_w, sf_inner_dim_x,  \
-            BATCH, out_desc);                                                                         \
+            BATCH, out_desc, global_scale, row_scale_ptr);                                  \
     }
 
 GN_NVFP4_FULL_SWZ_FUSED_ROT(gn_nvfp4_full_128x256_s3_swz_rot, 2, 4, 4, 8, 3, 2, 64)
@@ -333,11 +340,12 @@ GN_NVFP4_FULL_SWZ_DROT(gn_nvfp4_full_128x256_s3_swz_drot, 2, 4, 4, 8, 3, 2, 40, 
 #define GN_NVFP4_FULL_PERSIST_SWZ(NAME, WM, WN, MU, NU, ST, KCH, RDEC, RINC, SWZ)            \
     extern "C" __global__ __launch_bounds__((WM * WN + 4) * 32u, 1) void NAME(              \
         const void* w_desc, const void* x_desc, const void* sfa_desc, const void* sfb_desc, \
-        syn_out_t* out, unsigned int N, unsigned int K, unsigned int batch,                    \
-        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x) {                         \
+        syn_out_t* out, unsigned int N, unsigned int K, unsigned int batch,                 \
+        unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x,                           \
+        unsigned int M_valid, float global_scale, unsigned long long row_scale_ptr) {       \
         matmul_nvfp4_full_persistent_device<WM, WN, MU, NU, ST, KCH, RDEC, RINC, SWZ>(      \
             w_desc, x_desc, sfa_desc, sfb_desc, out, N, K, batch,                           \
-            sf_inner_dim_w, sf_inner_dim_x);                                                \
+            sf_inner_dim_w, sf_inner_dim_x, M_valid, global_scale, row_scale_ptr);          \
     }
 
 GN_NVFP4_FULL_PERSIST_SWZ(gn_nvfp4_full_persist_c256_s4_swz, 4, 2, 2, 8, 4, 2, 40, 232, 64)

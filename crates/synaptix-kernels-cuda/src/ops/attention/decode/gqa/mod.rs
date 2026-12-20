@@ -11,7 +11,7 @@ pub const FDG_SPLIT_MAX: u32 = 32;
 
 pub struct FlashDecodeGqaKernels {
     _module: Arc<CudaModule>,
-    split: HashMap<(u32, u32, bool, bool), CudaFunction>,
+    split: HashMap<(u32, u32, bool, u8), CudaFunction>,
     merge: HashMap<(u32, bool), CudaFunction>,
 }
 
@@ -33,17 +33,17 @@ impl FlashDecodeGqaKernels {
         let module = compile_module(ctx, src, "flash_decode_gqa.cu")?;
         let mut split = HashMap::new();
         for (f16, tn) in [(false, "bf16"), (true, "f16")] {
-            for (hd, nrep) in [(256u32, 1u32), (256, 2), (256, 4), (256, 8), (512, 2), (512, 4), (512, 8)] {
-                split.insert((hd, nrep, f16, false), load_fn(&module, &format!("fdg_split_hd{hd}_r{nrep}_{tn}"))?);
+            for (hd, nrep) in [(128u32, 16u32), (256, 1), (256, 2), (256, 4), (256, 8), (512, 2), (512, 4), (512, 8)] {
+                split.insert((hd, nrep, f16, 0), load_fn(&module, &format!("fdg_split_hd{hd}_r{nrep}_{tn}"))?);
             }
-
             for nrep in [1u32, 2, 4, 8] {
-                split.insert((256, nrep, f16, true), load_fn(&module, &format!("fdg_split_hd256_r{nrep}_{tn}_mx"))?);
+                split.insert((256, nrep, f16, 1), load_fn(&module, &format!("fdg_split_hd256_r{nrep}_{tn}_mx"))?);
             }
+            split.insert((128, 16, f16, 2), load_fn(&module, &format!("fdg_split_hd128_r16_{tn}_nvfp4"))?);
         }
         let mut merge = HashMap::new();
         for (f16, tn) in [(false, "bf16"), (true, "f16")] {
-            for hd in [256u32, 512] {
+            for hd in [128u32, 256, 512] {
                 merge.insert((hd, f16), load_fn(&module, &format!("fdg_merge_hd{hd}_{tn}"))?);
             }
         }
@@ -52,8 +52,8 @@ impl FlashDecodeGqaKernels {
         Ok(new)
     }
 
-    pub fn supports(&self, hd: u32, nrep: u32, kv_mx: bool) -> bool {
-        self.split.contains_key(&(hd, nrep, false, kv_mx))
+    pub fn supports(&self, hd: u32, nrep: u32, kv_fmt: u8) -> bool {
+        self.split.contains_key(&(hd, nrep, false, kv_fmt))
     }
 
     pub fn partials_per_head(nrep: u32, splits: u32) -> u32 {
@@ -73,6 +73,7 @@ pub fn flash_decode_gqa(
     vc: u64,
     k_scale: u64,
     v_scale: u64,
+    kv_fmt: u8,
     tkv_ptr: u64,
     scale: f32,
     window: u32,
@@ -94,10 +95,9 @@ pub fn flash_decode_gqa(
         return Err(SynaptixError::Cuda(format!("flash_decode_gqa: nh={nh} кратно nkv={nkv}")));
     }
     let nrep = nh / nkv;
-    let kv_mx = k_scale != 0;
     let f = k
         .split
-        .get(&(hd, nrep, f16, kv_mx))
+        .get(&(hd, nrep, f16, kv_fmt))
         .ok_or_else(|| SynaptixError::Unsupported("flash_decode_gqa: голова/группа не поддержаны"))?;
     let mf = k.merge.get(&(hd, f16)).ok_or(SynaptixError::Unsupported("flash_decode_gqa: merge hd"))?;
     if splits == 0 || splits > FDG_SPLIT_MAX {

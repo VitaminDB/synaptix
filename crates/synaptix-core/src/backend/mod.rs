@@ -67,6 +67,7 @@ pub enum ReduceOp {
 pub enum DecNormOut<'a> {
     Bf16(&'a mut Storage),
     Nvfp4 { packed: &'a mut Storage, scales: &'a mut Storage },
+    Nvfp4Prescale { packed: &'a mut Storage, scales: &'a mut Storage, row_scale: &'a mut Storage, target: f32 },
     Mxfp8 { packed: &'a mut Storage, scales: &'a mut Storage },
 }
 
@@ -808,9 +809,6 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("mxfp8_quantize_act не поддержан этим backend"))
     }
 
-    /// GEMM/GEMV из УЖЕ квантованной активации (`packed_x`/`scales_x` от
-    /// [`Self::nvfp4_quantize_act`] | [`Self::mxfp8_quantize_act`] — формат по
-    /// `w.dtype()`). Пропускает повторное квантование. `out` [m, w.n()] f16.
     #[allow(clippy::too_many_arguments)]
     fn linear_quant_prequant(
         &self,
@@ -822,6 +820,23 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("linear_quant_prequant не поддержан этим backend"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_quant_prequant_scaled(
+        &self,
+        packed_x: &Storage,
+        scales_x: &Storage,
+        row_scale: Option<&Storage>,
+        w: &QuantWeight,
+        out: (&mut Storage, &Layout),
+        m: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        if row_scale.is_some() {
+            return Err(SynaptixError::Unsupported("linear_quant_prequant_scaled не поддержан этим backend"));
+        }
+        self.linear_quant_prequant(packed_x, scales_x, w, out, m, stream)
     }
 
     /// Fused residual+RMSNorm (out-of-place): `hidden_out = x + residual;
@@ -1423,6 +1438,34 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("flash_attention_mxfp8kv_dev не поддержан этим backend"))
     }
 
+    fn kv_append_quant_nvfp4_dev(
+        &self,
+        _dst: (&mut Storage, &Layout),
+        _scale_dst: (&mut Storage, &Layout),
+        _src: (&Storage, &Layout),
+        _seq_pos: (&Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("kv_append_quant_nvfp4_dev не поддержан этим backend"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_nvfp4kv_dev(
+        &self,
+        _q: (&Storage, &Layout),
+        _k: (&Storage, &Layout),
+        _v: (&Storage, &Layout),
+        _k_scale: (&Storage, &Layout),
+        _v_scale: (&Storage, &Layout),
+        _t_cache: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _scale: f32,
+        _causal: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("flash_attention_nvfp4kv_dev не поддержан этим backend"))
+    }
+
     /// Token-embedding gather: `out[t,:] = table[ids[t],:]`. `table` `[vocab,dim]`,
     /// `ids` `[n]` U32 (читаются с **device** — без host round-trip, в отличие от
     /// `index_select`, который `clone_dtoh`'ит индексы и ломает CUDA-graph capture),
@@ -1661,6 +1704,36 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("dec_geglu_quant_nvfp4 не поддержан этим backend"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn dec_silu_mul_quant_nvfp4_prescale(
+        &self,
+        _gu: &Storage,
+        _dtype: DType,
+        _packed: &mut Storage,
+        _scales: &mut Storage,
+        _row_scale: &mut Storage,
+        _rows: usize,
+        _inter: usize,
+        _target: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("dec_silu_mul_quant_nvfp4_prescale unsupported"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn logit_scale_softcap(
+        &self,
+        _dtype: DType,
+        _x: &Storage,
+        _y: &mut Storage,
+        _n: usize,
+        _scale: f32,
+        _cap: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("logit_scale_softcap unsupported"))
+    }
+
     /// `gelu_tanh(gate)·up` → строки `out[rows, inter]` в `dtype` (путь без
     /// FP4 MMA); `topk` — тем же запуском top-k роутера, как у
     /// [`Self::dec_geglu_quant_nvfp4`].
@@ -1775,10 +1848,6 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("quant_gemv_indexed_relu2c не поддержан этим backend"))
     }
 
-    /// Нормы голов q/k(/v) + RoPE q/k + запись k/v в кэш `[nkv, max_seq, hd]`
-    /// на позицию `kv_pos` (U32[1] на карте). `v = None` — V берётся из сырого
-    /// K (`attention_k_eq_v`). `cos`/`sin` — `[cap, rotary_dim]`, позиция RoPE —
-    /// `pos` (U32[1]).
     #[allow(clippy::too_many_arguments)]
     fn dec_attn_prep(
         &self,
@@ -1798,6 +1867,7 @@ pub trait Backend: Send + Sync + 'static {
         _k_cache: &mut Storage,
         _v_cache: &mut Storage,
         _kv_scales: Option<(&mut Storage, &mut Storage)>,
+        _kv_fmt: u8,
         _max_seq: usize,
         _nh: usize,
         _nkv: usize,
@@ -1809,17 +1879,13 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("dec_attn_prep не поддержан этим backend"))
     }
 
-    /// Групповой GEMV декода: до трёх квант-весов одного формата и одной K от
-    /// общей квант-пары одним запуском; выходы — строки `out` по байтовым
-    /// смещениям, dtype `out_dtype` (F16|BF16). `router` — логиты роутера MoE
-    /// (f32 `w [e, K]` · bf16 `x [K]` → f32 `logits [e]`) хвостовыми блоками
-    /// того же запуска (только NVFP4).
     #[allow(clippy::too_many_arguments)]
     fn dec_gemv_grouped(
         &self,
         _groups: &[(&QuantWeight, usize)],
         _x_packed: &Storage,
         _x_scales: &Storage,
+        _row_scale: Option<&Storage>,
         _out: &mut Storage,
         _out_dtype: DType,
         _router: Option<(&Storage, &Storage, &mut Storage, usize)>,
@@ -1850,12 +1916,6 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("dec_gemv_indexed не поддержан этим backend"))
     }
 
-    /// Flash-decode одного запроса с GQA: `q` `[nh, hd]`, кэши `[nkv, cap, hd]`
-    /// (`tkv` — U32[1] активная длина, `window` > 0 — окно назад от последнего
-    /// ключа), `splits` сегментов ключей; выход `[nh, hd]` bf16 и/или MXFP8-пара
-    /// (`[nh·hd]` e4m3 + `[nh·hd/32]` E8M0) — вход o_proj. Скретчи
-    /// partials выделяет вызывающий: `[nh, S]`, `[nh, S]`, `[nh, S, hd]` f32,
-    /// `S = dec_flash_gqa_partials(nrep, splits)`.
     #[allow(clippy::too_many_arguments)]
     fn dec_flash_gqa(
         &self,
@@ -1864,6 +1924,7 @@ pub trait Backend: Send + Sync + 'static {
         _k: &Storage,
         _v: &Storage,
         _kv_scales: Option<(&Storage, &Storage)>,
+        _kv_fmt: u8,
         _tkv: &Storage,
         _scale: f32,
         _window: usize,
@@ -1881,8 +1942,7 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("dec_flash_gqa не поддержан этим backend"))
     }
 
-    /// Поддерживает ли backend [`Self::dec_flash_gqa`] для такой головы и группы.
-    fn dec_flash_gqa_supported(&self, _hd: usize, _nrep: usize, _kv_mx: bool) -> bool {
+    fn dec_flash_gqa_supported(&self, _hd: usize, _nrep: usize, _kv_fmt: u8) -> bool {
         false
     }
 
@@ -1951,6 +2011,33 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("flash_attention_mxfp8kv не поддержан этим backend"))
+    }
+
+    fn kv_append_quant_nvfp4(
+        &self,
+        _dst: (&mut Storage, &Layout),
+        _scale_dst: (&mut Storage, &Layout),
+        _src: (&Storage, &Layout),
+        _seq_pos: usize,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("kv_append_quant_nvfp4 не поддержан этим backend"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_nvfp4kv(
+        &self,
+        _q: (&Storage, &Layout),
+        _k: (&Storage, &Layout),
+        _v: (&Storage, &Layout),
+        _k_scale: (&Storage, &Layout),
+        _v_scale: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _scale: f32,
+        _causal: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("flash_attention_nvfp4kv не поддержан этим backend"))
     }
 
     /// Device-резидентный decode-шаг (T=1) GatedDeltaNet linear-attn слоя (для
@@ -2319,6 +2406,36 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("pixel_shuffle_crop_bias не поддержан этим backend"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_block_conv(
+        &self,
+        _x: (&Storage, &Layout),
+        _delta: (&Storage, &Layout),
+        _base: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _bs: usize,
+        _h: usize,
+        _taps: usize,
+        _groups: usize,
+        _group: usize,
+        _side: usize,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("dflash_block_conv не поддержан этим backend"))
+    }
+
+    fn linear_quant_w4a16_grouped(
+        &self,
+        _x: (&Storage, &Layout),
+        _weights: &[&QuantWeight],
+        _outs: &mut [(&mut Storage, &Layout)],
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported(
+            "linear_quant_w4a16_grouped не поддержан этим backend",
+        ))
     }
 
     fn reduce(

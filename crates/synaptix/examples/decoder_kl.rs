@@ -104,8 +104,8 @@ fn main() -> Result<(), Error> {
     logit_eval::cli(&args, &|bundle, limit| {
         let (model, tok, vocab) = load(bundle, prec, limit + 64)?;
         let model = std::rc::Rc::new(model);
-        if model.kv_all_dense() && kv == synaptix_core::dtype::DType::MXFP8 {
-            eprintln!("внимание: ни один слой не держит KV в MXFP8 (голова/окно/flash)");
+        if model.kv_all_dense() && matches!(kv, synaptix_core::dtype::DType::MXFP8 | synaptix_core::dtype::DType::NVFP4) {
+            eprintln!("внимание: ни один слой не держит квантованный KV {kv:?} (голова/окно/flash)");
         }
         let mut cache = model.make_kv_cache(1, limit + 8)?;
         let dev = Device::Cuda(0);

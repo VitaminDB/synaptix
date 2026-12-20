@@ -93,7 +93,9 @@ __device__ __forceinline__ void mma_gemv_shuf_impl(
     unsigned int N,
     unsigned int K,
     unsigned int sf_inner_dim_w,
-    unsigned int x_sf_off)
+    unsigned int x_sf_off,
+    float global_scale,
+    unsigned long long row_scale_ptr)
 {
     constexpr unsigned int M_TILE = WARPS * 16;
     constexpr unsigned int THREADS = WARPS * 32;
@@ -145,11 +147,13 @@ __device__ __forceinline__ void mma_gemv_shuf_impl(
     }
 
     if ((lane & 3u) == 0u) {
+        const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
+        float sc = global_scale * (rs ? rs[0] : 1.0f);
         unsigned int row_top = lane >> 2;
         unsigned int m_top_g = m_warp_base + row_top;
         unsigned int m_bot_g = m_top_g + 8u;
-        if (m_top_g < N) out[m_top_g] = SYN_TO_OUT(d0);
-        if (m_bot_g < N) out[m_bot_g] = SYN_TO_OUT(d2);
+        if (m_top_g < N) out[m_top_g] = SYN_TO_OUT(d0 * sc);
+        if (m_bot_g < N) out[m_bot_g] = SYN_TO_OUT(d2 * sc);
     }
 }
 
@@ -159,9 +163,10 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w4(
     const unsigned char* __restrict__ packed_x,
     const unsigned char* __restrict__ scales_x,
     syn_out_t*           __restrict__ out,
-    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w)
+    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w,
+    float global_scale, unsigned long long row_scale_ptr)
 {
-    mma_gemv_shuf_impl<4>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, 0u);
+    mma_gemv_shuf_impl<4>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, 0u, global_scale, row_scale_ptr);
 }
 
 extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8(
@@ -170,9 +175,10 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8(
     const unsigned char* __restrict__ packed_x,
     const unsigned char* __restrict__ scales_x,
     syn_out_t*           __restrict__ out,
-    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w)
+    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w,
+    float global_scale, unsigned long long row_scale_ptr)
 {
-    mma_gemv_shuf_impl<8>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, 0u);
+    mma_gemv_shuf_impl<8>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, 0u, global_scale, row_scale_ptr);
 }
 
 template <unsigned int WARPS>
@@ -185,7 +191,9 @@ __device__ __forceinline__ void mma_gemv_shuf_rows_impl(
     unsigned int N,
     unsigned int K,
     unsigned int sf_inner_dim_w,
-    unsigned int rows)
+    unsigned int rows,
+    float global_scale,
+    unsigned long long row_scale_ptr)
 {
     constexpr unsigned int M_TILE = WARPS * 16;
     constexpr unsigned int THREADS = WARPS * 32;
@@ -241,17 +249,20 @@ __device__ __forceinline__ void mma_gemv_shuf_rows_impl(
                              d0, d1, d2, d3);
     }
 
+    const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
     unsigned int row_top = lane >> 2;
     unsigned int m_top_g = m_warp_base + row_top;
     unsigned int m_bot_g = m_top_g + 8u;
     unsigned int c0 = (lane & 3u) * 2u;
     if (c0 < rows) {
-        if (m_top_g < N) out[(size_t)c0 * N + m_top_g] = SYN_TO_OUT(d0);
-        if (m_bot_g < N) out[(size_t)c0 * N + m_bot_g] = SYN_TO_OUT(d2);
+        float sc0 = global_scale * (rs ? rs[c0] : 1.0f);
+        if (m_top_g < N) out[(size_t)c0 * N + m_top_g] = SYN_TO_OUT(d0 * sc0);
+        if (m_bot_g < N) out[(size_t)c0 * N + m_bot_g] = SYN_TO_OUT(d2 * sc0);
     }
     if (c0 + 1u < rows) {
-        if (m_top_g < N) out[(size_t)(c0 + 1u) * N + m_top_g] = SYN_TO_OUT(d1);
-        if (m_bot_g < N) out[(size_t)(c0 + 1u) * N + m_bot_g] = SYN_TO_OUT(d3);
+        float sc1 = global_scale * (rs ? rs[c0 + 1u] : 1.0f);
+        if (m_top_g < N) out[(size_t)(c0 + 1u) * N + m_top_g] = SYN_TO_OUT(d1 * sc1);
+        if (m_bot_g < N) out[(size_t)(c0 + 1u) * N + m_bot_g] = SYN_TO_OUT(d3 * sc1);
     }
 }
 
@@ -261,9 +272,10 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_rows_f16_w4(
     const unsigned char* __restrict__ packed_x,
     const unsigned char* __restrict__ scales_x,
     syn_out_t*           __restrict__ out,
-    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w, unsigned int rows)
+    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w, unsigned int rows,
+    float global_scale, unsigned long long row_scale_ptr)
 {
-    mma_gemv_shuf_rows_impl<4>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, rows);
+    mma_gemv_shuf_rows_impl<4>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, rows, global_scale, row_scale_ptr);
 }
 
 extern "C" __global__ void nvfp4_mma_gemv_shuf_rows_f16_w8(
@@ -272,9 +284,10 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_rows_f16_w8(
     const unsigned char* __restrict__ packed_x,
     const unsigned char* __restrict__ scales_x,
     syn_out_t*           __restrict__ out,
-    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w, unsigned int rows)
+    unsigned int N, unsigned int K, unsigned int sf_inner_dim_w, unsigned int rows,
+    float global_scale, unsigned long long row_scale_ptr)
 {
-    mma_gemv_shuf_rows_impl<8>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, rows);
+    mma_gemv_shuf_rows_impl<8>(packed_w, scales_w, packed_x, scales_x, out, N, K, sf_inner_dim_w, rows, global_scale, row_scale_ptr);
 }
 
 extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8_batched(
@@ -293,7 +306,7 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8_batched(
     const unsigned char* sx = (const unsigned char*)(size_t)xs_ptrs[e];
     unsigned int x_sf_off = x_sf_offs == nullptr ? 0u : x_sf_offs[e];
     mma_gemv_shuf_impl<8>(pw, sw, px, sx, out + (size_t)e * (size_t)N, N, K, sf_inner_dim_w,
-                          x_sf_off);
+                          x_sf_off, 1.0f, 0ull);
 }
 
 extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8_persistent(
@@ -304,7 +317,9 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8_persistent(
     syn_out_t*           __restrict__ out,
     unsigned int N,
     unsigned int K,
-    unsigned int sf_inner_dim_w)
+    unsigned int sf_inner_dim_w,
+    float global_scale,
+    unsigned long long row_scale_ptr)
 {
     constexpr unsigned int WARPS = 8;
     constexpr unsigned int M_TILE = WARPS * 16;
@@ -387,11 +402,13 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_f16_w8_persistent(
         }
 
         if ((lane & 3u) == 0u) {
+            const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
+            float sc = global_scale * (rs ? rs[0] : 1.0f);
             unsigned int row_top = lane >> 2;
             unsigned int m_top_g = m_warp_base + row_top;
             unsigned int m_bot_g = m_top_g + 8u;
-            if (m_top_g < N) out[m_top_g] = SYN_TO_OUT(d0);
-            if (m_bot_g < N) out[m_bot_g] = SYN_TO_OUT(d2);
+            if (m_top_g < N) out[m_top_g] = SYN_TO_OUT(d0 * sc);
+            if (m_bot_g < N) out[m_bot_g] = SYN_TO_OUT(d2 * sc);
         }
     }
 }
@@ -495,13 +512,14 @@ __device__ __forceinline__ void router_row_f32(
 }
 
 extern "C" __global__ void nvfp4_mma_gemv_shuf_grouped_splitk(
-    unsigned long long w0, unsigned long long s0, unsigned long long o0, unsigned int n0,
-    unsigned long long w1, unsigned long long s1, unsigned long long o1, unsigned int n1,
-    unsigned long long w2, unsigned long long s2, unsigned long long o2, unsigned int n2,
+    unsigned long long w0, unsigned long long s0, unsigned long long o0, unsigned int n0, float g0,
+    unsigned long long w1, unsigned long long s1, unsigned long long o1, unsigned int n1, float g1,
+    unsigned long long w2, unsigned long long s2, unsigned long long o2, unsigned int n2, float g2,
     const unsigned char* __restrict__ packed_x,
     const unsigned char* __restrict__ scales_x,
     unsigned int K, unsigned int sf_inner_dim_w,
-    unsigned long long r_w, unsigned long long r_x, unsigned long long r_logits, unsigned int r_rows)
+    unsigned long long r_w, unsigned long long r_x, unsigned long long r_logits, unsigned int r_rows,
+    unsigned long long row_scale_ptr)
 {
     extern __shared__ unsigned char smem[];
     __shared__ float red[SYN_SPLITK_WARPS * 8u * 2u];
@@ -515,10 +533,10 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_grouped_splitk(
         }
         return;
     }
-    unsigned long long pw_u, sw_u, o_u; unsigned int tile;
-    if (t < t0)           { pw_u = w0; sw_u = s0; o_u = o0; tile = t; }
-    else if (t < t0 + t1) { pw_u = w1; sw_u = s1; o_u = o1; tile = t - t0; }
-    else                  { pw_u = w2; sw_u = s2; o_u = o2; tile = t - t0 - t1; }
+    unsigned long long pw_u, sw_u, o_u; unsigned int tile; float g_sel;
+    if (t < t0)           { pw_u = w0; sw_u = s0; o_u = o0; tile = t;           g_sel = g0; }
+    else if (t < t0 + t1) { pw_u = w1; sw_u = s1; o_u = o1; tile = t - t0;      g_sel = g1; }
+    else                  { pw_u = w2; sw_u = s2; o_u = o2; tile = t - t0 - t1; g_sel = g2; }
     const unsigned char* pw = (const unsigned char*)(size_t)pw_u;
     const unsigned char* sw = (const unsigned char*)(size_t)sw_u;
     syn_out_t* out = (syn_out_t*)(size_t)o_u;
@@ -527,9 +545,11 @@ extern "C" __global__ void nvfp4_mma_gemv_shuf_grouped_splitk(
     mma_gemv_tile_splitk<SYN_SPLITK_WARPS>(pw, sw, smem, scales_x, tile, K, sf_inner_dim_w, 0u, red, top, bot);
     unsigned int lane = threadIdx.x & 31u;
     if (threadIdx.x < 32u && (lane & 3u) == 0u) {
+        const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
+        float sc = g_sel * (rs ? rs[0] : 1.0f);
         unsigned int m = tile * 16u + (lane >> 2);
-        out[m] = SYN_TO_OUT(top);
-        out[m + 8u] = SYN_TO_OUT(bot);
+        out[m] = SYN_TO_OUT(top * sc);
+        out[m + 8u] = SYN_TO_OUT(bot * sc);
     }
 }
 

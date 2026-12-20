@@ -45,10 +45,8 @@ pub enum KvDtypePolicy {
     F16,
     BF16,
     F32,
-    /// MXFP8 (Blackwell block-scale): байт на элемент + E8M0-масштаб на блок
-    /// из 32 → KV почти вдвое дешевле F16 (у гибрида 27B 33 КБ против 64 КБ на
-    /// токен). Именно этот режим делает реальным контекст в 80k+ на 24 ГБ.
     MXFP8,
+    NVFP4,
 }
 
 impl KvDtypePolicy {
@@ -57,9 +55,8 @@ impl KvDtypePolicy {
             "f16" | "fp16" | "half" => Some(Self::F16),
             "bf16" => Some(Self::BF16),
             "f32" | "fp32" => Some(Self::F32),
-            // `fp8e4m3` — имя из дропдауна настроек synthos; `fp8`/`mxfp8` —
-            // как у CLI-флага `--kv-dtype`.
             "fp8e4m3" | "fp8_e4m3" | "fp8" | "mxfp8" => Some(Self::MXFP8),
+            "nvfp4" | "fp4" => Some(Self::NVFP4),
             _ => None,
         }
     }
@@ -70,6 +67,7 @@ impl KvDtypePolicy {
             Self::BF16 => "bf16",
             Self::F32 => "f32",
             Self::MXFP8 => "fp8e4m3",
+            Self::NVFP4 => "nvfp4",
         }
     }
 
@@ -79,6 +77,7 @@ impl KvDtypePolicy {
             Self::BF16 => DType::BF16,
             Self::F32 => DType::F32,
             Self::MXFP8 => DType::MXFP8,
+            Self::NVFP4 => DType::NVFP4,
         }
     }
 }
@@ -417,11 +416,11 @@ fn optimal_profile_blackwell(path: &Path) -> OptimalProfile {
         policy.embed_storage = d;
         policy.kv_dtype = if d == DType::BF16 { KvDtypePolicy::BF16 } else { KvDtypePolicy::F16 };
     }
-    // Заводской ModelOpt NVFP4 (общий множитель на тензор, Muse Glimmer
-    // 1.5): коды без множителя крупнее весов в 1/множитель раз, F16-выход
-    // умножения переполнился бы — счёт BF16, как и обучалась модель.
     if crate::facade::arch::bundle_has_quant_globals(path) {
         policy.compute = DType::BF16;
+    }
+    if matches!(arch, Some(LlmArch::MuseGlimmer)) && crate::facade::arch::bundle_has_quant_globals(path) {
+        policy.kv_dtype = KvDtypePolicy::NVFP4;
     }
     policy.kv_dtype = dense_kv(policy.kv_dtype, policy.compute);
     let speculation = matches!(arch, Some(LlmArch::MuseGlimmer) | Some(LlmArch::Hybrid));
@@ -443,7 +442,11 @@ fn optimal_profile_blackwell(path: &Path) -> OptimalProfile {
     let moe_hybrid = matches!(arch, Some(LlmArch::Hybrid)) && crate::facade::arch::has_moe_experts(path);
     let ptq_hybrid = matches!(arch, Some(LlmArch::Hybrid))
         && crate::facade::arch::bundle_quant_formats(path).iter().any(|(f, _)| f == "ggml:ptq1_0");
-    let graph_decode = matches!(arch, Some(LlmArch::Gemma4) | Some(LlmArch::Qwen3) | Some(LlmArch::Gemma3)) || moe_hybrid || ptq_hybrid;
+    let graph_decode = matches!(
+        arch,
+        Some(LlmArch::Gemma4) | Some(LlmArch::Qwen3) | Some(LlmArch::Gemma3) | Some(LlmArch::MuseGlimmer)
+    ) || moe_hybrid
+        || ptq_hybrid;
     OptimalProfile {
         policy,
         graph_decode,
@@ -893,7 +896,7 @@ impl LlmPipeline {
                 .map(|_| ())
                 .map_err(|e| LlmError(e.to_string())),
             LlmPipeline::MuseGlimmer(p) => {
-                if cfg.temperature == 0.0 && cfg.constraint.is_none() && dflash_enabled() && p.has_dflash() {
+                if cfg.constraint.is_none() && dflash_enabled() && p.has_dflash() {
                     return p
                         .generate_dflash_streaming(prompt_ids, cfg, sink)
                         .map(|_| ())
@@ -1645,7 +1648,7 @@ impl RuntimeProbe {
                 ..Default::default()
             },
             LlmPipeline::Hybrid(h) => Self { placement: h.model.placement_probe(), layers: Some(h.model.layer_probe()), speculation: h.mtp.is_some().then_some(("MTP", true, true)), ..Default::default() },
-            LlmPipeline::MuseGlimmer(m) => Self { placement: m.model.placement_probe(), layers: Some(m.model.layer_probe()), speculation: m.has_dflash().then_some(("DFlash", true, true)), ..Default::default() },
+            LlmPipeline::MuseGlimmer(m) => Self { placement: m.model.placement_probe(), layers: Some(m.model.layer_probe()), speculation: m.has_dflash().then_some(("DFlash", false, true)), ..Default::default() },
             LlmPipeline::Qwen3(p) => Self { placement: p.model.placement_probe(), layers: Some(p.model.layer_probe()), ..Default::default() },
             LlmPipeline::Llama(p) => Self { placement: p.model.placement_probe(), layers: Some(p.model.layer_probe()), ..Default::default() },
             LlmPipeline::Lfm3(p) => Self { placement: p.model.placement_probe(), layers: Some(p.model.layer_probe()), ..Default::default() },
@@ -3615,7 +3618,7 @@ impl<'a> LlmGeneration<'a> {
                 };
                 // Путь декода выбирается так же, как в `generate_streaming`.
                 let dflash_path =
-                    cfg.temperature == 0.0 && cfg.constraint.is_none() && dflash_enabled() && p.has_dflash();
+                    cfg.constraint.is_none() && dflash_enabled() && p.has_dflash();
                 let SessionKind::Muse { dcache } = &mut session.kind else {
                     unreachable!("проверено выше")
                 };

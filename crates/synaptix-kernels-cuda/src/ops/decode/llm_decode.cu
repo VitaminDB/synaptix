@@ -4,9 +4,6 @@
 
 #ifndef SYN_MX_SCALE_BYTE
 #define SYN_MX_SCALE_BYTE
-// Шкала блока MXFP8 (E8M0): 2^ceil(log2(amax/448)) — без обрезки максимума
-// блока (как vLLM/обучение Mistral). Прежняя формула OCP 2^(floor(log2 amax)-8)
-// обрезала до 12,5 % крупнейших значений блока (x/шкала до 511 > 448).
 __device__ __forceinline__ unsigned char syn_mx_scale_byte(float amax) {
     unsigned b = __float_as_uint(amax / 448.0f);
     unsigned e = (b >> 23) & 0xFFu;
@@ -40,6 +37,28 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
         r = (lane < nw) ? red[lane] : 0.f;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(mask, r, off, 32);
+        if (lane == 0) red[0] = r;
+    }
+    __syncthreads();
+    r = red[0];
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ float block_max(float v, float* red) {
+    unsigned int mask = 0xFFFFFFFFu;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(mask, v, off, 32));
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    int nw = (blockDim.x + 31) >> 5;
+    float r = 0.f;
+    if (warp == 0) {
+        r = (lane < nw) ? red[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) r = fmaxf(r, __shfl_down_sync(mask, r, off, 32));
         if (lane == 0) red[0] = r;
     }
     __syncthreads();
@@ -265,7 +284,7 @@ __device__ __forceinline__ void attn_tail_impl(
     const T* __restrict__ hidden_in,
     T* __restrict__ hidden_out,
     const T* __restrict__ w_a, unsigned char* __restrict__ a_packed, unsigned char* __restrict__ a_scales,
-    T* __restrict__ a_row, int a_mx,
+    T* __restrict__ a_row, int a_mx, float a_prescale_target, float* __restrict__ a_row_scale,
     const T* __restrict__ w_b, unsigned char* __restrict__ b_packed, unsigned char* __restrict__ b_scales,
     T* __restrict__ b_row, int b_mx,
     const T* __restrict__ w_c, T* __restrict__ c_out,
@@ -276,17 +295,11 @@ __device__ __forceinline__ void attn_tail_impl(
     __shared__ float red[64];
     const int tid = threadIdx.x, bs = blockDim.x;
 
-    float xv[E], rv[E], pw[E], wa[E], wb[E], wc[E];
+    float xv[E];
     #pragma unroll
     for (int i = 0; i < E; ++i) {
         int t = tid + i * bs;
-        bool ok = t < h;
-        xv[i] = ok ? ldf(attn_out + t) : 0.f;
-        rv[i] = ok ? ldf(hidden_in + t) : 0.f;
-        pw[i] = (ok && post_w) ? ldf(post_w + t) : 1.f;
-        wa[i] = (ok && w_a) ? ldf(w_a + t) : 0.f;
-        wb[i] = (ok && w_b) ? ldf(w_b + t) : 0.f;
-        wc[i] = (ok && w_c) ? ldf(w_c + t) : 0.f;
+        xv[i] = (t < h) ? ldf(attn_out + t) : 0.f;
     }
 
     if (post_w) {
@@ -296,14 +309,19 @@ __device__ __forceinline__ void attn_tail_impl(
         sq = block_sum(sq, red);
         float rms = rsqrtf(sq / (float)h + eps_post);
         #pragma unroll
-        for (int i = 0; i < E; ++i) xv[i] = rnd_t(attn_out, pw[i] * xv[i] * rms);
+        for (int i = 0; i < E; ++i) {
+            int t = tid + i * bs;
+            float pw = (t < h) ? ldf(post_w + t) : 1.f;
+            xv[i] = rnd_t(attn_out, pw * xv[i] * rms);
+        }
     }
 
     float sq = 0.f;
     #pragma unroll
     for (int i = 0; i < E; ++i) {
         int t = tid + i * bs;
-        float v = rnd_t(attn_out, xv[i] + rv[i]);
+        float rv = (t < h) ? ldf(hidden_in + t) : 0.f;
+        float v = rnd_t(attn_out, xv[i] + rv);
         xv[i] = v;
         if (t < h) stf(hidden_out + t, v);
         sq += v * v;
@@ -311,32 +329,49 @@ __device__ __forceinline__ void attn_tail_impl(
     sq = block_sum(sq, red);
     float rms = rsqrtf(sq / (float)h + eps);
 
-    auto emit = [&](const float* w, unsigned char* packed, unsigned char* scales, T* row, int mx) {
+    auto emit = [&](const T* w_ptr, unsigned char* packed, unsigned char* scales, T* row, int mx,
+                    float prescale_target, float* row_scale) {
         if (row) {
             #pragma unroll
             for (int i = 0; i < E; ++i) {
                 int t = tid + i * bs;
-                if (t < h) stf(row + t, w[i] * xv[i] * rms);
+                if (t < h) stf(row + t, ldf(w_ptr + t) * xv[i] * rms);
             }
             return;
         }
+        float amax = 0.f;
         #pragma unroll
         for (int i = 0; i < E; ++i) {
             int t = tid + i * bs;
-            if (t < h) s_y[t] = rnd_t(attn_out, w[i] * xv[i] * rms);
+            if (t < h) {
+                float y = rnd_t(attn_out, ldf(w_ptr + t) * xv[i] * rms);
+                s_y[t] = y;
+                amax = fmaxf(amax, fabsf(y));
+            }
+        }
+        if (!mx && prescale_target > 0.f && row_scale) {
+            amax = block_max(amax, red);
+            float denom = fmaxf(amax, 1e-12f);
+            float inv = prescale_target / denom;
+            if (tid == 0) row_scale[0] = denom / prescale_target;
+            #pragma unroll
+            for (int i = 0; i < E; ++i) {
+                int t = tid + i * bs;
+                if (t < h) s_y[t] *= inv;
+            }
         }
         __syncthreads();
         if (mx) dq_mxfp8_row(s_y, h, packed, scales);
         else dq_nvfp4_row(s_y, h, packed, scales, 0, sf_inner_dim);
         __syncthreads();
     };
-    if (w_a) emit(wa, a_packed, a_scales, a_row, a_mx);
-    if (w_b) emit(wb, b_packed, b_scales, b_row, b_mx);
+    if (w_a) emit(w_a, a_packed, a_scales, a_row, a_mx, a_prescale_target, a_row_scale);
+    if (w_b) emit(w_b, b_packed, b_scales, b_row, b_mx, 0.f, nullptr);
     if (w_c) {
         #pragma unroll
         for (int i = 0; i < E; ++i) {
             int t = tid + i * bs;
-            if (t < h) stf(c_out + t, wc[i] * xv[i] * rms);
+            if (t < h) stf(c_out + t, ldf(w_c + t) * xv[i] * rms);
         }
     }
 }
@@ -345,10 +380,12 @@ __device__ __forceinline__ void attn_tail_impl(
 extern "C" __global__ void NAME( \
     const T* attn_out, const T* post_w, const T* hidden_in, T* hidden_out, \
     const T* w_a, unsigned char* a_packed, unsigned char* a_scales, T* a_row, int a_mx, \
+    float a_prescale_target, float* a_row_scale, \
     const T* w_b, unsigned char* b_packed, unsigned char* b_scales, T* b_row, int b_mx, \
     const T* w_c, T* c_out, int h, float eps_post, float eps, int sf_inner_dim) \
 { \
     attn_tail_impl<T, E>(attn_out, post_w, hidden_in, hidden_out, w_a, a_packed, a_scales, a_row, a_mx, \
+                         a_prescale_target, a_row_scale, \
                          w_b, b_packed, b_scales, b_row, b_mx, w_c, c_out, h, eps_post, eps, sf_inner_dim); \
 }
 DEC_ATTN_TAIL(dec_attn_tail_bf16, bf16_t, 4)
@@ -378,30 +415,32 @@ __device__ __forceinline__ void ffn_tail_impl(
     __shared__ float red[64];
     const int tid = threadIdx.x, bs = blockDim.x;
 
-    float mv[E], av[E], hv[E], wd[E], wm[E], wp[E], wn[E];
+    float mv[E];
     #pragma unroll
     for (int i = 0; i < E; ++i) {
         int t = tid + i * bs;
-        bool ok = t < h;
-        mv[i] = ok ? ldf(dense_out + t) : 0.f;
-        av[i] = (ok && moe_acc) ? rnd_t(dense_out, moe_acc[t]) : 0.f;
-        hv[i] = ok ? ldf(hidden_in + t) : 0.f;
-        wd[i] = (ok && w_post_dense) ? ldf(w_post_dense + t) : 0.f;
-        wm[i] = (ok && w_post_moe) ? ldf(w_post_moe + t) : 0.f;
-        wp[i] = (ok && w_post_mlp) ? ldf(w_post_mlp + t) : 0.f;
-        wn[i] = (ok && w_next) ? ldf(w_next + t) : 0.f;
+        mv[i] = (t < h) ? ldf(dense_out + t) : 0.f;
     }
     if (moe_acc && w_post_dense) {
+        float av[E];
         float sd = 0.f, ss = 0.f;
         #pragma unroll
-        for (int i = 0; i < E; ++i) { sd += mv[i] * mv[i]; ss += av[i] * av[i]; }
+        for (int i = 0; i < E; ++i) {
+            int t = tid + i * bs;
+            av[i] = (t < h) ? rnd_t(dense_out, moe_acc[t]) : 0.f;
+            sd += mv[i] * mv[i];
+            ss += av[i] * av[i];
+        }
         block_sum2(sd, ss, red);
         float rms_d = rsqrtf(sd / (float)h + eps_post);
         float rms_s = rsqrtf(ss / (float)h + eps_post);
         #pragma unroll
         for (int i = 0; i < E; ++i) {
-            float d = rnd_t(dense_out, wd[i] * mv[i] * rms_d);
-            float sv = rnd_t(dense_out, wm[i] * av[i] * rms_s);
+            int t = tid + i * bs;
+            float wd = (t < h) ? ldf(w_post_dense + t) : 0.f;
+            float wm = (t < h) ? ldf(w_post_moe + t) : 0.f;
+            float d = rnd_t(dense_out, wd * mv[i] * rms_d);
+            float sv = rnd_t(dense_out, wm * av[i] * rms_s);
             mv[i] = rnd_t(dense_out, d + sv);
         }
     } else if (moe_acc) {
@@ -409,8 +448,10 @@ __device__ __forceinline__ void ffn_tail_impl(
         g = rnd_t(dense_out, g);
         #pragma unroll
         for (int i = 0; i < E; ++i) {
+            int t = tid + i * bs;
+            float av = (t < h) ? rnd_t(dense_out, moe_acc[t]) : 0.f;
             float d = rnd_t(dense_out, mv[i] * g);
-            mv[i] = rnd_t(dense_out, av[i] + d);
+            mv[i] = rnd_t(dense_out, av + d);
         }
     }
     if (w_post_mlp) {
@@ -420,13 +461,18 @@ __device__ __forceinline__ void ffn_tail_impl(
         sq = block_sum(sq, red);
         float rms_m = rsqrtf(sq / (float)h + eps_post);
         #pragma unroll
-        for (int i = 0; i < E; ++i) mv[i] = rnd_t(dense_out, wp[i] * mv[i] * rms_m);
+        for (int i = 0; i < E; ++i) {
+            int t = tid + i * bs;
+            float wp = (t < h) ? ldf(w_post_mlp + t) : 0.f;
+            mv[i] = rnd_t(dense_out, wp * mv[i] * rms_m);
+        }
     }
     float sq = 0.f;
     #pragma unroll
     for (int i = 0; i < E; ++i) {
         int t = tid + i * bs;
-        float v = rnd_t(dense_out, hv[i] + mv[i]);
+        float hv = (t < h) ? ldf(hidden_in + t) : 0.f;
+        float v = rnd_t(dense_out, hv + mv[i]);
         if (layer_scalar != 1.0f) v = rnd_t(dense_out, v * layer_scalar);
         mv[i] = v;
         if (t < h) stf(hidden_out + t, v);
@@ -439,7 +485,7 @@ __device__ __forceinline__ void ffn_tail_impl(
     for (int i = 0; i < E; ++i) {
         int t = tid + i * bs;
         if (t < h) {
-            float y = rnd_t(dense_out, wn[i] * mv[i] * rms);
+            float y = rnd_t(dense_out, ldf(w_next + t) * mv[i] * rms);
             if (next_row) stf(next_row + t, y);
             s_t[t] = y;
         }
@@ -699,10 +745,26 @@ __device__ __forceinline__ unsigned char dec_fp8_encode_e4m3(float x) {
 
 template <typename T>
 __device__ __forceinline__ void dec_kv_store(
-    T* __restrict__ cache, unsigned char* __restrict__ scales, size_t row, int hd, int d, float y)
+    T* __restrict__ cache, unsigned char* __restrict__ scales, size_t row, int hd, int d, float y, int kv_fmt)
 {
-    if (scales == nullptr) {
+    if (kv_fmt == 0) {
         stf(cache + row * hd + d, y);
+        return;
+    }
+    if (kv_fmt == 2) {
+        float amax = fabsf(y);
+        #pragma unroll
+        for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+        unsigned char sb = dq_encode_e4m3(amax > 0.0f ? amax / 6.0f : 1e-9f);
+        float sv = dq_decode_e4m3(sb);
+        if (sv == 0.0f) sv = 1e-9f;
+        unsigned char nib = dq_encode_e2m1_rtne(y / sv);
+        unsigned char hi = (unsigned char)__shfl_xor_sync(0xFFFFFFFFu, (unsigned int)nib, 1);
+        unsigned char* bytes = reinterpret_cast<unsigned char*>(cache);
+        if ((d & 1) == 0) {
+            bytes[row * (hd >> 1) + (d >> 1)] = (unsigned char)((nib & 0x0Fu) | ((hi & 0x0Fu) << 4));
+        }
+        if ((d & 15) == 0) scales[row * (hd >> 4) + (d >> 4)] = sb;
         return;
     }
     float amax = fabsf(y);
@@ -733,7 +795,7 @@ __device__ __forceinline__ void attn_prep_impl(
     T* __restrict__ v_cache,
     unsigned char* __restrict__ k_scale,
     unsigned char* __restrict__ v_scale,
-    int max_seq, int nh, int nkv, int hd, int q_stride, float eps)
+    int max_seq, int nh, int nkv, int hd, int q_stride, float eps, int kv_fmt)
 {
     extern __shared__ float smem[];
     float* s_y = smem;
@@ -760,7 +822,7 @@ __device__ __forceinline__ void attn_prep_impl(
     if (d >= hd) return;
     if (kind == 2) {
         unsigned int pos = kv_pos_ptr[0];
-        dec_kv_store<T>(v_cache, v_scale, (size_t)head * max_seq + pos, hd, d, y);
+        dec_kv_store<T>(v_cache, v_scale, (size_t)head * max_seq + pos, hd, d, y, kv_fmt);
         return;
     }
     s_y[d] = y;
@@ -791,7 +853,7 @@ __device__ __forceinline__ void attn_prep_impl(
         stf(q_out + (size_t)head * hd + d, out);
     } else {
         unsigned int pos = kv_pos_ptr[0];
-        dec_kv_store<T>(k_cache, k_scale, (size_t)head * max_seq + pos, hd, d, out);
+        dec_kv_store<T>(k_cache, k_scale, (size_t)head * max_seq + pos, hd, d, out, kv_fmt);
     }
 }
 
@@ -801,10 +863,10 @@ extern "C" __global__ void dec_attn_prep_bf16(
     const bf16_t* cos_t, const bf16_t* sin_t, const unsigned int* pos_ptr, int rotary_dim,
     const unsigned int* kv_pos_ptr, bf16_t* q_out, bf16_t* k_cache, bf16_t* v_cache,
     unsigned char* k_scale, unsigned char* v_scale,
-    int max_seq, int nh, int nkv, int hd, int q_stride, float eps)
+    int max_seq, int nh, int nkv, int hd, int q_stride, float eps, int kv_fmt)
 {
     attn_prep_impl<bf16_t>(q_in, k_in, v_in, q_norm_w, k_norm_w, v_norm, cos_t, sin_t, pos_ptr, rotary_dim,
-                           kv_pos_ptr, q_out, k_cache, v_cache, k_scale, v_scale, max_seq, nh, nkv, hd, q_stride, eps);
+                           kv_pos_ptr, q_out, k_cache, v_cache, k_scale, v_scale, max_seq, nh, nkv, hd, q_stride, eps, kv_fmt);
 }
 
 extern "C" __global__ void dec_attn_prep_f16(
@@ -813,8 +875,31 @@ extern "C" __global__ void dec_attn_prep_f16(
     const __half* cos_t, const __half* sin_t, const unsigned int* pos_ptr, int rotary_dim,
     const unsigned int* kv_pos_ptr, __half* q_out, __half* k_cache, __half* v_cache,
     unsigned char* k_scale, unsigned char* v_scale,
-    int max_seq, int nh, int nkv, int hd, int q_stride, float eps)
+    int max_seq, int nh, int nkv, int hd, int q_stride, float eps, int kv_fmt)
 {
     attn_prep_impl<__half>(q_in, k_in, v_in, q_norm_w, k_norm_w, v_norm, cos_t, sin_t, pos_ptr, rotary_dim,
-                           kv_pos_ptr, q_out, k_cache, v_cache, k_scale, v_scale, max_seq, nh, nkv, hd, q_stride, eps);
+                           kv_pos_ptr, q_out, k_cache, v_cache, k_scale, v_scale, max_seq, nh, nkv, hd, q_stride, eps, kv_fmt);
+}
+
+template <typename T>
+__device__ __forceinline__ void logit_scale_softcap_impl(
+    const T* __restrict__ x, T* __restrict__ y, long long n, float scale, float cap)
+{
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = ldf(x + i) * scale;
+    if (cap > 0.f) v = cap * tanhf(v / cap);
+    stf(y + i, v);
+}
+
+extern "C" __global__ void dec_logit_scale_softcap_bf16(
+    const bf16_t* x, bf16_t* y, long long n, float scale, float cap)
+{
+    logit_scale_softcap_impl<bf16_t>(x, y, n, scale, cap);
+}
+
+extern "C" __global__ void dec_logit_scale_softcap_f16(
+    const __half* x, __half* y, long long n, float scale, float cap)
+{
+    logit_scale_softcap_impl<__half>(x, y, n, scale, cap);
 }

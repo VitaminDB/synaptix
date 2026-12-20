@@ -216,7 +216,7 @@ impl Tower {
         }
         let fast_decode = s.device.is_cuda()
             && matches!(s.dtype, DType::BF16 | DType::F16)
-            && Tensor::dec_flash_gqa_supported(s.device, HEAD_DIM, HEADS / KV_HEADS, false);
+            && Tensor::dec_flash_gqa_supported(s.device, HEAD_DIM, HEADS / KV_HEADS, 0);
         Ok(Self {
             layers,
             heads,

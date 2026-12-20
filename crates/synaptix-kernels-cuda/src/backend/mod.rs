@@ -538,7 +538,19 @@ impl Backend for CudaBackend {
         m: usize,
         _stream: &Stream,
     ) -> Result<()> {
-        self.linear_quant_prequant_impl(packed_x, scales_x, w, out, m, _stream)
+        self.linear_quant_prequant_impl(packed_x, scales_x, None, w, out, m, _stream)
+    }
+    fn linear_quant_prequant_scaled(
+        &self,
+        packed_x: &Storage,
+        scales_x: &Storage,
+        row_scale: Option<&Storage>,
+        w: &QuantWeight,
+        out: (&mut Storage, &Layout),
+        m: usize,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.linear_quant_prequant_impl(packed_x, scales_x, row_scale, w, out, m, _stream)
     }
     fn rms_norm(
         &self,
@@ -1049,6 +1061,31 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.flash_attention_mxfp8kv_dev_impl(q, k, v, k_scale, v_scale, t_cache, out, scale, causal, _stream)
     }
+    fn kv_append_quant_nvfp4_dev(
+        &self,
+        dst: (&mut Storage, &Layout),
+        scale_dst: (&mut Storage, &Layout),
+        src: (&Storage, &Layout),
+        seq_pos: (&Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.kv_append_quant_nvfp4_dev_impl(dst, scale_dst, src, seq_pos, _stream)
+    }
+    fn flash_attention_nvfp4kv_dev(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        k_scale: (&Storage, &Layout),
+        v_scale: (&Storage, &Layout),
+        t_cache: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        causal: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.flash_attention_nvfp4kv_dev_impl(q, k, v, k_scale, v_scale, t_cache, out, scale, causal, _stream)
+    }
     fn embed_gather(
         &self,
         table: (&Storage, &Layout),
@@ -1215,6 +1252,32 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.dec_geglu_quant_nvfp4_impl(gate, up, stride, dtype, silu, packed, scales, rows, inter, topk, _stream)
     }
+    fn dec_silu_mul_quant_nvfp4_prescale(
+        &self,
+        gu: &Storage,
+        dtype: DType,
+        packed: &mut Storage,
+        scales: &mut Storage,
+        row_scale: &mut Storage,
+        rows: usize,
+        inter: usize,
+        target: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.dec_silu_mul_quant_nvfp4_prescale_impl(gu, dtype, packed, scales, row_scale, rows, inter, target, _stream)
+    }
+    fn logit_scale_softcap(
+        &self,
+        dtype: DType,
+        x: &Storage,
+        y: &mut Storage,
+        n: usize,
+        scale: f32,
+        cap: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.logit_scale_softcap_impl(dtype, x, y, n, scale, cap, _stream)
+    }
     fn dec_geglu(
         &self,
         gate: (&Storage, usize),
@@ -1325,6 +1388,7 @@ impl Backend for CudaBackend {
         k_cache: &mut Storage,
         v_cache: &mut Storage,
         kv_scales: Option<(&mut Storage, &mut Storage)>,
+        kv_fmt: u8,
         max_seq: usize,
         nh: usize,
         nkv: usize,
@@ -1333,19 +1397,20 @@ impl Backend for CudaBackend {
         eps: f32,
         _stream: &Stream,
     ) -> Result<()> {
-        self.dec_attn_prep_impl(dtype, q, k, v, q_norm, k_norm, v_norm, cos, sin, pos, rotary_dim, kv_pos, q_out, k_cache, v_cache, kv_scales, max_seq, nh, nkv, hd, q_stride, eps, _stream)
+        self.dec_attn_prep_impl(dtype, q, k, v, q_norm, k_norm, v_norm, cos, sin, pos, rotary_dim, kv_pos, q_out, k_cache, v_cache, kv_scales, kv_fmt, max_seq, nh, nkv, hd, q_stride, eps, _stream)
     }
     fn dec_gemv_grouped(
         &self,
         groups: &[(&QuantWeight, usize)],
         x_packed: &Storage,
         x_scales: &Storage,
+        row_scale: Option<&Storage>,
         out: &mut Storage,
         out_dtype: DType,
         router: Option<(&Storage, &Storage, &mut Storage, usize)>,
         _stream: &Stream,
     ) -> Result<()> {
-        self.dec_gemv_grouped_impl(groups, x_packed, x_scales, out, out_dtype, router, _stream)
+        self.dec_gemv_grouped_impl(groups, x_packed, x_scales, row_scale, out, out_dtype, router, _stream)
     }
     fn dec_gemv_indexed(
         &self,
@@ -1371,6 +1436,7 @@ impl Backend for CudaBackend {
         k: &Storage,
         v: &Storage,
         kv_scales: Option<(&Storage, &Storage)>,
+        kv_fmt: u8,
         tkv: &Storage,
         scale: f32,
         window: usize,
@@ -1385,10 +1451,10 @@ impl Backend for CudaBackend {
         out_mx: Option<(&mut Storage, &mut Storage)>,
         _stream: &Stream,
     ) -> Result<()> {
-        self.dec_flash_gqa_impl(dtype, q, k, v, kv_scales, tkv, scale, window, cap, nh, nkv, hd, splits, parts, gate, out, out_mx, _stream)
+        self.dec_flash_gqa_impl(dtype, q, k, v, kv_scales, kv_fmt, tkv, scale, window, cap, nh, nkv, hd, splits, parts, gate, out, out_mx, _stream)
     }
-    fn dec_flash_gqa_supported(&self, hd: usize, nrep: usize, kv_mx: bool) -> bool {
-        self.dec_flash_gqa_supported_impl(hd, nrep, kv_mx)
+    fn dec_flash_gqa_supported(&self, hd: usize, nrep: usize, kv_fmt: u8) -> bool {
+        self.dec_flash_gqa_supported_impl(hd, nrep, kv_fmt)
     }
     fn embed_gather_nvfp4(
         &self,
@@ -1439,6 +1505,30 @@ impl Backend for CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         self.flash_attention_mxfp8kv_impl(q, k, v, k_scale, v_scale, out, scale, causal, _stream)
+    }
+    fn kv_append_quant_nvfp4(
+        &self,
+        dst: (&mut Storage, &Layout),
+        scale_dst: (&mut Storage, &Layout),
+        src: (&Storage, &Layout),
+        seq_pos: usize,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.kv_append_quant_nvfp4_impl(dst, scale_dst, src, seq_pos, _stream)
+    }
+    fn flash_attention_nvfp4kv(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        k_scale: (&Storage, &Layout),
+        v_scale: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        causal: bool,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.flash_attention_nvfp4kv_impl(q, k, v, k_scale, v_scale, out, scale, causal, _stream)
     }
     fn linear_attn_decode_step(
         &self,
@@ -1692,6 +1782,31 @@ impl Backend for CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         self.pixel_shuffle_crop_bias_impl(input, bias, out, stride, pad, _stream)
+    }
+    fn dflash_block_conv(
+        &self,
+        x: (&Storage, &Layout),
+        delta: (&Storage, &Layout),
+        base: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        bs: usize,
+        h: usize,
+        taps: usize,
+        groups: usize,
+        group: usize,
+        side: usize,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.dflash_block_conv_impl(x, delta, base, out, bs, h, taps, groups, group, side, _stream)
+    }
+    fn linear_quant_w4a16_grouped(
+        &self,
+        x: (&Storage, &Layout),
+        weights: &[&QuantWeight],
+        outs: &mut [(&mut Storage, &Layout)],
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.linear_quant_w4a16_grouped_impl(x, weights, outs, _stream)
     }
     fn reduce(
         &self,

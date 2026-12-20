@@ -13,6 +13,7 @@ pub enum QuantLinear {
 }
 
 const F16_TARGET: f32 = 64.0;
+const NVFP4_BF16_TARGET: f32 = 2688.0;
 
 fn prescale_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -28,27 +29,21 @@ fn quant_matmul(x: &Tensor, w: &QuantWeight) -> Result<Tensor> {
     quant_matmul_target(x, w, F16_TARGET)
 }
 
-/// `target` — к какому максимуму приводится вход перед GEMM в F16. Выход
-/// такого GEMM тоже F16: `|y| ≤ target·‖w_row‖₁`, и при огромных активациях
-/// (остаточный поток Qwen-Image ~10⁹) цель 64 даёт inf на выходе.
 fn quant_matmul_target(x: &Tensor, w: &QuantWeight, target: f32) -> Result<Tensor> {
     let in_dt = x.dtype();
     if in_dt == DType::F16 {
         return x.linear_quant(w);
     }
-    // Q8Row (CPU): активации квантуются в int8 блоками по 32 со своей шкалой внутри ядра,
-    // выход — в типе входа (F32/BF16). Предмасштаб и F16-круг (abs/max/умножения, приведения
-    // туда-обратно и F16-округление выхода) не нужны и стоили дороже самого GEMM.
     if w.dtype() == DType::Q8Row && x.device().is_cpu() {
         return x.linear_quant(w);
     }
-    // MXFP8 с BF16-активацией: квант и GEMM нативные, выход BF16. Пред-
-    // масштаб не нужен — E8M0-шкалы блоков (2^±127) не насыщаются, в отличие
-    // от e4m3-шкал NVFP4, а BF16-выход не переполняется.
     if in_dt == DType::BF16 && matches!(w.dtype(), DType::MXFP8 | DType::MXFP6) {
         if let Ok(y) = x.linear_quant(w) {
             return Ok(y);
         }
+    }
+    if in_dt == DType::BF16 && w.dtype() == DType::NVFP4 && w.is_a16() && x.device().is_cuda() {
+        return x.linear_quant(w);
     }
     let native = in_dt == DType::BF16 && w.dtype() == DType::NVFP4 && !nvfp4_weight_only();
     if !prescale_enabled() {
@@ -57,22 +52,18 @@ fn quant_matmul_target(x: &Tensor, w: &QuantWeight, target: f32) -> Result<Tenso
         }
         return x.to_dtype(DType::F16)?.linear_quant(w)?.to_dtype(in_dt);
     }
-    // NVFP4 с BF16: предмасштаб одним проходом (amax) прямо в квант и
-    // prequant-GEMM — бит-в-бит с цепочкой ниже, без abs/max/broadcast_mul по x.
     if native && x.rank() >= 1 {
         let k = *x.dims().last().unwrap_or(&0);
-        if let Ok((p, sc, scale)) = x.nvfp4_prescale_quant(target) {
+        let eff_target = if target == F16_TARGET { NVFP4_BF16_TARGET } else { target };
+        if let Ok((p, sc, row_scale)) = x.nvfp4_prescale_quant(eff_target) {
             let m = x.numel() / k.max(1);
-            if let Ok(y) = p.linear_quant_prequant(&sc, w, m, in_dt) {
+            if let Ok(y) = p.linear_quant_prequant_scaled(&sc, Some(&row_scale), w, m, in_dt) {
                 let mut dims = x.dims().to_vec();
                 *dims.last_mut().unwrap() = w.n();
-                return y.reshape(dims)?.broadcast_mul(&scale);
+                return y.reshape(dims);
             }
         }
     }
-    // max|x| в два этапа: по строкам (быстрое ядро reduce_rows), затем по
-    // столбцу максимумов — одна общая редукция по всему тензору шла через
-    // generic-путь и на больших активациях стоила больше самих квант-GEMM.
     let scale = match x
         .abs()
         .and_then(|t| if t.rank() >= 2 { t.max_keepdim(t.rank() - 1) } else { Ok(t) })
@@ -97,18 +88,16 @@ fn quant_matmul_target(x: &Tensor, w: &QuantWeight, target: f32) -> Result<Tenso
 }
 
 impl QuantLinear {
-    /// Несколько проекций одного входа (q/k/v, gate/up): вход квантуется один
-    /// раз и идёт в prequant-GEMM каждой — бит-в-бит с отдельными `forward`
-    /// (у них одинаковый вход → одинаковые шкала и квант). Иначе — по одной.
     pub fn forward_many(x: &Tensor, ls: &[&QuantLinear]) -> Result<Vec<Tensor>> {
         let dt = ls.iter().map(|l| l.quant_dtype()).collect::<Vec<_>>();
         let same = dt.first().copied().flatten().filter(|d| dt.iter().all(|x| *x == Some(*d)));
         let k = *x.dims().last().unwrap_or(&0);
-        if let (Some(q), DType::BF16, true) = (same, x.dtype(), ls.len() > 1 && k > 0) {
+        let any_a16 = ls.iter().any(|l| matches!(l, QuantLinear::Quant { w, .. } if w.is_a16()));
+        if let (Some(q), DType::BF16, true) = (same, x.dtype(), ls.len() > 1 && k > 0 && !any_a16) {
             let m = x.numel() / k;
             let shared = match q {
                 DType::NVFP4 if prescale_enabled() && !nvfp4_weight_only() => {
-                    x.nvfp4_prescale_quant(F16_TARGET).ok().map(|(p, s, sc)| (p, s, Some(sc)))
+                    x.nvfp4_prescale_quant(NVFP4_BF16_TARGET).ok().map(|(p, s, sc)| (p, s, Some(sc)))
                 }
                 DType::MXFP8 | DType::MXFP6 if m > 4 => x.mxfp8_quantize_act().ok().map(|(p, s)| (p, s, None)),
                 _ => None,
@@ -119,10 +108,7 @@ impl QuantLinear {
                     let QuantLinear::Quant { w, bias } = l else { unreachable!() };
                     let mut dims = x.dims().to_vec();
                     *dims.last_mut().unwrap() = w.n();
-                    let mut y = p.linear_quant_prequant(&s, w, m, DType::BF16)?.reshape(dims)?;
-                    if let Some(sc) = &scale {
-                        y = y.broadcast_mul(sc)?;
-                    }
+                    let mut y = p.linear_quant_prequant_scaled(&s, scale.as_ref(), w, m, DType::BF16)?.reshape(dims)?;
                     if let Some(b) = bias {
                         y = y.broadcast_add(b)?;
                     }

@@ -20,24 +20,24 @@ use crate::tensor::Tensor;
 /// (пары `(2i, 2i+1)`, таблицы `cos`/`sin` вида `[c0, c0, c1, c1, …]`).
 pub const DEC_ROPE_INTERLEAVED: usize = 1 << 30;
 
-/// В каком виде нужна норма от `hidden`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DecOutFmt {
     Bf16,
     Nvfp4,
+    Nvfp4Prescale(f32),
     Mxfp8,
 }
 
-/// Выход нормы: bf16-строка либо квант-пара `(packed, scales)`.
 pub enum DecOut {
     Bf16(Tensor),
     Quant(Tensor, Tensor),
+    QuantScaled(Tensor, Tensor, Tensor),
 }
 
 impl DecOut {
     pub fn pair(&self) -> Option<(&Tensor, &Tensor)> {
         match self {
-            DecOut::Quant(p, s) => Some((p, s)),
+            DecOut::Quant(p, s) | DecOut::QuantScaled(p, s, _) => Some((p, s)),
             DecOut::Bf16(_) => None,
         }
     }
@@ -91,25 +91,31 @@ impl Tensor {
         let hidden_layout = hidden_in.layout.clone();
         let mut hidden_st = alloc(backend, dev, dt.bytes_for_numel(h))?;
 
-        // Буферы выходов по форматам (`Bf16` — строка в типе счёта).
-        let mut bufs: Vec<(Storage, Option<Storage>)> = Vec::with_capacity(outs.len());
+        let mut bufs: Vec<(Storage, Option<Storage>, Option<Storage>)> = Vec::with_capacity(outs.len());
         for (_, fmt) in outs {
             match fmt {
-                DecOutFmt::Bf16 => bufs.push((alloc(backend, dev, dt.bytes_for_numel(h))?, None)),
+                DecOutFmt::Bf16 => bufs.push((alloc(backend, dev, dt.bytes_for_numel(h))?, None, None)),
                 DecOutFmt::Nvfp4 => {
                     let (pb, sb) = nvfp4_pair_bytes(1, h);
-                    bufs.push((alloc(backend, dev, pb)?, Some(alloc(backend, dev, sb)?)));
+                    bufs.push((alloc(backend, dev, pb)?, Some(alloc(backend, dev, sb)?), None));
                 }
-                DecOutFmt::Mxfp8 => bufs.push((alloc(backend, dev, h)?, Some(alloc(backend, dev, h / 32)?))),
+                DecOutFmt::Nvfp4Prescale(_) => {
+                    let (pb, sb) = nvfp4_pair_bytes(1, h);
+                    bufs.push((alloc(backend, dev, pb)?, Some(alloc(backend, dev, sb)?), Some(alloc(backend, dev, 4)?)));
+                }
+                DecOutFmt::Mxfp8 => bufs.push((alloc(backend, dev, h)?, Some(alloc(backend, dev, h / 32)?), None)),
             }
         }
         {
             let mut specs: Vec<DecNormSpec<'_>> = Vec::with_capacity(outs.len());
-            for ((w, fmt), (a, b)) in outs.iter().zip(bufs.iter_mut()) {
-                let out = match (fmt, b) {
-                    (DecOutFmt::Bf16, _) => DecNormOut::Bf16(a),
-                    (DecOutFmt::Nvfp4, Some(s)) => DecNormOut::Nvfp4 { packed: a, scales: s },
-                    (DecOutFmt::Mxfp8, Some(s)) => DecNormOut::Mxfp8 { packed: a, scales: s },
+            for ((w, fmt), (a, b, rs)) in outs.iter().zip(bufs.iter_mut()) {
+                let out = match (fmt, b, rs) {
+                    (DecOutFmt::Bf16, _, _) => DecNormOut::Bf16(a),
+                    (DecOutFmt::Nvfp4, Some(s), _) => DecNormOut::Nvfp4 { packed: a, scales: s },
+                    (DecOutFmt::Nvfp4Prescale(target), Some(s), Some(r)) => {
+                        DecNormOut::Nvfp4Prescale { packed: a, scales: s, row_scale: r, target: *target }
+                    }
+                    (DecOutFmt::Mxfp8, Some(s), _) => DecNormOut::Mxfp8 { packed: a, scales: s },
                     _ => unreachable!(),
                 };
                 specs.push(DecNormSpec { weight: &w.storage, out });
@@ -130,13 +136,21 @@ impl Tensor {
         }
         let hidden = Tensor::from_parts(Arc::new(hidden_st), hidden_layout);
         let mut res = Vec::with_capacity(outs.len());
-        for ((_, fmt), (a, b)) in outs.iter().zip(bufs) {
-            res.push(match (fmt, b) {
-                (DecOutFmt::Bf16, _) => DecOut::Bf16(Tensor::from_parts(
+        for ((_, fmt), (a, b, rs)) in outs.iter().zip(bufs) {
+            res.push(match (fmt, b, rs) {
+                (DecOutFmt::Bf16, _, _) => DecOut::Bf16(Tensor::from_parts(
                     Arc::new(a),
                     Layout::contiguous(Shape::new(vec![1usize, h]), dt),
                 )),
-                (_, Some(s)) => {
+                (DecOutFmt::Nvfp4Prescale(_), Some(s), Some(r)) => {
+                    let (pb, sb) = nvfp4_pair_bytes(1, h);
+                    DecOut::QuantScaled(
+                        Tensor::from_parts(Arc::new(a), u8_layout(pb)),
+                        Tensor::from_parts(Arc::new(s), u8_layout(sb)),
+                        Tensor::from_parts(Arc::new(r), Layout::contiguous(Shape::new(vec![1usize]), DType::F32)),
+                    )
+                }
+                (_, Some(s), _) => {
                     let (pb, sb) = match fmt {
                         DecOutFmt::Nvfp4 => nvfp4_pair_bytes(1, h),
                         _ => (h, h / 32),
@@ -150,6 +164,64 @@ impl Tensor {
             });
         }
         Ok((hidden, res))
+    }
+
+    pub fn dec_silu_mul_quant_nvfp4_prescale(&self, inter: usize, target: f32) -> Result<(Tensor, Tensor, Tensor)> {
+        let dt = self.dtype();
+        if !matches!(dt, DType::BF16 | DType::F16) {
+            return Err(SynaptixError::Unsupported("dec_silu_mul_quant_nvfp4_prescale: F16|BF16"));
+        }
+        if self.numel() != 2 * inter {
+            return Err(SynaptixError::Unsupported("dec_silu_mul_quant_nvfp4_prescale: numel != 2*inter"));
+        }
+        let dev = self.device();
+        let backend = registry::backend_for(dev)?;
+        let gu = row_tensor(self, "gu")?;
+        let (pb, sb) = nvfp4_pair_bytes(1, inter);
+        let mut p = alloc(backend, dev, pb)?;
+        let mut s = alloc(backend, dev, sb)?;
+        let mut rs = alloc(backend, dev, 4)?;
+        let stream = Stream::default_for(dev)?;
+        backend.dec_silu_mul_quant_nvfp4_prescale(
+            &gu.storage,
+            dt,
+            &mut p,
+            &mut s,
+            &mut rs,
+            1,
+            inter,
+            target,
+            &stream,
+        )?;
+        Ok((
+            Tensor::from_parts(Arc::new(p), u8_layout(pb)),
+            Tensor::from_parts(Arc::new(s), u8_layout(sb)),
+            Tensor::from_parts(Arc::new(rs), Layout::contiguous(Shape::new(vec![1usize]), DType::F32)),
+        ))
+    }
+
+    pub fn logit_scale_softcap(&self, scale: f32, cap: f32) -> Result<Tensor> {
+        let dt = self.dtype();
+        if matches!(dt, DType::BF16 | DType::F16) && self.device().is_cuda() {
+            let x = if self.is_contiguous() && self.layout.byte_offset() == 0 {
+                self.clone()
+            } else {
+                self.contiguous()?
+            };
+            let n = x.numel();
+            let dev = x.device();
+            let backend = registry::backend_for(dev)?;
+            let mut y = alloc(backend, dev, dt.bytes_for_numel(n))?;
+            let stream = Stream::default_for(dev)?;
+            if backend.logit_scale_softcap(dt, &x.storage, &mut y, n, scale, cap, &stream).is_ok() {
+                return Ok(Tensor::from_parts(Arc::new(y), Layout::contiguous(x.layout.shape().clone(), dt)));
+            }
+        }
+        let mut t = if scale != 1.0 { self.mul_scalar(scale)? } else { self.clone() };
+        if cap > 0.0 {
+            t = t.mul_scalar(1.0 / cap)?.tanh()?.mul_scalar(cap)?;
+        }
+        Ok(t)
     }
 
     /// Хвост FFN-части блока. `self` — выход плотного MLP (у Qwen-MoE —
@@ -496,26 +568,35 @@ impl Tensor {
             return Err(SynaptixError::NonContiguous);
         }
         let kd = k_cache.dims().to_vec();
-        if kd.len() != 4 || kd[0] != 1 || kd[1] != nkv || kd[3] != hd || v_cache.dims() != kd.as_slice() {
-            return Err(SynaptixError::Unsupported("dec_attn_prep: кэш [1, nkv, max_seq, hd]"));
+        if kd.len() != 4 || kd[0] != 1 || kd[1] != nkv || v_cache.dims() != kd.as_slice() {
+            return Err(SynaptixError::Unsupported("dec_attn_prep: кэш [1, nkv, max_seq, *]"));
         }
         let max_seq = kd[2];
-        match &kv_scales {
+        let kv_fmt: u8 = match &kv_scales {
             Some((ks, vs)) => {
-                if k_cache.dtype() != DType::MXFP8 || v_cache.dtype() != DType::MXFP8 {
-                    return Err(SynaptixError::Unsupported("dec_attn_prep: масштабы — для кэша MXFP8"));
-                }
-                let sd = [1usize, nkv, max_seq, hd / 32];
-                if ks.dims() != sd || vs.dims() != sd || ks.dtype() != DType::U8 || vs.dtype() != DType::U8 {
-                    return Err(SynaptixError::Unsupported("dec_attn_prep: масштабы [1, nkv, max_seq, hd/32] U8"));
+                if k_cache.dtype() == DType::MXFP8 && v_cache.dtype() == DType::MXFP8 {
+                    let sd = [1usize, nkv, max_seq, hd / 32];
+                    if kd[3] != hd || ks.dims() != sd || vs.dims() != sd || ks.dtype() != DType::U8 || vs.dtype() != DType::U8 {
+                        return Err(SynaptixError::Unsupported("dec_attn_prep: MXFP8 [1, nkv, max_seq, hd] + масштабы [1, nkv, max_seq, hd/32]"));
+                    }
+                    1
+                } else if k_cache.dtype() == DType::U8 && v_cache.dtype() == DType::U8 {
+                    let sd = [1usize, nkv, max_seq, hd / 16];
+                    if kd[3] != hd / 2 || ks.dims() != sd || vs.dims() != sd || ks.dtype() != DType::U8 || vs.dtype() != DType::U8 {
+                        return Err(SynaptixError::Unsupported("dec_attn_prep: NVFP4 [1, nkv, max_seq, hd/2] + масштабы [1, nkv, max_seq, hd/16]"));
+                    }
+                    2
+                } else {
+                    return Err(SynaptixError::Unsupported("dec_attn_prep: масштабы — для кэша MXFP8 или NVFP4"));
                 }
             }
             None => {
-                if k_cache.dtype() != dtype || v_cache.dtype() != dtype {
-                    return Err(SynaptixError::Unsupported("dec_attn_prep: кэш в типе активаций"));
+                if kd[3] != hd || k_cache.dtype() != dtype || v_cache.dtype() != dtype {
+                    return Err(SynaptixError::Unsupported("dec_attn_prep: кэш [1, nkv, max_seq, hd] в типе активаций"));
                 }
+                0
             }
-        }
+        };
         if cos.dtype() != dtype || sin.dtype() != dtype || pos.dtype() != DType::U32 || kv_pos.dtype() != DType::U32 {
             return Err(SynaptixError::Unsupported("dec_attn_prep: cos/sin в типе активаций, позиции U32"));
         }
@@ -564,6 +645,7 @@ impl Tensor {
                 kc,
                 vc,
                 scales,
+                kv_fmt,
                 max_seq,
                 nh,
                 nkv,
@@ -579,9 +661,6 @@ impl Tensor {
         ))
     }
 
-    /// Групповой GEMV от общей квант-пары: выход `[1, ΣN]` в `out_dtype`,
-    /// блоки групп подряд. `router = Some((w F32[e, K], x BF16[K]))` — логиты
-    /// роутера MoE тем же запуском (второй элемент результата, F32[e]).
     pub fn dec_gemv_grouped(
         groups: &[&QuantWeight],
         x_packed: &Tensor,
@@ -589,23 +668,33 @@ impl Tensor {
         out_dtype: DType,
         router: Option<(&Tensor, &Tensor)>,
     ) -> Result<(Tensor, Option<Tensor>)> {
-        groups.first().ok_or(SynaptixError::Unsupported("dec_gemv_grouped: пустая группа"))?;
-        if groups.iter().any(|w| w.has_global()) {
-            // Коды без множителя крупнее веса в 1/global раз: F16-выход
-            // переполнился бы — считаем в BF16 и применяем множители.
-            let (y, logits) = Self::dec_gemv_grouped_raw(groups, x_packed, x_scales, DType::BF16, router)?;
+        Self::dec_gemv_grouped_scaled(groups, x_packed, x_scales, None, out_dtype, router)
+    }
+
+    pub fn dec_gemv_grouped_scaled(
+        groups: &[&QuantWeight],
+        x_packed: &Tensor,
+        x_scales: &Tensor,
+        row_scale: Option<&Tensor>,
+        out_dtype: DType,
+        router: Option<(&Tensor, &Tensor)>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let first = groups.first().ok_or(SynaptixError::Unsupported("dec_gemv_grouped: пустая группа"))?;
+        if first.dtype() != DType::NVFP4 && groups.iter().any(|w| w.has_global()) {
+            let (y, logits) = Self::dec_gemv_grouped_raw(groups, x_packed, x_scales, row_scale, DType::BF16, router)?;
             let segs: Vec<(usize, f32)> = groups.iter().map(|w| (w.n(), w.global())).collect();
             let y = crate::tensor::quant::apply_globals(y, &segs)?;
             let y = if out_dtype == DType::BF16 { y } else { y.to_dtype(out_dtype)? };
             return Ok((y, logits));
         }
-        Self::dec_gemv_grouped_raw(groups, x_packed, x_scales, out_dtype, router)
+        Self::dec_gemv_grouped_raw(groups, x_packed, x_scales, row_scale, out_dtype, router)
     }
 
     fn dec_gemv_grouped_raw(
         groups: &[&QuantWeight],
         x_packed: &Tensor,
         x_scales: &Tensor,
+        row_scale: Option<&Tensor>,
         out_dtype: DType,
         router: Option<(&Tensor, &Tensor)>,
     ) -> Result<(Tensor, Option<Tensor>)> {
@@ -638,7 +727,16 @@ impl Tensor {
             (Some((w, x)), Some((lg, e))) => Some((&*w.storage, &*x.storage, lg, *e)),
             _ => None,
         };
-        backend.dec_gemv_grouped(&specs, &x_packed.storage, &x_scales.storage, &mut out, out_dtype, router_arg, &stream)?;
+        backend.dec_gemv_grouped(
+            &specs,
+            &x_packed.storage,
+            &x_scales.storage,
+            row_scale.map(|t| &*t.storage),
+            &mut out,
+            out_dtype,
+            router_arg,
+            &stream,
+        )?;
         let logits = logits.map(|(lg, e)| {
             Tensor::from_parts(Arc::new(lg), Layout::contiguous(Shape::new(vec![e]), DType::F32))
         });
@@ -744,17 +842,10 @@ pub fn dec_flash_gqa_partials(nrep: usize, splits: usize) -> usize {
 }
 
 impl Tensor {
-    /// Годится ли `dec_flash_gqa` для такой геометрии на этом устройстве.
-    pub fn dec_flash_gqa_supported(dev: crate::device::Device, hd: usize, nrep: usize, kv_mx: bool) -> bool {
-        registry::backend_for(dev).map(|b| b.dec_flash_gqa_supported(hd, nrep, kv_mx)).unwrap_or(false)
+    pub fn dec_flash_gqa_supported(dev: crate::device::Device, hd: usize, nrep: usize, kv_fmt: u8) -> bool {
+        registry::backend_for(dev).map(|b| b.dec_flash_gqa_supported(hd, nrep, kv_fmt)).unwrap_or(false)
     }
 
-    /// Flash-decode одного запроса с GQA. `self` — q `[1, nh, 1, hd]` bf16/f16,
-    /// `k`/`v` — кэши `[1, nkv, cap, hd]` того же типа либо MXFP8 с масштабами
-    /// `kv_scales` `[1, nkv, cap, hd/32]` U8, `tkv` — U32[1], `window` —
-    /// `Some(w)` для sliding-слоя. `gate = Some((t, off, stride))` — выходной
-    /// гейт: y[h, d] ·= sigmoid(t[off + h·stride + d]). Возвращает строку
-    /// `[1, nh, 1, hd]` в типе q и/или MXFP8-пару под o_proj.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn dec_flash_gqa(
         &self,
@@ -775,26 +866,38 @@ impl Tensor {
         }
         let (nh, hd) = (self.dims()[1], self.dims()[3]);
         let kd = k.dims();
-        if kd.len() != 4 || kd[0] != 1 || kd[3] != hd || v.dims() != kd {
-            return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш [1, nkv, cap, hd]"));
+        if kd.len() != 4 || kd[0] != 1 || v.dims() != kd {
+            return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш [1, nkv, cap, *]"));
         }
         let (nkv, cap) = (kd[1], kd[2]);
-        match kv_scales {
+        let kv_fmt: u8 = match kv_scales {
             Some((ks, vs)) => {
-                let sd = [1usize, nkv, cap, hd / 32];
-                if k.dtype() != DType::MXFP8 || v.dtype() != DType::MXFP8 || ks.dims() != sd || vs.dims() != sd {
-                    return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш MXFP8 с масштабами [1, nkv, cap, hd/32]"));
-                }
                 if !ks.is_contiguous() || !vs.is_contiguous() {
                     return Err(SynaptixError::NonContiguous);
                 }
-            }
-            None => {
-                if k.dtype() != dtype || v.dtype() != dtype {
-                    return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш в типе q"));
+                if k.dtype() == DType::MXFP8 && v.dtype() == DType::MXFP8 {
+                    let sd = [1usize, nkv, cap, hd / 32];
+                    if kd[3] != hd || ks.dims() != sd || vs.dims() != sd {
+                        return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш MXFP8 с масштабами [1, nkv, cap, hd/32]"));
+                    }
+                    1
+                } else if k.dtype() == DType::U8 && v.dtype() == DType::U8 {
+                    let sd = [1usize, nkv, cap, hd / 16];
+                    if kd[3] != hd / 2 || ks.dims() != sd || vs.dims() != sd || ks.dtype() != DType::U8 || vs.dtype() != DType::U8 {
+                        return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш NVFP4 с масштабами [1, nkv, cap, hd/16]"));
+                    }
+                    2
+                } else {
+                    return Err(SynaptixError::Unsupported("dec_flash_gqa: масштабы для MXFP8 или NVFP4"));
                 }
             }
-        }
+            None => {
+                if kd[3] != hd || k.dtype() != dtype || v.dtype() != dtype {
+                    return Err(SynaptixError::Unsupported("dec_flash_gqa: кэш [1, nkv, cap, hd] в типе q"));
+                }
+                0
+            }
+        };
         if nkv == 0 || nh % nkv != 0 {
             return Err(SynaptixError::Unsupported("dec_flash_gqa: nh кратно nkv"));
         }
@@ -828,6 +931,7 @@ impl Tensor {
             &k.storage,
             &v.storage,
             kv_scales.map(|(ks, vs)| (&*ks.storage, &*vs.storage)),
+            kv_fmt,
             &tkv.storage,
             scale,
             window.unwrap_or(0),

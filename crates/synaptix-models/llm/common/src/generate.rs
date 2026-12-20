@@ -351,6 +351,281 @@ impl TokenSampler {
         self.context.push(tok);
         self.step += 1;
     }
+
+    pub fn prefilter_batch(&mut self, logits: &Tensor) -> Result<Option<BatchPrefilter>, ModelError> {
+        let Some(_mode) = self.prefilter else { return Ok(None) };
+        if self.constraint.is_some() || !logits.device().is_cuda() {
+            return Ok(None);
+        }
+        let dims = logits.dims();
+        if dims.len() != 2 {
+            return Ok(None);
+        }
+        let (rows, vocab) = (dims[0], dims[1]);
+        if rows == 0 || vocab <= PREFILTER_CANDIDATES {
+            return Ok(None);
+        }
+        let e = |e: synaptix_core::error::SynaptixError| ModelError::Forward(e.to_string());
+        let dev = logits.device();
+        let f32_lg = logits.to_dtype(DType::F32).and_then(|t| t.contiguous()).map_err(e)?;
+        let valid = Tensor::from_vec(vec![vocab as u32; rows], vec![rows], dev).map_err(e)?;
+        let ids_dev = f32_lg.topk_wide(&valid, PREFILTER_CANDIDATES).map_err(e)?;
+        let ids = ids_dev
+            .to_device(synaptix_core::device::Device::Cpu)
+            .and_then(|t| t.flatten_all())
+            .and_then(|t| t.to_vec1::<u32>())
+            .map_err(e)?;
+        if ids.iter().any(|&i| i as usize >= vocab) {
+            return Ok(None);
+        }
+        let k = PREFILTER_CANDIDATES;
+        let flat_ids: Vec<u32> = ids
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| ((j / k) * vocab) as u32 + i)
+            .collect();
+        let flat_dev = Tensor::from_vec(flat_ids, vec![rows * k], dev).map_err(e)?;
+        let vals = f32_lg
+            .reshape(vec![rows * vocab])
+            .and_then(|t| t.index_select(0, &flat_dev))
+            .and_then(|t| t.to_vec1::<f32>())
+            .map_err(e)?;
+        Ok(Some(BatchPrefilter { ids, vals, k }))
+    }
+
+    pub fn row_probs(
+        &mut self,
+        logits_2d: &Tensor,
+        prefilter: Option<&BatchPrefilter>,
+        row: usize,
+    ) -> Result<SparseOrDenseProbs, ModelError> {
+        if let (Some(mode), Some(pf)) = (self.prefilter, prefilter) {
+            let off = row * pf.k;
+            let ids = &pf.ids[off..off + pf.k];
+            let vals = &pf.vals[off..off + pf.k];
+            let floor = vals.iter().copied().fold(f32::INFINITY, f32::min);
+            let window = self.penalty_ids();
+            let slot: std::collections::HashMap<u32, usize> =
+                ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            let mut counts = vec![0u32; ids.len()];
+            for t in &window {
+                if let Some(&i) = slot.get(t) {
+                    counts[i] += 1;
+                }
+            }
+            let sound = match mode {
+                PrefilterMode::TopK(k) => {
+                    vals.iter()
+                        .zip(&counts)
+                        .filter(|(v, c)| **c == 0 && v.is_finite() && **v > floor)
+                        .count()
+                        >= k
+                }
+                PrefilterMode::MinP { temp, log_min_p } => {
+                    let max_clean = vals
+                        .iter()
+                        .zip(&counts)
+                        .filter(|(v, c)| **c == 0 && v.is_finite())
+                        .map(|(v, _)| *v)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let cutoff = max_clean + temp.max(1e-6) * log_min_p - 1e-4;
+                    max_clean.is_finite() && floor < cutoff
+                }
+            };
+            if sound {
+                let mut compact = vals.to_vec();
+                let compact_ids: Vec<u32> = counts
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, c)| std::iter::repeat_n(i as u32, *c as usize))
+                    .collect();
+                let ctx = ProcessorContext { input_ids: compact_ids, step: self.step, batch_idx: 0 };
+                self.pipeline
+                    .process(&mut compact, &ctx)
+                    .map_err(|e| ModelError::Forward(e.to_string()))?;
+                let max = compact.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for x in compact.iter_mut() {
+                    *x = if x.is_finite() { (*x - max).exp() } else { 0.0 };
+                    sum += *x;
+                }
+                let mut entries = Vec::with_capacity(compact.len());
+                if sum > 0.0 {
+                    let inv = 1.0 / sum;
+                    for (&id, &v) in ids.iter().zip(&compact) {
+                        let p = v * inv;
+                        if p > 0.0 {
+                            entries.push((id, p));
+                        }
+                    }
+                }
+                return Ok(SparseOrDenseProbs::Sparse(entries));
+            }
+        }
+        let r = logits_2d
+            .narrow(0, row, 1)
+            .map_err(|e| ModelError::Forward(e.to_string()))?;
+        Ok(SparseOrDenseProbs::Dense(self.probs(&r)?))
+    }
+
+    pub fn sample_from_sparse_or_dense(&mut self, p: &SparseOrDenseProbs) -> u32 {
+        match p {
+            SparseOrDenseProbs::Dense(v) => self.sample_from_probs(v),
+            SparseOrDenseProbs::Sparse(entries) => {
+                let u = self.rng.next_f32_uniform();
+                let mut acc = 0.0f32;
+                for &(id, pr) in entries {
+                    acc += pr;
+                    if u <= acc {
+                        return id;
+                    }
+                }
+                entries
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(id, _)| *id)
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    pub fn decide_speculative(
+        &mut self,
+        p: &SparseOrDenseProbs,
+        draft_tok: u32,
+        q: &[(u32, f32)],
+    ) -> (u32, bool) {
+        let pi = p.prob_of(draft_tok);
+        let qi = q
+            .iter()
+            .find(|(id, _)| *id == draft_tok)
+            .map(|(_, pr)| *pr)
+            .unwrap_or(0.0);
+        if qi > 0.0 && self.rng.next_f32_uniform() < (pi / qi).min(1.0) {
+            return (draft_tok, true);
+        }
+        let u = self.rng.next_f32_uniform();
+        let tok = p.sample_residual(q, u).unwrap_or_else(|| self.sample_from_sparse_or_dense(p));
+        (tok, false)
+    }
+}
+
+pub struct BatchPrefilter {
+    ids: Vec<u32>,
+    vals: Vec<f32>,
+    k: usize,
+}
+
+pub enum SparseOrDenseProbs {
+    Sparse(Vec<(u32, f32)>),
+    Dense(Vec<f32>),
+}
+
+impl SparseOrDenseProbs {
+    pub fn prob_of(&self, tok: u32) -> f32 {
+        match self {
+            Self::Sparse(entries) => entries
+                .iter()
+                .find(|(id, _)| *id == tok)
+                .map(|(_, p)| *p)
+                .unwrap_or(0.0),
+            Self::Dense(v) => v.get(tok as usize).copied().unwrap_or(0.0),
+        }
+    }
+
+    pub fn sample_residual(&self, q: &[(u32, f32)], u: f32) -> Option<u32> {
+        match self {
+            Self::Sparse(entries) => {
+                let mut resid: Vec<(u32, f32)> = Vec::with_capacity(entries.len());
+                let mut sum = 0.0f32;
+                for &(id, pv) in entries {
+                    let qv = q.iter().find(|(qid, _)| *qid == id).map(|(_, pr)| *pr).unwrap_or(0.0);
+                    let d = (pv - qv).max(0.0);
+                    if d > 0.0 {
+                        resid.push((id, d));
+                        sum += d;
+                    }
+                }
+                if sum <= 0.0 {
+                    return None;
+                }
+                let target = u * sum;
+                let mut acc = 0.0f32;
+                for &(id, d) in &resid {
+                    acc += d;
+                    if target <= acc {
+                        return Some(id);
+                    }
+                }
+                resid.last().map(|(id, _)| *id)
+            }
+            Self::Dense(p) => {
+                let mut resid = p.clone();
+                for &(id, qv) in q {
+                    if let Some(slot) = resid.get_mut(id as usize) {
+                        *slot = (*slot - qv).max(0.0);
+                    }
+                }
+                let sum: f32 = resid.iter().sum();
+                if sum <= 0.0 {
+                    return None;
+                }
+                let target = u * sum;
+                let mut acc = 0.0f32;
+                for (i, &d) in resid.iter().enumerate() {
+                    acc += d;
+                    if target <= acc {
+                        return Some(i as u32);
+                    }
+                }
+                resid
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+            }
+        }
+    }
+}
+
+pub fn argmax_rows_gpu(logits: &Tensor) -> Result<Vec<u32>, ModelError> {
+    let e = |e: synaptix_core::error::SynaptixError| ModelError::Forward(e.to_string());
+    let dims = logits.dims().to_vec();
+    let vocab = *dims.last().ok_or_else(|| ModelError::Shape("argmax_rows: empty shape".into()))?;
+    let rows = logits.numel() / vocab.max(1);
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    if logits.device().is_cuda() && vocab > 1 {
+        let dev = logits.device();
+        let f32_lg = logits
+            .to_dtype(DType::F32)
+            .and_then(|t| t.contiguous())
+            .and_then(|t| t.reshape(vec![rows, vocab]))
+            .map_err(e)?;
+        let valid = Tensor::from_vec(vec![vocab as u32; rows], vec![rows], dev).map_err(e)?;
+        let idx = f32_lg.topk_wide(&valid, 1).map_err(e)?;
+        return idx
+            .to_device(synaptix_core::device::Device::Cpu)
+            .and_then(|t| t.flatten_all())
+            .and_then(|t| t.to_vec1::<u32>())
+            .map_err(e);
+    }
+    let v = logits
+        .to_dtype(DType::F32)
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(e)?;
+    Ok((0..rows)
+        .map(|r| {
+            v[r * vocab..(r + 1) * vocab]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0)
+        })
+        .collect())
 }
 
 fn argmax_finite(v: &[f32]) -> Option<u32> {

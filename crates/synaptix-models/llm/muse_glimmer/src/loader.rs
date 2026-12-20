@@ -134,24 +134,16 @@ impl synaptix_llm_common::WeightSource for MuseWeights {
         MuseWeights::contains(self, &format!("{LM_PREFIX}{rest}"))
     }
 
-    /// Готовый квант-вес из бандла, собранного с `syn-quant-v1`.
-    ///
-    /// Синтетические и склеиваемые на лету веса сюда не попадают: `q_proj`
-    /// собирается из двух тензоров ([`MuseWeights::fused_q_gate`]), а
-    /// `q_norm`/`k_norm` в бандле вообще нет — для них квант-блоба быть не
-    /// может, и спрашивать его бессмысленно.
     fn quant(
         &self,
         key: &str,
         device: Device,
     ) -> Option<Result<synaptix_core::tensor::quant::QuantWeight, synaptix_llm_common::ModelError>>
     {
-        let bundle_key = if key == "lm_head.weight" {
-            key.to_string()
+        let (bundle_key, is_w4a16) = if key == "lm_head.weight" {
+            (key.to_string(), true)
         } else {
             let rest = key.strip_prefix("model.")?;
-            // Заводской NVFP4 (Glimmer 1.5): q|gate склеены по головам при
-            // упаковке — квант-вес `q_proj` с удвоенными строками.
             if layer_suffix(rest, "self_attn.q_proj.weight").is_some() {
                 let bundle_key = format!("{LM_PREFIX}{rest}");
                 let c = &self.config;
@@ -166,7 +158,9 @@ impl synaptix_llm_common::WeightSource for MuseWeights {
                     return None;
                 }
                 let r = self.loader.load_quant(&bundle_key, device)?;
-                return Some(r.map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string())));
+                return Some(r
+                    .map(|w| if w.has_global() { w.with_a16(true) } else { w })
+                    .map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string())));
             }
             if layer_suffix(rest, "self_attn.q_norm.weight").is_some()
                 || layer_suffix(rest, "self_attn.k_norm.weight").is_some()
@@ -174,10 +168,15 @@ impl synaptix_llm_common::WeightSource for MuseWeights {
             {
                 return None;
             }
-            format!("{LM_PREFIX}{rest}")
+            let a16 = layer_suffix(rest, "self_attn.k_proj.weight").is_some()
+                || layer_suffix(rest, "self_attn.v_proj.weight").is_some()
+                || layer_suffix(rest, "self_attn.o_proj.weight").is_some();
+            (format!("{LM_PREFIX}{rest}"), a16)
         };
         let r = self.loader.load_quant(&bundle_key, device)?;
-        Some(r.map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string())))
+        Some(r
+            .map(|w| if is_w4a16 && w.has_global() { w.with_a16(true) } else { w })
+            .map_err(|e| synaptix_llm_common::ModelError::Load(e.to_string())))
     }
 }
 

@@ -318,21 +318,6 @@ pub struct GemmNvfp4FullKernels {
     num_sms: u32,
 }
 
-fn query_sm_count(ctx: &Arc<CudaContext>) -> Result<u32> {
-    let dev = ctx.cu_device();
-    let mut v: i32 = 0;
-    unsafe {
-        cudarc::driver::sys::cuDeviceGetAttribute(
-            &mut v as *mut i32,
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-            dev,
-        )
-        .result()
-        .map_err(|e| SynaptixError::Cuda(format!("cuDeviceGetAttribute SM_COUNT: {e:?}")))?;
-    }
-    Ok(v as u32)
-}
-
 static FULL_CACHE: OnceLock<Mutex<Vec<(usize, Arc<GemmNvfp4FullKernels>)>>> = OnceLock::new();
 static FULL_CACHE_BF16: OnceLock<Mutex<Vec<(usize, Arc<GemmNvfp4FullKernels>)>>> = OnceLock::new();
 
@@ -381,7 +366,7 @@ impl GemmNvfp4FullKernels {
             }
             fns.push((cfg, f));
         }
-        let num_sms = query_sm_count(ctx)?;
+        let num_sms = super::super::query_sm_count(ctx)?;
         let new = Arc::new(Self {
             fns,
             _module: module,
@@ -409,6 +394,28 @@ pub fn gemm_nvfp4_full_cfg_view(
     n: u32,
     k: u32,
     batch: u32,
+    cfg: Nvfp4FullCfg,
+) -> Result<()> {
+    gemm_nvfp4_full_cfg_view_scaled(
+        kernels, stream, packed_w, scales_w, packed_x, scales_x, out, n, k, batch, batch, 1.0, 0, cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_nvfp4_full_cfg_view_scaled(
+    kernels: &GemmNvfp4FullKernels,
+    stream: &Arc<CudaStream>,
+    packed_w: &CudaSlice<u8>,
+    scales_w: &CudaSlice<u8>,
+    packed_x: &CudaSlice<u8>,
+    scales_x: &CudaSlice<u8>,
+    out: &mut CudaViewMut<f16>,
+    n: u32,
+    k: u32,
+    batch: u32,
+    m_valid: u32,
+    global_scale: f32,
+    row_scale_ptr: u64,
     cfg: Nvfp4FullCfg,
 ) -> Result<()> {
     if !cfg.fits(batch, n, k) {
@@ -480,7 +487,10 @@ pub fn gemm_nvfp4_full_cfg_view(
             .arg(&k)
             .arg(&batch)
             .arg(&sf_inner_w)
-            .arg(&sf_inner_x);
+            .arg(&sf_inner_x)
+            .arg(&m_valid)
+            .arg(&global_scale)
+            .arg(&row_scale_ptr);
         unsafe {
             b.launch(launch).map_err(|e| {
                 SynaptixError::Cuda(format!("launch nvfp4_full {}: {e:?}", cfg.fname))
@@ -509,7 +519,6 @@ pub fn gemm_nvfp4_full_cfg_view(
         out_swz,
     )?;
     let launch = LaunchConfig {
-
         grid_dim: (n / cfg.block_m(), batch.div_ceil(cfg.block_n()), 1),
         block_dim: (cfg.threads(), 1, 1),
         shared_mem_bytes: cfg.smem(),
@@ -524,8 +533,10 @@ pub fn gemm_nvfp4_full_cfg_view(
         .arg(&k)
         .arg(&sf_inner_w)
         .arg(&sf_inner_x)
-        .arg(&batch)
-        .arg(&*out_desc);
+        .arg(&m_valid)
+        .arg(&*out_desc)
+        .arg(&global_scale)
+        .arg(&row_scale_ptr);
     unsafe {
         b.launch(launch)
             .map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_full {}: {e:?}", cfg.fname)))?;

@@ -38,21 +38,6 @@ const W4_THREADS: u32 = 128;
 const W8_M_TILE: u32 = 128;
 const W8_THREADS: u32 = 256;
 
-fn query_sm_count(ctx: &Arc<CudaContext>) -> Result<u32> {
-    let dev = ctx.cu_device();
-    let mut v: i32 = 0;
-    unsafe {
-        cudarc::driver::sys::cuDeviceGetAttribute(
-            &mut v as *mut i32,
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-            dev,
-        )
-        .result()
-        .map_err(|e| SynaptixError::Cuda(format!("cuDeviceGetAttribute SM_COUNT: {e:?}")))?;
-    }
-    Ok(v as u32)
-}
-
 impl Nvfp4MmaGemvShufKernels {
     pub fn for_context(ctx: &Arc<CudaContext>) -> Result<Arc<Self>> {
         Self::build(ctx, CACHE.get_or_init(|| Mutex::new(Vec::new())), &[], "gemv_nvfp4.cu")
@@ -105,7 +90,7 @@ impl Nvfp4MmaGemvShufKernels {
                 SynaptixError::Cuda(format!("set_attribute nvfp4_mma_gemv_shuf shared: {e:?}"))
             })?;
         }
-        let num_sms = query_sm_count(ctx)?;
+        let num_sms = super::query_sm_count(ctx)?;
         let new = Arc::new(Self {
             repack,
             w4,
@@ -271,6 +256,35 @@ pub fn nvfp4_mma_gemv_shuf_f16_view(
     n: u32,
     k: u32,
 ) -> Result<()> {
+    nvfp4_mma_gemv_shuf_f16_view_scaled(
+        kernels,
+        stream,
+        packed_w_shuf,
+        scales_w,
+        packed_x,
+        scales_x,
+        out,
+        n,
+        k,
+        1.0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_mma_gemv_shuf_f16_view_scaled(
+    kernels: &Nvfp4MmaGemvShufKernels,
+    stream: &Arc<CudaStream>,
+    packed_w_shuf: &CudaSlice<u8>,
+    scales_w: &CudaSlice<u8>,
+    packed_x: &CudaSlice<u8>,
+    scales_x: &CudaSlice<u8>,
+    out: &mut CudaViewMut<f16>,
+    n: u32,
+    k: u32,
+    global_scale: f32,
+    row_scale_ptr: u64,
+) -> Result<()> {
     if k % 64 != 0 {
         return Err(SynaptixError::Cuda(format!(
             "nvfp4_mma_gemv_shuf_f16: K={k} must be multiple of 64"
@@ -284,8 +298,8 @@ pub fn nvfp4_mma_gemv_shuf_f16_view(
         let (w_ptr, _rw) = packed_w_shuf.device_ptr(stream);
         let (s_ptr, _rs) = scales_w.device_ptr(stream);
         let (o_ptr, _ro) = out.device_ptr_mut(stream);
-        let group = GemvGroup { w_shuf: w_ptr, scales: s_ptr, out: o_ptr, n };
-        return nvfp4_gemv_grouped_splitk(
+        let group = GemvGroup { w_shuf: w_ptr, scales: s_ptr, out: o_ptr, n, global: global_scale };
+        return nvfp4_gemv_grouped_splitk_scaled(
             kernels,
             stream,
             &[group],
@@ -293,6 +307,7 @@ pub fn nvfp4_mma_gemv_shuf_f16_view(
             &scales_x.slice(..),
             k,
             RouterRows::default(),
+            row_scale_ptr,
         );
     }
     let want_persistent = want_w8 && num_tiles_w8 >= kernels.num_sms * 4;
@@ -323,7 +338,9 @@ pub fn nvfp4_mma_gemv_shuf_f16_view(
         .arg(&mut *out)
         .arg(&n)
         .arg(&k)
-        .arg(&sf_inner_w);
+        .arg(&sf_inner_w)
+        .arg(&global_scale)
+        .arg(&row_scale_ptr);
     unsafe {
         b.launch(cfg)
             .map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_mma_gemv_shuf: {e:?}")))?;
@@ -362,6 +379,37 @@ pub fn nvfp4_mma_gemv_shuf_rows_f16_view(
     k: u32,
     rows: u32,
 ) -> Result<()> {
+    nvfp4_mma_gemv_shuf_rows_f16_view_scaled(
+        kernels,
+        stream,
+        packed_w_shuf,
+        scales_w,
+        packed_x,
+        scales_x,
+        out,
+        n,
+        k,
+        rows,
+        1.0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_mma_gemv_shuf_rows_f16_view_scaled(
+    kernels: &Nvfp4MmaGemvShufKernels,
+    stream: &Arc<CudaStream>,
+    packed_w_shuf: &CudaSlice<u8>,
+    scales_w: &CudaSlice<u8>,
+    packed_x: &CudaSlice<u8>,
+    scales_x: &CudaSlice<u8>,
+    out: &mut CudaViewMut<f16>,
+    n: u32,
+    k: u32,
+    rows: u32,
+    global_scale: f32,
+    row_scale_ptr: u64,
+) -> Result<()> {
     if !gemv_rows_fits(kernels, n, k, rows) {
         return Err(SynaptixError::Cuda(format!("nvfp4_mma_gemv_shuf_rows: форма N={n} K={k} строк {rows}")));
     }
@@ -374,7 +422,17 @@ pub fn nvfp4_mma_gemv_shuf_rows_f16_view(
     let sf_inner_w = sf_inner_dim(k);
     let cfg = LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: (k / 2) * rows };
     let mut b = stream.launch_builder(kfn);
-    b.arg(packed_w_shuf).arg(scales_w).arg(packed_x).arg(scales_x).arg(&mut *out).arg(&n).arg(&k).arg(&sf_inner_w).arg(&rows);
+    b.arg(packed_w_shuf)
+        .arg(scales_w)
+        .arg(packed_x)
+        .arg(scales_x)
+        .arg(&mut *out)
+        .arg(&n)
+        .arg(&k)
+        .arg(&sf_inner_w)
+        .arg(&rows)
+        .arg(&global_scale)
+        .arg(&row_scale_ptr);
     unsafe {
         b.launch(cfg).map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_mma_gemv_shuf_rows: {e:?}")))?;
     }
@@ -445,6 +503,7 @@ pub struct GemvGroup {
     pub scales: u64,
     pub out: u64,
     pub n: u32,
+    pub global: f32,
 }
 
 const SPLITK_THREADS: u32 = 256;
@@ -466,6 +525,20 @@ pub fn nvfp4_gemv_grouped_splitk(
     k: u32,
     router: RouterRows,
 ) -> Result<()> {
+    nvfp4_gemv_grouped_splitk_scaled(kernels, stream, groups, packed_x, scales_x, k, router, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_gemv_grouped_splitk_scaled(
+    kernels: &Nvfp4MmaGemvShufKernels,
+    stream: &Arc<CudaStream>,
+    groups: &[GemvGroup],
+    packed_x: &CudaView<u8>,
+    scales_x: &CudaView<u8>,
+    k: u32,
+    router: RouterRows,
+    row_scale_ptr: u64,
+) -> Result<()> {
     if groups.is_empty() || groups.len() > 3 {
         return Err(SynaptixError::Cuda("nvfp4_gemv_grouped_splitk: 1..3 группы".into()));
     }
@@ -474,7 +547,7 @@ pub fn nvfp4_gemv_grouped_splitk(
             "nvfp4_gemv_grouped_splitk: K={k} must be multiple of 64"
         )));
     }
-    let mut g = [GemvGroup { w_shuf: 0, scales: 0, out: 0, n: 0 }; 3];
+    let mut g = [GemvGroup { w_shuf: 0, scales: 0, out: 0, n: 0, global: 1.0 }; 3];
     let mut tiles = 0u32;
     for (i, grp) in groups.iter().enumerate() {
         if grp.n % 16 != 0 {
@@ -500,9 +573,9 @@ pub fn nvfp4_gemv_grouped_splitk(
         shared_mem_bytes: k / 2,
     };
     let mut b = stream.launch_builder(&kernels.grouped_splitk);
-    b.arg(&g[0].w_shuf).arg(&g[0].scales).arg(&g[0].out).arg(&g[0].n)
-        .arg(&g[1].w_shuf).arg(&g[1].scales).arg(&g[1].out).arg(&g[1].n)
-        .arg(&g[2].w_shuf).arg(&g[2].scales).arg(&g[2].out).arg(&g[2].n)
+    b.arg(&g[0].w_shuf).arg(&g[0].scales).arg(&g[0].out).arg(&g[0].n).arg(&g[0].global)
+        .arg(&g[1].w_shuf).arg(&g[1].scales).arg(&g[1].out).arg(&g[1].n).arg(&g[1].global)
+        .arg(&g[2].w_shuf).arg(&g[2].scales).arg(&g[2].out).arg(&g[2].n).arg(&g[2].global)
         .arg(packed_x)
         .arg(scales_x)
         .arg(&k)
@@ -510,7 +583,8 @@ pub fn nvfp4_gemv_grouped_splitk(
         .arg(&router.w)
         .arg(&router.x)
         .arg(&router.logits)
-        .arg(&router.rows);
+        .arg(&router.rows)
+        .arg(&row_scale_ptr);
     unsafe { b.launch(cfg) }
         .map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_gemv_grouped_splitk: {e:?}")))?;
     Ok(())

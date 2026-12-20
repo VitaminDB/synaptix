@@ -914,6 +914,87 @@ impl KvSource for Mxfp8Kv<'_> {
     }
 }
 
+const NVFP4_BLOCK: usize = 16;
+
+const E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+fn encode_e4m3_rtne(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7F;
+    }
+    let v = x.clamp(-448.0, 448.0);
+    let sign = if v.is_sign_negative() { 1u8 } else { 0u8 };
+    let abs_v = v.abs();
+    if abs_v == 0.0 {
+        return sign << 7;
+    }
+    let exp_raw = (((abs_v.to_bits() >> 23) & 0xFF) as i32) - 127;
+    let mut exp_biased = exp_raw + 7;
+    if exp_biased < 1 {
+        let m = (abs_v * 512.0).round_ties_even().clamp(0.0, 7.0) as u8;
+        return (sign << 7) | m;
+    }
+    if exp_biased > 15 {
+        return (sign << 7) | 0x7E;
+    }
+    let pow2 = f32::from_bits(((exp_raw + 127) as u32) << 23);
+    let mut m = (((abs_v / pow2) - 1.0) * 8.0).round_ties_even() as i32;
+    if m == 8 {
+        m = 0;
+        exp_biased += 1;
+        if exp_biased > 15 {
+            return (sign << 7) | 0x7E;
+        }
+    }
+    if exp_biased == 15 && m == 7 {
+        m = 6;
+    }
+    (sign << 7) | (((exp_biased as u8) & 0x0F) << 3) | ((m & 0x07) as u8)
+}
+
+struct Nvfp4Kv<'a> {
+    k: View<'a>,
+    v: View<'a>,
+    ks: View<'a>,
+    vs: View<'a>,
+    len: usize,
+    hd: usize,
+    lut: &'static [f32; 256],
+}
+
+impl Nvfp4Kv<'_> {
+    fn load_row(&self, data: &View, sc: &View, b: usize, kvh: usize, t: usize, dst: &mut [f32]) {
+        let r = data.row(b, kvh, t);
+        let sr = sc.row(b, kvh, t);
+        let nb = self.hd / NVFP4_BLOCK;
+        for blk in 0..nb {
+            let sv = self.lut[sc.bytes[sr + blk] as usize];
+            let src = &data.bytes[r + blk * (NVFP4_BLOCK / 2)..r + (blk + 1) * (NVFP4_BLOCK / 2)];
+            let out = &mut dst[blk * NVFP4_BLOCK..(blk + 1) * NVFP4_BLOCK];
+            for (i, &byte) in src.iter().enumerate() {
+                out[2 * i] = E2M1_LUT[(byte & 0x0F) as usize] * sv;
+                out[2 * i + 1] = E2M1_LUT[((byte >> 4) & 0x0F) as usize] * sv;
+            }
+        }
+    }
+}
+
+impl KvSource for Nvfp4Kv<'_> {
+    fn len(&self, _b: usize) -> usize {
+        self.len
+    }
+    fn load(&self, b: usize, kvh: usize, t0: usize, n: usize, k: &mut [f32], v: &mut [f32]) {
+        let d = self.hd;
+        for r in 0..n {
+            self.load_row(&self.k, &self.ks, b, kvh, t0 + r, &mut k[r * d..(r + 1) * d]);
+            self.load_row(&self.v, &self.vs, b, kvh, t0 + r, &mut v[r * d..(r + 1) * d]);
+        }
+    }
+}
+
 struct GatheredKv<S: KvSource> {
     inner: S,
     positions: Vec<Vec<u32>>,
@@ -1672,6 +1753,197 @@ pub fn kv_append_quant_mxfp8_dev(
 ) -> Result<()> {
     let pos = read_u32(seq_pos.0, seq_pos.1, "cpu kv_quant mxfp8 dev: seq_pos must be U32[1]")?;
     kv_append_quant_impl(dst, scale_dst, src, pos)
+}
+
+fn nvfp4_attention(
+    q: (&Storage, &Layout),
+    k: (&Storage, &Layout),
+    v: (&Storage, &Layout),
+    k_scale: (&Storage, &Layout),
+    v_scale: (&Storage, &Layout),
+    out: (&mut Storage, &Layout),
+    scale: f32,
+    causal: bool,
+    active_len: Option<usize>,
+) -> Result<()> {
+    let (q_st, q_lo) = q;
+    let (k_st, k_lo) = k;
+    let (v_st, v_lo) = v;
+    let (ks_st, ks_lo) = k_scale;
+    let (vs_st, vs_lo) = v_scale;
+    let (out_st, out_lo) = out;
+    check_float(q_lo.dtype(), "cpu flash nvfp4: q must be float")?;
+    if k_lo.dtype() != DType::U8 || v_lo.dtype() != DType::U8 || ks_lo.dtype() != DType::U8 || vs_lo.dtype() != DType::U8 {
+        return Err(SynaptixError::Unsupported("cpu flash nvfp4: k/v/scales must be U8"));
+    }
+    if q_lo.dims().len() != 4 || k_lo.dims().len() != 4 || v_lo.dims() != k_lo.dims() || out_lo.dims() != q_lo.dims() {
+        return Err(SynaptixError::Unsupported("cpu flash nvfp4: expect rank-4"));
+    }
+    let (b, nh, tq, d) = (q_lo.dims()[0], q_lo.dims()[1], q_lo.dims()[2], q_lo.dims()[3]);
+    let (nkv, tk, half_d) = (k_lo.dims()[1], k_lo.dims()[2], k_lo.dims()[3]);
+    if d % NVFP4_BLOCK != 0 || half_d != d / 2 || k_lo.dims()[0] != b || nkv == 0 || nh % nkv != 0 {
+        return Err(SynaptixError::Unsupported("cpu flash nvfp4: shape/GQA"));
+    }
+    let nb = d / NVFP4_BLOCK;
+    if ks_lo.dims() != [b, nkv, tk, nb] || vs_lo.dims() != [b, nkv, tk, nb] {
+        return Err(SynaptixError::Unsupported("cpu flash nvfp4: scale shape"));
+    }
+    let len = match active_len {
+        Some(n) => {
+            if n > tk {
+                return Err(SynaptixError::Other(format!("cpu flash nvfp4: t_cache {n} > max_seq {tk}")));
+            }
+            n
+        }
+        None => tk,
+    };
+    let q_buf = cpu(q_st, "cpu flash nvfp4: q non-cpu")?;
+    let k_buf = cpu(k_st, "cpu flash nvfp4: k non-cpu")?;
+    let v_buf = cpu(v_st, "cpu flash nvfp4: v non-cpu")?;
+    let ks_buf = cpu(ks_st, "cpu flash nvfp4: ks non-cpu")?;
+    let vs_buf = cpu(vs_st, "cpu flash nvfp4: vs non-cpu")?;
+    let qv = view_bhtd(q_buf.as_bytes(), q_lo, elem_bytes(q_lo.dtype()), "cpu flash nvfp4: q layout")?;
+    let kv = Nvfp4Kv {
+        k: view_bhtd(k_buf.as_bytes(), k_lo, 1, "cpu flash nvfp4: k layout")?,
+        v: view_bhtd(v_buf.as_bytes(), v_lo, 1, "cpu flash nvfp4: v layout")?,
+        ks: view_bhtd(ks_buf.as_bytes(), ks_lo, 1, "cpu flash nvfp4: ks layout")?,
+        vs: view_bhtd(vs_buf.as_bytes(), vs_lo, 1, "cpu flash nvfp4: vs layout")?,
+        len,
+        hd: d,
+        lut: e4m3_lut(),
+    };
+    let out_buf = cpu_mut(out_st, "cpu flash nvfp4: out non-cpu")?;
+    let out = OutView::new(out_buf.as_bytes_mut(), out_lo, false, "cpu flash nvfp4: out layout")?;
+    let p = Attn { q: qv, out, b, nh, nkv, tq, d, scale, causal, window: 0, isa: pick_isa() };
+    run_attention(&p, &kv);
+    Ok(())
+}
+
+pub fn flash_attention_nvfp4kv(
+    q: (&Storage, &Layout),
+    k: (&Storage, &Layout),
+    v: (&Storage, &Layout),
+    k_scale: (&Storage, &Layout),
+    v_scale: (&Storage, &Layout),
+    out: (&mut Storage, &Layout),
+    scale: f32,
+    causal: bool,
+    _stream: &Stream,
+) -> Result<()> {
+    nvfp4_attention(q, k, v, k_scale, v_scale, out, scale, causal, None)
+}
+
+pub fn flash_attention_nvfp4kv_dev(
+    q: (&Storage, &Layout),
+    k: (&Storage, &Layout),
+    v: (&Storage, &Layout),
+    k_scale: (&Storage, &Layout),
+    v_scale: (&Storage, &Layout),
+    t_cache: (&Storage, &Layout),
+    out: (&mut Storage, &Layout),
+    scale: f32,
+    causal: bool,
+    _stream: &Stream,
+) -> Result<()> {
+    let len = read_u32(t_cache.0, t_cache.1, "cpu flash nvfp4 dev: t_cache must be U32[1]")?;
+    nvfp4_attention(q, k, v, k_scale, v_scale, out, scale, causal, Some(len))
+}
+
+fn kv_append_quant_nvfp4_impl(
+    dst: (&mut Storage, &Layout),
+    scale_dst: (&mut Storage, &Layout),
+    src: (&Storage, &Layout),
+    seq_pos: usize,
+) -> Result<()> {
+    let (dst_st, dst_lo) = dst;
+    let (sc_st, sc_lo) = scale_dst;
+    let (src_st, src_lo) = src;
+    if dst_lo.dtype() != DType::U8 || sc_lo.dtype() != DType::U8 {
+        return Err(SynaptixError::Unsupported("cpu kv_quant nvfp4: dst/scale must be U8"));
+    }
+    check_float(src_lo.dtype(), "cpu kv_quant nvfp4: src must be float")?;
+    if dst_lo.dims().len() != 4 || src_lo.dims().len() != 4 || sc_lo.dims().len() != 4 {
+        return Err(SynaptixError::Unsupported("cpu kv_quant nvfp4: ranks [4,4,4]"));
+    }
+    if !dst_lo.is_contiguous() || !src_lo.is_contiguous() || !sc_lo.is_contiguous() {
+        return Err(SynaptixError::NonContiguous);
+    }
+    let (b, nkv, max_seq, half_hd) = (dst_lo.dims()[0], dst_lo.dims()[1], dst_lo.dims()[2], dst_lo.dims()[3]);
+    let (sb, snkv, t_new, hd) = (src_lo.dims()[0], src_lo.dims()[1], src_lo.dims()[2], src_lo.dims()[3]);
+    if hd % NVFP4_BLOCK != 0 || half_hd != hd / 2 || sb != b || snkv != nkv || sc_lo.dims() != [b, nkv, max_seq, hd / NVFP4_BLOCK] {
+        return Err(SynaptixError::shape_mismatch(src_lo.dims(), dst_lo.dims()));
+    }
+    if seq_pos + t_new > max_seq {
+        return Err(SynaptixError::Other(format!(
+            "cpu kv_quant nvfp4: seq_pos {seq_pos} + t_new {t_new} > max_seq {max_seq}"
+        )));
+    }
+    let nb = hd / NVFP4_BLOCK;
+    let src_buf = cpu(src_st, "cpu kv_quant nvfp4: src non-cpu")?;
+    let src_dt = src_lo.dtype();
+    let src_bytes = src_buf.as_bytes();
+    let so = src_lo.offset();
+    let dst_buf = cpu_mut(dst_st, "cpu kv_quant nvfp4: dst non-cpu")?;
+    let dst_bytes = dst_buf.as_bytes_mut();
+    let dst_o0 = dst_lo.offset();
+    let sc_buf = cpu_mut(sc_st, "cpu kv_quant nvfp4: scale non-cpu")?;
+    let sc_bytes = sc_buf.as_bytes_mut();
+    let sc_o0 = sc_lo.offset();
+    let lut = e4m3_lut();
+    let dst_ptr = SendPtr(dst_bytes.as_mut_ptr());
+    let sc_ptr = SendPtr(sc_bytes.as_mut_ptr());
+    let rows = b * nkv * t_new;
+    threads();
+    (0..rows).into_par_iter().for_each(|r| {
+        let bh = r / t_new;
+        let t = r % t_new;
+        let mut row = vec![0f32; hd];
+        to_f32(src_dt, src_bytes, so + r * hd, &mut row).expect("kv_quant nvfp4 src dtype");
+        let dst_row = dst_o0 + (bh * max_seq + seq_pos + t) * half_hd;
+        let sc_row = sc_o0 + (bh * max_seq + seq_pos + t) * nb;
+        let drow = unsafe { std::slice::from_raw_parts_mut(dst_ptr.get().add(dst_row), half_hd) };
+        let srow = unsafe { std::slice::from_raw_parts_mut(sc_ptr.get().add(sc_row), nb) };
+        for blk in 0..nb {
+            let base = blk * NVFP4_BLOCK;
+            let mut amax = 0.0f32;
+            for i in 0..NVFP4_BLOCK {
+                amax = amax.max(row[base + i].abs());
+            }
+            let sbyte = encode_e4m3_rtne(if amax > 0.0 { amax / 6.0 } else { 1e-9 });
+            let mut sv = lut[sbyte as usize];
+            if sv == 0.0 {
+                sv = 1e-9;
+            }
+            for i in 0..(NVFP4_BLOCK / 2) {
+                let lo = crate::quant::encode::encode_e2m1_rtne(row[base + 2 * i] / sv);
+                let hi = crate::quant::encode::encode_e2m1_rtne(row[base + 2 * i + 1] / sv);
+                drow[blk * (NVFP4_BLOCK / 2) + i] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+            }
+            srow[blk] = sbyte;
+        }
+    });
+    Ok(())
+}
+
+pub fn kv_append_quant_nvfp4(
+    dst: (&mut Storage, &Layout),
+    scale_dst: (&mut Storage, &Layout),
+    src: (&Storage, &Layout),
+    seq_pos: usize,
+    _stream: &Stream,
+) -> Result<()> {
+    kv_append_quant_nvfp4_impl(dst, scale_dst, src, seq_pos)
+}
+
+pub fn kv_append_quant_nvfp4_dev(
+    dst: (&mut Storage, &Layout),
+    scale_dst: (&mut Storage, &Layout),
+    src: (&Storage, &Layout),
+    seq_pos: (&Storage, &Layout),
+    _stream: &Stream,
+) -> Result<()> {
+    let pos = read_u32(seq_pos.0, seq_pos.1, "cpu kv_quant nvfp4 dev: seq_pos must be U32[1]")?;
+    kv_append_quant_nvfp4_impl(dst, scale_dst, src, pos)
 }
 
 fn block_positions(

@@ -2590,34 +2590,32 @@ impl DecoderModel {
         self.rope_capacity
     }
 
+    pub fn rope_local(&self) -> Option<&RopeCache> {
+        self.rope_local.as_ref()
+    }
+
     pub fn kv_bytes_per_token(&self) -> usize {
         let c = &self.config;
-        // Ровно то, что аллоцирует `make_kv_cache`: K и V по слою и токену.
-        // MXFP8 — байт на элемент плюс один E8M0-байт на блок из 32 (а не
-        // «2 байта на элемент», как считала прежняя формула: она завышала
-        // ринг почти вдвое, и бюджет контекста выходил вполовину меньше
-        // реального). Dtype — ПОСЛОЙНЫЙ: sliding-слои остаются плотными
-        // (см. `layer_kv_mxfp8`), поэтому суммируем по слоям, а не умножаем
-        // одну ставку на их количество.
         let elem = (self.dtype.size_in_bits() / 8).max(1);
-        // Геометрия послойная: у Gemma-4 global-слой держит две головы по 512,
-        // sliding — восемь по 256.
         let dense = |l: usize| 2 * c.kv_heads_at(l) * c.head_dim_at(l) * elem;
-        let quant = |l: usize| {
+        let quant_mx = |l: usize| {
             let hd = c.head_dim_at(l);
             2 * c.kv_heads_at(l) * (hd + hd.div_ceil(32))
+        };
+        let quant_nvfp4 = |l: usize| {
+            let hd = c.head_dim_at(l);
+            2 * c.kv_heads_at(l) * (hd / 2 + hd / 16)
         };
         let ring_ok = self.ring_kv_ok();
         (0..self.blocks.len())
             .filter(|l| matches!(c.layer_kind(*l), LayerKind::Full))
             .map(|l| {
-                // Ring-KV: sliding-слой держит окно фиксированного размера
-                // (w + RING_SLACK), с длиной контекста не растёт → в ставке
-                // «на токен» его нет.
                 if ring_ok && c.window_for(l).is_some() {
                     0
+                } else if self.layer_kv_nvfp4(l) {
+                    quant_nvfp4(l)
                 } else if self.layer_kv_mxfp8(l) {
-                    quant(l)
+                    quant_mx(l)
                 } else {
                     dense(l)
                 }
@@ -2666,9 +2664,32 @@ impl DecoderModel {
     /// Держит ли слой полного внимания KV в MXFP8 (то же правило, что
     /// [`Self::layer_kv_mxfp8`], по самому слою).
     fn block_kv_mxfp8(&self, fa: &FullAttn) -> bool {
-        // MXFP8-ядро внимания умеет голову 128 или 256 — голову 512
-        // (global-слои Gemma-4) читать нечем, такой слой держит плотный KV.
         self.kv_dtype == DType::MXFP8 && matches!(fa.head_dim, 128 | 256) && fa.use_flash && fa.sliding_window.is_none()
+    }
+
+    fn layer_kv_nvfp4(&self, l: usize) -> bool {
+        match self.blocks.get(l).map(|b| &b.mixer) {
+            Some(Mixer::Full(fa)) => self.block_kv_nvfp4(fa),
+            _ => false,
+        }
+    }
+
+    fn block_kv_nvfp4(&self, fa: &FullAttn) -> bool {
+        self.kv_dtype == DType::NVFP4
+            && fa.head_dim == 128
+            && fa.use_flash
+            && fa.sliding_window.is_none()
+            && matches!(self.device, Device::Cuda(_))
+    }
+
+    fn block_kv_fmt(&self, fa: &FullAttn) -> u8 {
+        if self.block_kv_nvfp4(fa) {
+            2
+        } else if self.block_kv_mxfp8(fa) {
+            1
+        } else {
+            0
+        }
     }
 
     /// Кольцевой KV у sliding-слоёв: буфер размером с окно вместо буфера на
@@ -2695,7 +2716,7 @@ impl DecoderModel {
     /// ([`Self::layer_kv_mxfp8`]): у Gemma-4, например, ни один слой его не
     /// получает — sliding отсекает окно, global отсекает голова 512.
     pub fn kv_all_dense(&self) -> bool {
-        (0..self.blocks.len()).all(|l| !self.layer_kv_mxfp8(l))
+        (0..self.blocks.len()).all(|l| !self.layer_kv_mxfp8(l) && !self.layer_kv_nvfp4(l))
     }
 
     /// MXFP8 у ТАБЛИЦЫ эмбеддингов (gather ходит своим ядром). Отдельно от
@@ -2865,21 +2886,31 @@ impl DecoderModel {
                     let cap = self.kv_layer_cap(l, max_seq, ring_ok);
                     let n_kv = c.kv_heads_at(l);
                     let hd = c.head_dim_at(l);
-                    // Послойно: MXFP8 достаётся только слоям, чей путь чтения —
-                    // flash_attention_mxfp8kv. Sliding-слои и любой слой без
-                    // flash остаются в compute-dtype.
-                    let mxfp8 = allow_mxfp8 && self.layer_kv_mxfp8(l);
-                    let kv_dt = if mxfp8 { DType::MXFP8 } else { self.dtype };
-                    let k = Tensor::zeros(vec![batch, n_kv, cap, hd], kv_dt, self.device).coerr()?;
-                    let v = Tensor::zeros(vec![batch, n_kv, cap, hd], kv_dt, self.device).coerr()?;
-                    let (k_scale, v_scale) = if mxfp8 {
+                    let nvfp4 = allow_mxfp8 && self.layer_kv_nvfp4(l);
+                    let mxfp8 = !nvfp4 && allow_mxfp8 && self.layer_kv_mxfp8(l);
+                    let (k, v, k_scale, v_scale) = if nvfp4 {
+                        let nb = hd / 16;
+                        (
+                            Tensor::zeros(vec![batch, n_kv, cap, hd / 2], DType::U8, self.device).coerr()?,
+                            Tensor::zeros(vec![batch, n_kv, cap, hd / 2], DType::U8, self.device).coerr()?,
+                            Some(Tensor::zeros(vec![batch, n_kv, cap, nb], DType::U8, self.device).coerr()?),
+                            Some(Tensor::zeros(vec![batch, n_kv, cap, nb], DType::U8, self.device).coerr()?),
+                        )
+                    } else if mxfp8 {
                         let nb = hd / 32;
                         (
+                            Tensor::zeros(vec![batch, n_kv, cap, hd], DType::MXFP8, self.device).coerr()?,
+                            Tensor::zeros(vec![batch, n_kv, cap, hd], DType::MXFP8, self.device).coerr()?,
                             Some(Tensor::zeros(vec![batch, n_kv, cap, nb], DType::U8, self.device).coerr()?),
                             Some(Tensor::zeros(vec![batch, n_kv, cap, nb], DType::U8, self.device).coerr()?),
                         )
                     } else {
-                        (None, None)
+                        (
+                            Tensor::zeros(vec![batch, n_kv, cap, hd], self.dtype, self.device).coerr()?,
+                            Tensor::zeros(vec![batch, n_kv, cap, hd], self.dtype, self.device).coerr()?,
+                            None,
+                            None,
+                        )
                     };
                     LayerCache::Full(KvCacheLayer { k, v, k_scale, v_scale, start: 0, window: 0 })
                 }
@@ -3299,7 +3330,7 @@ impl DecoderModel {
                 tapped.push(hidden.clone());
             }
             if let Some(o) = sync_ord {
-                synaptix_core::device::cuda::layer_sync(o, s > 1);
+                synaptix_core::device::cuda::layer_sync(o, s >= 64);
             }
             Ok(())
         })?;
@@ -3790,9 +3821,14 @@ impl DecoderModel {
                 h_pair = next_pair;
                 continue;
             }
-            let cache_bf16 = matches!(&kv.layers[idx], LayerCache::Full(l) if l.k.dtype() == DType::BF16 && l.v.dtype() == DType::BF16);
+            let cache_ok = matches!(
+                &kv.layers[idx],
+                LayerCache::Full(l)
+                    if (l.k.dtype() == DType::BF16 && l.v.dtype() == DType::BF16)
+                        || (l.k.dtype() == DType::U8 && l.v.dtype() == DType::U8 && l.k_scale.is_some())
+            );
             let dense = !self.fused_block_ok(blk) && self.fused_block_dense_ok(blk);
-            if b == 1 && !ablit_on && cache_bf16 && (dense || self.fused_block_ok(blk)) {
+            if b == 1 && !ablit_on && cache_ok && (dense || self.fused_block_ok(blk)) {
                 let next_blk = if idx + 1 < nb { Some(&self.blocks[idx + 1]) } else { None };
                 let (new_hidden, next_h, next_pair) = self.forward_block_fused(
                     blk,
@@ -3814,7 +3850,7 @@ impl DecoderModel {
             h_pair = None;
             let cache_idx = self.config.kv_source(idx).unwrap_or(idx);
             let mixed = match &blk.mixer {
-                Mixer::Full(fa) if b == 1 && matches!(self.dtype, DType::BF16 | DType::F16) && fa.fused_hybrid_ready(dev, self.block_kv_mxfp8(fa)) => {
+                Mixer::Full(fa) if b == 1 && matches!(self.dtype, DType::BF16 | DType::F16) && fa.fused_hybrid_ready(dev, self.block_kv_fmt(fa)) => {
                     let fmt = fa.hybrid_fused_fmt().ok_or_else(|| missing("hybrid_fused_fmt"))?;
                     let h_row = h.reshape(vec![1usize, self.config.hidden_size]).coerr()?;
                     let pair = prof(dev, "attn_quant", || match fmt {
@@ -3888,8 +3924,13 @@ impl DecoderModel {
             return Ok(Some(rms_norm(&last_in, &self.final_norm, self.config.rms_norm_eps).coerr()?));
         }
         let logits = if b == 1 {
+            let head_qdt = if self.lm_head.quant_weight().is_some_and(|w| w.is_a16()) {
+                None
+            } else {
+                self.lm_head.quant_dtype()
+            };
             let (normed, pq) =
-                rms_norm_quant(&last_in, &self.final_norm, self.config.rms_norm_eps, self.lm_head.quant_dtype())?;
+                rms_norm_quant(&last_in, &self.final_norm, self.config.rms_norm_eps, head_qdt)?;
             match pq {
                 Some((p, sc, _)) => {
                     let lg = prof(dev, "lm_head", || self.lm_head.forward_prequant(&p, &sc, 1, normed.dtype()))?;
@@ -3906,20 +3947,13 @@ impl DecoderModel {
         Ok(None)
     }
 
-    /// Масштаб и softcap логитов (то, что `lm_head_forward` делает после
-    /// самой проекции).
-    fn head_epilogue(&self, mut logits: Tensor) -> Result<Tensor, ModelError> {
-        if let Some(scale) = self.config.logit_scale {
-            logits = logits.mul_scalar(scale).coerr()?;
+    fn head_epilogue(&self, logits: Tensor) -> Result<Tensor, ModelError> {
+        let scale = self.config.logit_scale.unwrap_or(1.0);
+        let cap = self.config.logit_softcap.unwrap_or(0.0);
+        if scale == 1.0 && cap <= 0.0 {
+            return Ok(logits);
         }
-        if let Some(cap) = self.config.logit_softcap {
-            logits = logits
-                .mul_scalar(1.0 / cap)
-                .and_then(|t| t.tanh())
-                .and_then(|t| t.mul_scalar(cap))
-                .coerr()?;
-        }
-        Ok(logits)
+        logits.logit_scale_softcap(scale, cap).coerr()
     }
 
     /// Годится ли блок для слитого device-пути (`forward_block_fused`):
@@ -4043,7 +4077,7 @@ impl DecoderModel {
                 prof(dev, "lin_oproj", || la.out_proj.forward(&out))?
             }
             Mixer::Full(fa) => {
-                if fa.fused_hybrid_ready(dev, self.block_kv_mxfp8(fa)) {
+                if fa.fused_hybrid_ready(dev, self.block_kv_fmt(fa)) {
                     let fmt = fa.hybrid_fused_fmt().ok_or_else(|| missing("hybrid_fused_fmt"))?;
                     let pair = match h_pair {
                         Some(p) => p,
@@ -4068,7 +4102,7 @@ impl DecoderModel {
                     Mixer::Linear(la) => la.fused_fmt() == Some(DType::MXFP8),
                     Mixer::Conv(_) => false,
                     Mixer::Full(fa) => {
-                        fa.fused_hybrid_ready(dev, self.block_kv_mxfp8(fa)) && fa.hybrid_fused_fmt() == Some(DType::MXFP8)
+                        fa.fused_hybrid_ready(dev, self.block_kv_fmt(fa)) && fa.hybrid_fused_fmt() == Some(DType::MXFP8)
                     }
                 };
             (&nb.pre_attn_norm, true, want_mx)
@@ -4126,7 +4160,7 @@ impl DecoderModel {
         let (sp, ss) = tails[1].pair().ok_or_else(|| missing("пара shared"))?;
         let router_in = match &tails[2] {
             DecOut::Bf16(t) => t,
-            DecOut::Quant(..) => unreachable!(),
+            DecOut::Quant(..) | DecOut::QuantScaled(..) => unreachable!(),
         };
 
         // ── MoE: роутер (+ логит гейта shared), shared gate|up, silu + top-k ──
@@ -4197,11 +4231,17 @@ impl DecoderModel {
                 return false;
             }
         }
-        if fa.attn_output_gate || fa.head_dim % 32 != 0 || fa.head_dim > 1024 {
+        let kv_fmt = self.block_kv_fmt(fa);
+        if (fa.attn_output_gate || kv_fmt != 0)
+            && !Tensor::dec_flash_gqa_supported(self.device, fa.head_dim, fa.num_heads / fa.num_kv_heads.max(1), kv_fmt)
+        {
+            return false;
+        }
+        if fa.head_dim % 32 != 0 || fa.head_dim > 1024 {
             return false;
         }
         let Some(mlp) = blk.mlp.dense() else { return false };
-        if mlp.activation != Activation::GeluTanh
+        if !matches!(mlp.activation, Activation::GeluTanh | Activation::Silu)
             || mlp.gate_proj.quant_dtype() != Some(DType::NVFP4)
             || mlp.up_proj.quant_dtype() != Some(DType::NVFP4)
             || mlp.down_proj.quant_dtype() != Some(DType::NVFP4)
@@ -4297,22 +4337,36 @@ impl DecoderModel {
         let attn_fmt = fa.q_proj.quant_dtype().unwrap_or(DType::MXFP8);
         let hidden_row = hidden.reshape(vec![1usize, hsz]).coerr()?;
 
-        // Квант-пара входа внимания: от хвоста предыдущего слоя или из `h`.
-        let pair = match h_pair {
-            Some(p) => p,
-            None => {
-                let hr = h.reshape(vec![1usize, hsz]).coerr()?;
-                prof(dev, "attn_quant", || match attn_fmt {
-                    DType::MXFP8 => hr.mxfp8_quantize_act(),
-                    _ => hr.nvfp4_quantize_act(),
-                })
-                .coerr()?
-            }
+        let attn_a16 = fa.q_proj.quant_weight().is_some_and(|w| w.is_a16());
+        let attn_out = if attn_a16 {
+            let hr = h.reshape(vec![1usize, hsz]).coerr()?;
+            fa.forward_decode_fused(FusedIn::Dense(&hr), cache, state, DType::BF16)?
+        } else {
+            let pair = match h_pair {
+                Some(p) => p,
+                None => {
+                    let hr = h.reshape(vec![1usize, hsz]).coerr()?;
+                    prof(dev, "attn_quant", || match attn_fmt {
+                        DType::MXFP8 => hr.mxfp8_quantize_act(),
+                        _ => hr.nvfp4_quantize_act(),
+                    })
+                    .coerr()?
+                }
+            };
+            fa.forward_decode_fused(FusedIn::Pair(&pair), cache, state, DType::BF16)?
         };
-        let attn_out = fa.forward_decode_fused(FusedIn::Pair(&pair), cache, state, DType::BF16)?; // [1, nh·hd]
 
-        // Хвост после внимания: residual + нормы входов MLP, экспертов, роутера.
-        let mut outs: Vec<(&Tensor, DecOutFmt)> = vec![(&blk.pre_mlp_norm, DecOutFmt::Nvfp4)];
+        let mlp_prescale = blk
+            .mlp
+            .dense()
+            .and_then(|m| m.gate_proj.quant_weight())
+            .is_some_and(|w| w.dtype() == DType::NVFP4 && w.has_global() && !w.is_a16());
+        let mlp_in_fmt = if mlp_prescale {
+            DecOutFmt::Nvfp4Prescale(2688.0)
+        } else {
+            DecOutFmt::Nvfp4
+        };
+        let mut outs: Vec<(&Tensor, DecOutFmt)> = vec![(&blk.pre_mlp_norm, mlp_in_fmt)];
         if let Some(m) = &blk.moe {
             outs.push((&m.pre_norm, DecOutFmt::Nvfp4));
             outs.push((&m.router_norm, DecOutFmt::Bf16));
@@ -4322,8 +4376,6 @@ impl DecoderModel {
         })
         .coerr()?;
 
-        // Плотный MLP: gate|up одним запуском (логиты роутера — его хвостовыми
-        // блоками) → geglu+квант (+ top-k роутера последним блоком) → down.
         let router_in = match &blk.moe {
             Some(_) => match tails.pop() {
                 Some(DecOut::Bf16(t)) => Some(t),
@@ -4332,7 +4384,11 @@ impl DecoderModel {
             None => None,
         };
         let (dense, topk) = {
-            let DecOut::Quant(mp, ms) = &tails[0] else { unreachable!() };
+            let (mp, ms, mlp_rs) = match &tails[0] {
+                DecOut::Quant(p, s) => (p, s, None),
+                DecOut::QuantScaled(p, s, rs) => (p, s, Some(rs)),
+                _ => unreachable!(),
+            };
             let mlp = blk.mlp.dense().expect("слитый путь: плотный MLP");
             let gate = mlp.gate_proj.quant_weight().expect("gate NVFP4");
             let up = mlp.up_proj.quant_weight().expect("up NVFP4");
@@ -4341,19 +4397,42 @@ impl DecoderModel {
                 (Some(m), Some(rin)) => Some((m.ffn.router_weight(), rin)),
                 _ => None,
             };
-            let (gu, logits) =
-                prof(dev, "mlp_gate_up", || Tensor::dec_gemv_grouped(&[gate, up], mp, ms, DType::BF16, router)).coerr()?;
+            let (gu, logits) = prof(dev, "mlp_gate_up", || {
+                Tensor::dec_gemv_grouped_scaled(&[gate, up], mp, ms, mlp_rs, DType::BF16, router)
+            })
+            .coerr()?;
             let topk_req = match (&blk.moe, &logits) {
                 (Some(m), Some(lg)) => Some((lg, m.ffn.per_expert_scale_dev(), m.ffn.top_k(), hsz)),
                 _ => None,
             };
-            let (dp, ds, topk) = prof(dev, "mlp_act", || {
-                Tensor::dec_geglu_quant_nvfp4((&gu, 0), (&gu, inter), 2 * inter, 1, inter, false, topk_req)
-            })
-            .coerr()?;
             let down = mlp.down_proj.quant_weight().expect("down NVFP4");
-            let (dense, _) = prof(dev, "mlp_down", || Tensor::dec_gemv_grouped(&[down], &dp, &ds, DType::BF16, None)).coerr()?;
-            (dense, topk)
+            if mlp.activation == Activation::Silu && down.has_global() && !down.is_a16() && topk_req.is_none() {
+                let (dp, ds, drs) =
+                    prof(dev, "mlp_act", || gu.dec_silu_mul_quant_nvfp4_prescale(inter, 2688.0)).coerr()?;
+                let (dense, _) = prof(dev, "mlp_down", || {
+                    Tensor::dec_gemv_grouped_scaled(&[down], &dp, &ds, Some(&drs), DType::BF16, None)
+                })
+                .coerr()?;
+                (dense, None)
+            } else {
+                let (dp, ds, topk) = prof(dev, "mlp_act", || {
+                    Tensor::dec_geglu_quant_nvfp4(
+                        (&gu, 0),
+                        (&gu, inter),
+                        2 * inter,
+                        1,
+                        inter,
+                        mlp.activation == Activation::Silu,
+                        topk_req,
+                    )
+                })
+                .coerr()?;
+                let (dense, _) = prof(dev, "mlp_down", || {
+                    Tensor::dec_gemv_grouped(&[down], &dp, &ds, DType::BF16, None)
+                })
+                .coerr()?;
+                (dense, topk)
+            }
         };
 
         // MoE-ветка: f32-аккумулятор взвешенных экспертов.
@@ -4440,7 +4519,7 @@ impl DecoderModel {
         .coerr()?;
         let bf = |o: &DecOut| match o {
             DecOut::Bf16(t) => t.clone(),
-            DecOut::Quant(..) => unreachable!("dense: все выходы bf16"),
+            DecOut::Quant(..) | DecOut::QuantScaled(..) => unreachable!("dense: все выходы bf16"),
         };
         let mlp_in = bf(&tails[0]);
 
@@ -4658,7 +4737,9 @@ impl Mlp {
                 }
             }
         }
-        let (gate, up) = if m > 8 && both_ptq_hdmd {
+        let nvfp4_prescale = self.gate_proj.quant_weight().is_some_and(|w| w.dtype() == DType::NVFP4 && w.has_global() && !w.is_a16())
+            && self.up_proj.quant_weight().is_some_and(|w| w.dtype() == DType::NVFP4 && w.has_global() && !w.is_a16());
+        let (gate, up) = if (m > 8 && both_ptq_hdmd) || nvfp4_prescale {
             let mut projs = prof(dev, "mlp_gate_up", || QLinear::forward_many(h, &[&self.gate_proj, &self.up_proj]))?;
             let up = projs.pop().unwrap();
             let gate = projs.pop().unwrap();
@@ -4798,8 +4879,29 @@ impl FullAttn {
         // flash_attention_mxfp8kv (full-attention + flash). Sliding-слои того же
         // прогона плотные, и ветка ниже для них — обычный `kv_append`.
         let kv_mxfp8 = kv.k.dtype() == DType::MXFP8;
+        let kv_nvfp4 = kv.k.dtype() == DType::U8 && kv.k_scale.is_some();
         let attn = prof(_core_dev, "attn_core", || -> Result<Tensor, ModelError> {
-        Ok(if kv_mxfp8 {
+        Ok(if kv_nvfp4 {
+            if !flash_eligible {
+                return Err(ModelError::Forward(format!(
+                    "NVFP4 KV читается только flash-ядром: use_flash={} sliding={:?} pad_bias={}",
+                    self.use_flash,
+                    self.sliding_window,
+                    pad_bias.is_some()
+                )));
+            }
+            let KvCacheLayer { k: kc, v: vc, k_scale: ksc, v_scale: vsc, .. } = kv;
+            if let Some((k, v)) = &kv_new {
+                kc.kv_append_quant_nvfp4_inplace(ksc.as_mut().unwrap(), k, past).coerr()?;
+                vc.kv_append_quant_nvfp4_inplace(vsc.as_mut().unwrap(), v, past).coerr()?;
+            }
+            let k_q = kc.narrow(2, 0, new_len).coerr()?;
+            let v_q = vc.narrow(2, 0, new_len).coerr()?;
+            let ks = ksc.as_ref().unwrap().narrow(2, 0, new_len).coerr()?;
+            let vs = vsc.as_ref().unwrap().narrow(2, 0, new_len).coerr()?;
+            q.flash_attention_nvfp4kv(&k_q, &v_q, &ks, &vs, self.attn_scale, true)
+                .map_err(|e| ModelError::Forward(e.to_string()))?
+        } else if kv_mxfp8 {
             if !flash_eligible {
                 return Err(ModelError::Forward(format!(
                     "MXFP8 KV читается только flash-ядром (causal, без окна и key-padding): \
@@ -5065,7 +5167,11 @@ impl FullAttn {
         };
         let dev = h.device();
         let b = h.dims()[0];
-        let act = quant_act_shared(h, self.q_proj.quant_dtype());
+        let act = if self.q_proj.quant_weight().is_some_and(|w| w.is_a16() || (w.dtype() == DType::NVFP4 && w.has_global())) {
+            None
+        } else {
+            quant_act_shared(h, self.q_proj.quant_dtype())
+        };
         let hdmd = hadamard_act_shared(h, &self.q_proj);
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
         let qg = add_bias(proj_shared_hdmd(&self.q_proj, h, &act, hdmd.as_ref(), dev, "attn_qproj")?, &self.q_bias)?;
@@ -5131,7 +5237,25 @@ impl FullAttn {
             return prof(dev, "attn_oproj", || self.o_proj.forward(&attn));
         }
 
-        let attn = if kvl.k.dtype() == DType::MXFP8 {
+        let attn = if kvl.k.dtype() == DType::U8 && kvl.k_scale.is_some() {
+            let KvCacheLayer { k: kc, v: vc, k_scale: ksc, v_scale: vsc, .. } = kvl;
+            if let Some((k, v)) = &kv_new {
+                prof(dev, "attn_kv_append", || -> Result<(), ModelError> {
+                    kc.kv_append_quant_nvfp4_dev(ksc.as_mut().unwrap(), k, &state.pos_dev).coerr()?;
+                    vc.kv_append_quant_nvfp4_dev(vsc.as_mut().unwrap(), v, &state.pos_dev).coerr()
+                })?;
+            }
+            prof(dev, "attn_flash", || q.flash_attention_nvfp4kv_dev(
+                kc,
+                vc,
+                ksc.as_ref().unwrap(),
+                vsc.as_ref().unwrap(),
+                &state.tcache_dev,
+                self.attn_scale,
+                true,
+            ))
+            .map_err(|e| ModelError::Forward(e.to_string()))?
+        } else if kvl.k.dtype() == DType::MXFP8 {
             let KvCacheLayer { k: kc, v: vc, k_scale: ksc, v_scale: vsc, .. } = kvl;
             if let Some((k, v)) = &kv_new {
                 prof(dev, "attn_kv_append", || -> Result<(), ModelError> {
@@ -5217,6 +5341,11 @@ impl FullAttn {
                     .coerr()?
                     .0
             }
+            FusedIn::Dense(x) if q_w.dtype() == DType::NVFP4 && q_w.is_a16() => {
+                prof(dev, "attn_qkv", || Tensor::dec_gemv_grouped(&groups, x, x, dtype, None))
+                    .coerr()?
+                    .0
+            }
             FusedIn::Dense(x) => prof(dev, "attn_qkv", || Tensor::dec_gemv_grouped_dense(&groups, x)).coerr()?,
         };
         let (rope_cos, rope_sin) = match (self.sliding_window, &state.rope_cos_local, &state.rope_sin_local) {
@@ -5230,12 +5359,18 @@ impl FullAttn {
         let q_off = 0usize;
         let k_off = nh * q_stride;
         let v_off = k_off + nkv * hd;
-        let kv_mx = kvl.k.dtype() == DType::MXFP8;
+        let kv_fmt: u8 = if kvl.k.dtype() == DType::MXFP8 {
+            1
+        } else if kvl.k.dtype() == DType::U8 && kvl.k_scale.is_some() {
+            2
+        } else {
+            0
+        };
         let KvCacheLayer { k: kc, v: vc, k_scale: ksc, v_scale: vsc, .. } = kvl;
         let q = prof(dev, "attn_prep", || {
-            let scales = match (kv_mx, ksc.as_mut(), vsc.as_mut()) {
+            let scales = match (kv_fmt != 0, ksc.as_mut(), vsc.as_mut()) {
                 (true, Some(ks), Some(vs)) => Some((ks, vs)),
-                (true, _, _) => return Err(SynaptixError::Unsupported("MXFP8-KV без масштабов")),
+                (true, _, _) => return Err(SynaptixError::Unsupported("квантованный KV без масштабов")),
                 _ => None,
             };
             Tensor::dec_attn_prep(
@@ -5262,19 +5397,14 @@ impl FullAttn {
         })
         .coerr()?;
         let gate = self.attn_output_gate.then_some((&qkv, hd, 2 * hd));
-        // GQA-ядро читает K/V один раз на группу голов; сегментов больше у
-        // global-слоёв — у них KV-голов мало, а контекст длинный. Его merge
-        // сразу квантует строку в MXFP8 — вход o_proj без отдельного ядра.
-        let gqa = Tensor::dec_flash_gqa_supported(dev, hd, nh / nkv.max(1), kv_mx);
-        // Квант-выход merge в MXFP8 кормит нативный GEMV o_proj; у плотного
-        // входа (Ada) o_proj — портируемый GEMV над строкой.
+        let gqa = Tensor::dec_flash_gqa_supported(dev, hd, nh / nkv.max(1), kv_fmt);
         let o_mx = matches!(input, FusedIn::Pair(_)) && self.o_proj.quant_dtype() == Some(DType::MXFP8);
         if gqa {
             let (tkv, window, splits) = match self.sliding_window {
                 Some(w) => (&state.ring_len_dev, Some(w), 8),
                 None => (&state.tcache_dev, None, 32),
             };
-            let kv_scales = match (kv_mx, ksc.as_ref(), vsc.as_ref()) {
+            let kv_scales = match (kv_fmt != 0, ksc.as_ref(), vsc.as_ref()) {
                 (true, Some(ks), Some(vs)) => Some((ks, vs)),
                 _ => None,
             };
@@ -5288,8 +5418,8 @@ impl FullAttn {
             let attn = attn.expect("строка-выход").reshape(vec![1usize, nh * hd]).coerr()?;
             return prof(dev, "attn_oproj", || self.o_proj.forward(&attn));
         }
-        if kv_mx || gate.is_some() {
-            return Err(ModelError::Forward("слитое внимание: MXFP8-KV и выходной гейт требуют GQA-ядра".into()));
+        if kv_fmt != 0 || gate.is_some() {
+            return Err(ModelError::Forward("слитое внимание: квантованный KV и выходной гейт требуют GQA-ядра".into()));
         }
         let attn = match self.sliding_window {
             Some(w) => prof(dev, "attn_flash", || {
@@ -5325,10 +5455,10 @@ impl FullAttn {
 
     /// Готов ли слой к слитому вниманию гибрида на этом устройстве (GQA-ядро
     /// для головы/группы и типа кэша).
-    fn fused_hybrid_ready(&self, dev: Device, kv_mx: bool) -> bool {
+    fn fused_hybrid_ready(&self, dev: Device, kv_fmt: u8) -> bool {
         self.hybrid_fused_fmt().is_some()
             && self.num_kv_heads > 0
-            && Tensor::dec_flash_gqa_supported(dev, self.head_dim, self.num_heads / self.num_kv_heads, kv_mx)
+            && Tensor::dec_flash_gqa_supported(dev, self.head_dim, self.num_heads / self.num_kv_heads, kv_fmt)
     }
 
     /// Device-резидентный prefill-шаг (T = `state.chunk_size`) для CUDA-graph.
@@ -5382,7 +5512,16 @@ impl FullAttn {
         let q = q.rope_apply_dev(&state.rope_cos, &state.rope_sin, &state.pos_start, self.rotary_dim).coerr()?;
         let k = k.rope_apply_dev(&state.rope_cos, &state.rope_sin, &state.pos_start, self.rotary_dim).coerr()?;
 
-        let attn = if kvl.k.dtype() == DType::MXFP8 {
+        let attn = if kvl.k.dtype() == DType::U8 && kvl.k_scale.is_some() {
+            let KvCacheLayer { k: kc, v: vc, k_scale: ksc, v_scale: vsc, .. } = kvl;
+            let (Some(ksc), Some(vsc)) = (ksc.as_mut(), vsc.as_mut()) else {
+                return Err(ModelError::Forward("NVFP4-KV без масштабов".into()));
+            };
+            kc.kv_append_quant_nvfp4_dev(ksc, &k, &state.pos_start).coerr()?;
+            vc.kv_append_quant_nvfp4_dev(vsc, &v, &state.pos_start).coerr()?;
+            q.flash_attention_nvfp4kv_dev(kc, vc, ksc, vsc, &state.tcache_dev, self.attn_scale, true)
+                .map_err(|e| ModelError::Forward(e.to_string()))?
+        } else if kvl.k.dtype() == DType::MXFP8 {
             // Квантованный KV (MTP-verify гибрида, чанк 2..8): квант-append
             // по device-позиции и flash-ядро MXFP8 с device-длиной — v2 для
             // Tq ≤ 8, скалярный split-K для длиннее.
@@ -5908,7 +6047,8 @@ fn proj_shared(
 ) -> Result<Tensor, ModelError> {
     prof(dev, name, || {
         if let Some((p, s, fmt)) = act {
-            if ql.quant_dtype() == Some(*fmt) && !ql.has_lora() {
+            let skip = ql.quant_weight().is_some_and(|w| w.is_a16() || (w.dtype() == DType::NVFP4 && w.has_global()));
+            if !skip && ql.quant_dtype() == Some(*fmt) && !ql.has_lora() {
                 let lead = &h.dims()[..h.rank() - 1];
                 let m: usize = lead.iter().product();
                 let out = ql.forward_prequant(p, s, m, h.dtype())?; // [m, N]

@@ -47,6 +47,17 @@ impl CudaBackend {
                     scales: dptr(scales, 0, "dec_attn_tail: scales")?,
                     bf16: 0,
                     mx: false,
+                    prescale_target: 0.0,
+                    row_scale: 0,
+                },
+                DecNormOut::Nvfp4Prescale { packed, scales, row_scale, target } => Nvfp4Out {
+                    w,
+                    packed: dptr(packed, 0, "dec_attn_tail: packed")?,
+                    scales: dptr(scales, 0, "dec_attn_tail: scales")?,
+                    bf16: 0,
+                    mx: false,
+                    prescale_target: *target,
+                    row_scale: dptr(row_scale, 0, "dec_attn_tail: row_scale")?,
                 },
                 DecNormOut::Mxfp8 { packed, scales } => Nvfp4Out {
                     w,
@@ -54,6 +65,8 @@ impl CudaBackend {
                     scales: dptr(scales, 0, "dec_attn_tail: mx scales")?,
                     bf16: 0,
                     mx: true,
+                    prescale_target: 0.0,
+                    row_scale: 0,
                 },
             };
             match i {
@@ -202,6 +215,75 @@ impl CudaBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dec_silu_mul_quant_nvfp4_prescale_impl(
+        &self,
+        gu: &Storage,
+        dtype: DType,
+        packed: &mut Storage,
+        scales: &mut Storage,
+        row_scale: &mut Storage,
+        rows: usize,
+        inter: usize,
+        target: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        require_quant_native(gu, DType::NVFP4, "dec_silu_mul_quant_nvfp4_prescale: no FP4 MMA")?;
+        let (ctx, stream) = ctx_stream_of(gu, "dec_silu_mul_quant_nvfp4_prescale")?;
+        let qk = match dtype {
+            DType::BF16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
+            _ => return Err(SynaptixError::Unsupported("dec_silu_mul_quant_nvfp4_prescale: dtype")),
+        };
+        let gu_buf = gu.as_cuda().ok_or(SynaptixError::Unsupported("gu non-cuda"))?;
+        let p_buf = packed.as_cuda_mut().ok_or(SynaptixError::Unsupported("packed non-cuda"))?;
+        let s_buf = scales.as_cuda_mut().ok_or(SynaptixError::Unsupported("scales non-cuda"))?;
+        let rs_buf = row_scale.as_cuda_mut().ok_or(SynaptixError::Unsupported("row_scale non-cuda"))?;
+        crate::ops::quant::mxfp8::silu_mul_quantize_nvfp4_rowscale_u8(
+            &qk,
+            &stream,
+            gu_buf.slice(),
+            0,
+            p_buf.slice_mut(),
+            s_buf.slice_mut(),
+            rs_buf.slice_mut(),
+            rows as u32,
+            inter as u32,
+            target,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn logit_scale_softcap_impl(
+        &self,
+        dtype: DType,
+        x: &Storage,
+        y: &mut Storage,
+        n: usize,
+        scale: f32,
+        cap: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let bf16 = match dtype {
+            DType::BF16 => true,
+            DType::F16 => false,
+            _ => return Err(SynaptixError::Unsupported("logit_scale_softcap: F16|BF16")),
+        };
+        let (ctx, stream) = ctx_stream_of(x, "logit_scale_softcap")?;
+        let k = crate::ops::decode::LlmDecodeKernels::for_context(&ctx)?;
+        crate::ops::decode::logit_scale_softcap(
+            &k,
+            &stream,
+            bf16,
+            dptr(x, 0, "logit_scale_softcap: x")?,
+            dptr(y, 0, "logit_scale_softcap: y")?,
+            n,
+            scale,
+            cap,
+        )
+    }
+
     pub(super) fn dec_geglu_impl(
         &self,
         gate: (&Storage, usize),
@@ -300,6 +382,7 @@ impl CudaBackend {
         k_cache: &mut Storage,
         v_cache: &mut Storage,
         kv_scales: Option<(&mut Storage, &mut Storage)>,
+        kv_fmt: u8,
         max_seq: usize,
         nh: usize,
         nkv: usize,
@@ -349,14 +432,17 @@ impl CudaBackend {
             hd as u32,
             q_stride as u32,
             eps,
+            kv_fmt,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dec_gemv_grouped_impl(
         &self,
         groups: &[(&QuantWeight, usize)],
         x_packed: &Storage,
         x_scales: &Storage,
+        row_scale: Option<&Storage>,
         out: &mut Storage,
         out_dtype: DType,
         router: Option<(&Storage, &Storage, &mut Storage, usize)>,
@@ -375,6 +461,7 @@ impl CudaBackend {
             },
             None => crate::ops::gemm::nvfp4::gemv::RouterRows::default(),
         };
+        let rs_ptr = dptr_opt(row_scale, "dec_gemv_grouped: row_scale")?;
         let (ctx, stream) = ctx_stream_of(x_packed, "dec_gemv_grouped")?;
         let bf16 = match out_dtype {
             DType::BF16 => true,
@@ -395,6 +482,24 @@ impl CudaBackend {
             .as_cuda()
             .ok_or(SynaptixError::Unsupported("dec_gemv_grouped: scales non-cuda"))?;
         match first.dtype() {
+            DType::NVFP4 if first.is_a16() && router_rows.rows == 0 => {
+                use crate::ops::gemm::nvfp4::gemv::GemvGroup;
+                use crate::ops::gemm::nvfp4::w4a16::{nvfp4_w4a16_gemv_grouped, Nvfp4W4a16Kernels};
+                let kernels = if bf16 {
+                    Nvfp4W4a16Kernels::for_context_bf16(&ctx)?
+                } else {
+                    Nvfp4W4a16Kernels::for_context(&ctx)?
+                };
+                let mut gs = Vec::with_capacity(groups.len());
+                for (w, off) in groups {
+                    w.ensure_shuffled()?;
+                    let (wa, sa) = w
+                        .shuffled_addr()
+                        .ok_or(SynaptixError::Unsupported("dec_gemv_grouped: нет перемешанной копии"))?;
+                    gs.push(GemvGroup { w_shuf: wa, scales: sa, out: out_base + *off as u64, n: w.n() as u32, global: w.global() });
+                }
+                nvfp4_w4a16_gemv_grouped(&kernels, &stream, &gs, xp.slice(), k as u32)
+            }
             DType::NVFP4 => {
                 use crate::ops::gemm::nvfp4::gemv::{self as gv, GemvGroup};
                 let kernels = if bf16 {
@@ -408,9 +513,9 @@ impl CudaBackend {
                     let (wa, sa) = w
                         .shuffled_addr()
                         .ok_or(SynaptixError::Unsupported("dec_gemv_grouped: нет перемешанной копии"))?;
-                    gs.push(GemvGroup { w_shuf: wa, scales: sa, out: out_base + *off as u64, n: w.n() as u32 });
+                    gs.push(GemvGroup { w_shuf: wa, scales: sa, out: out_base + *off as u64, n: w.n() as u32, global: w.global() });
                 }
-                gv::nvfp4_gemv_grouped_splitk(&kernels, &stream, &gs, &xp.slice().slice(..), &xs.slice().slice(..), k as u32, router_rows)
+                gv::nvfp4_gemv_grouped_splitk_scaled(&kernels, &stream, &gs, &xp.slice().slice(..), &xs.slice().slice(..), k as u32, router_rows, rs_ptr)
             }
             DType::MXFP8 if router_rows.rows > 0 => {
                 Err(SynaptixError::Unsupported("dec_gemv_grouped: роутер только в NVFP4-запуске"))
@@ -522,6 +627,7 @@ impl CudaBackend {
         k: &Storage,
         v: &Storage,
         kv_scales: Option<(&Storage, &Storage)>,
+        kv_fmt: u8,
         tkv: &Storage,
         scale: f32,
         window: usize,
@@ -572,6 +678,7 @@ impl CudaBackend {
             dptr(v, 0, "dec_flash_gqa: v")?,
             ksc,
             vsc,
+            kv_fmt,
             dptr(tkv, 0, "dec_flash_gqa: tkv")?,
             scale,
             window as u32,
@@ -591,10 +698,10 @@ impl CudaBackend {
         )
     }
 
-    pub(super) fn dec_flash_gqa_supported_impl(&self, hd: usize, nrep: usize, kv_mx: bool) -> bool {
+    pub(super) fn dec_flash_gqa_supported_impl(&self, hd: usize, nrep: usize, kv_fmt: u8) -> bool {
         let Ok(ctx) = synaptix_core::device::cuda::get(0) else { return false };
         crate::ops::attention::decode::gqa::FlashDecodeGqaKernels::for_context(&ctx)
-            .map(|k| k.supports(hd as u32, nrep as u32, kv_mx))
+            .map(|k| k.supports(hd as u32, nrep as u32, kv_fmt))
             .unwrap_or(false)
     }
 

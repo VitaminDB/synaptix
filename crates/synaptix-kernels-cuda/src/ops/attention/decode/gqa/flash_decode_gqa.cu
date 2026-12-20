@@ -4,9 +4,6 @@
 
 #ifndef SYN_MX_SCALE_BYTE
 #define SYN_MX_SCALE_BYTE
-// Шкала блока MXFP8 (E8M0): 2^ceil(log2(amax/448)) — без обрезки максимума
-// блока (как vLLM/обучение Mistral). Прежняя формула OCP 2^(floor(log2 amax)-8)
-// обрезала до 12,5 % крупнейших значений блока (x/шкала до 511 > 448).
 __device__ __forceinline__ unsigned char syn_mx_scale_byte(float amax) {
     unsigned b = __float_as_uint(amax / 448.0f);
     unsigned e = (b >> 23) & 0xFFu;
@@ -23,36 +20,67 @@ __device__ __forceinline__ float fdg_e8m0(unsigned char b) {
     return fmaxf(__uint_as_float(((unsigned)b) << 23), 1e-12f);
 }
 
+__device__ __forceinline__ float fdg_e4m3(unsigned char b) {
+    unsigned short hb = (unsigned short)(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7));
+    return __half2float(__ushort_as_half(hb)) * 256.0f;
+}
+
+__device__ __forceinline__ float fdg_e2m1(unsigned int nib) {
+    unsigned int m = nib & 7u;
+    unsigned int v = (m == 0u) ? 0u : ((m + 0xFCu - (m == 1u)) << 22);
+    return __uint_as_float(v | ((nib & 8u) << 28));
+}
+
 template <int EPL>
 __device__ __forceinline__ void fdg_load_row(const __nv_bfloat16* __restrict__ p, float* out) {
-    const uint4* src = reinterpret_cast<const uint4*>(p);
-    #pragma unroll
-    for (int c = 0; c < EPL / 8; ++c) {
-        uint4 u = src[c];
-        __nv_bfloat162 h[4];
-        *reinterpret_cast<uint4*>(h) = u;
+    if constexpr (EPL == 4) {
+        uint2 u = *reinterpret_cast<const uint2*>(p);
+        __nv_bfloat162 h[2];
+        *reinterpret_cast<uint2*>(h) = u;
+        float2 f0 = __bfloat1622float2(h[0]);
+        float2 f1 = __bfloat1622float2(h[1]);
+        out[0] = f0.x; out[1] = f0.y;
+        out[2] = f1.x; out[3] = f1.y;
+    } else {
+        const uint4* src = reinterpret_cast<const uint4*>(p);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 f = __bfloat1622float2(h[i]);
-            out[c * 8 + 2 * i] = f.x;
-            out[c * 8 + 2 * i + 1] = f.y;
+        for (int c = 0; c < EPL / 8; ++c) {
+            uint4 u = src[c];
+            __nv_bfloat162 h[4];
+            *reinterpret_cast<uint4*>(h) = u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 f = __bfloat1622float2(h[i]);
+                out[c * 8 + 2 * i] = f.x;
+                out[c * 8 + 2 * i + 1] = f.y;
+            }
         }
     }
 }
 
 template <int EPL>
 __device__ __forceinline__ void fdg_load_row(const __half* __restrict__ p, float* out) {
-    const uint4* src = reinterpret_cast<const uint4*>(p);
-    #pragma unroll
-    for (int c = 0; c < EPL / 8; ++c) {
-        uint4 u = src[c];
-        __half2 h[4];
-        *reinterpret_cast<uint4*>(h) = u;
+    if constexpr (EPL == 4) {
+        uint2 u = *reinterpret_cast<const uint2*>(p);
+        __half2 h[2];
+        *reinterpret_cast<uint2*>(h) = u;
+        float2 f0 = __half22float2(h[0]);
+        float2 f1 = __half22float2(h[1]);
+        out[0] = f0.x; out[1] = f0.y;
+        out[2] = f1.x; out[3] = f1.y;
+    } else {
+        const uint4* src = reinterpret_cast<const uint4*>(p);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 f = __half22float2(h[i]);
-            out[c * 8 + 2 * i] = f.x;
-            out[c * 8 + 2 * i + 1] = f.y;
+        for (int c = 0; c < EPL / 8; ++c) {
+            uint4 u = src[c];
+            __half2 h[4];
+            *reinterpret_cast<uint4*>(h) = u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 f = __half22float2(h[i]);
+                out[c * 8 + 2 * i] = f.x;
+                out[c * 8 + 2 * i + 1] = f.y;
+            }
         }
     }
 }
@@ -77,7 +105,27 @@ __device__ __forceinline__ void fdg_load_row_mx(const unsigned char* __restrict_
     }
 }
 
-template <int HD, int NREP, typename T, bool MX>
+template <int EPL>
+__device__ __forceinline__ void fdg_load_row_nvfp4(const unsigned char* __restrict__ p, float sc, float* out) {
+    if constexpr (EPL == 4) {
+        unsigned short u = *reinterpret_cast<const unsigned short*>(p);
+        out[0] = fdg_e2m1(u & 0xFu) * sc;
+        out[1] = fdg_e2m1((u >> 4) & 0xFu) * sc;
+        out[2] = fdg_e2m1((u >> 8) & 0xFu) * sc;
+        out[3] = fdg_e2m1((u >> 12) & 0xFu) * sc;
+    } else {
+        #pragma unroll
+        for (int c = 0; c < EPL / 8; ++c) {
+            unsigned int u = reinterpret_cast<const unsigned int*>(p)[c];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out[c * 8 + i] = fdg_e2m1((u >> (4 * i)) & 0xFu) * sc;
+            }
+        }
+    }
+}
+
+template <int HD, int NREP, typename T, int KV_FMT>
 __device__ __forceinline__ void fdg_split_impl(
     const T* __restrict__ q,
     const void* __restrict__ k,
@@ -93,9 +141,10 @@ __device__ __forceinline__ void fdg_split_impl(
     constexpr int HPW = (NREP + 3) / 4;
     constexpr int WPH = (NREP + HPW - 1) / HPW;
     constexpr int WKS = 4 / WPH;
-    static_assert(WPH * WKS == 4, "4 варпа: головы × разбиения ключей");
-    static_assert(EPL % 8 == 0, "голова кратна 256");
-    static_assert(!MX || (32 % EPL == 0), "MXFP8: элементы лейна внутри одного 32-блока");
+    static_assert(WPH * WKS == 4, "4 warps");
+    static_assert(EPL == 4 || EPL % 8 == 0, "head dim");
+    static_assert(KV_FMT != 1 || (32 % EPL == 0), "MXFP8 block");
+    static_assert(KV_FMT != 2 || (16 % EPL == 0), "NVFP4 block");
 
     const int kvh = blockIdx.x;
     const int split = blockIdx.y;
@@ -136,10 +185,17 @@ __device__ __forceinline__ void fdg_split_impl(
     const unsigned char* vbm = reinterpret_cast<const unsigned char*>(v) + (size_t)kvh * cap * HD + lane * EPL;
     const unsigned char* ksb = k_scale + (size_t)kvh * cap * (HD / 32) + (lane * EPL) / 32;
     const unsigned char* vsb = v_scale + (size_t)kvh * cap * (HD / 32) + (lane * EPL) / 32;
+    const unsigned char* kbn = reinterpret_cast<const unsigned char*>(k) + (size_t)kvh * cap * (HD / 2) + lane * (EPL / 2);
+    const unsigned char* vbn = reinterpret_cast<const unsigned char*>(v) + (size_t)kvh * cap * (HD / 2) + lane * (EPL / 2);
+    const unsigned char* ksn = k_scale + (size_t)kvh * cap * (HD / 16) + (lane * EPL) / 16;
+    const unsigned char* vsn = v_scale + (size_t)kvh * cap * (HD / 16) + (lane * EPL) / 16;
 
     for (int j = j0; j < j1; ++j) {
         float kv[EPL], vv[EPL];
-        if (MX) {
+        if constexpr (KV_FMT == 2) {
+            fdg_load_row_nvfp4<EPL>(kbn + (size_t)j * (HD / 2), fdg_e4m3(ksn[(size_t)j * (HD / 16)]), kv);
+            fdg_load_row_nvfp4<EPL>(vbn + (size_t)j * (HD / 2), fdg_e4m3(vsn[(size_t)j * (HD / 16)]), vv);
+        } else if constexpr (KV_FMT == 1) {
             fdg_load_row_mx<EPL>(kbm + (size_t)j * HD, fdg_e8m0(ksb[(size_t)j * (HD / 32)]), kv);
             fdg_load_row_mx<EPL>(vbm + (size_t)j * HD, fdg_e8m0(vsb[(size_t)j * (HD / 32)]), vv);
         } else {
@@ -238,36 +294,40 @@ __device__ __forceinline__ void fdg_merge_impl(
 
 extern "C" {
 
-#define FDG_SPLIT(HD, NREP, T, TN, MX, MXN)                                                 \
-__global__ void __launch_bounds__(128) fdg_split_hd##HD##_r##NREP##_##TN##MXN(               \
+#define FDG_SPLIT(HD, NREP, T, TN, KVF, KVFN)                                                 \
+__global__ void __launch_bounds__(128) fdg_split_hd##HD##_r##NREP##_##TN##KVFN(               \
     const T* q, const void* k, const void* v, const unsigned char* ks, const unsigned char* vs, \
-    const unsigned int* tkv_ptr, float scale, int window, int cap,                          \
-    float* part_m, float* part_l, float* part_acc, int splits) {                            \
-    fdg_split_impl<HD, NREP, T, MX>(q, k, v, ks, vs, tkv_ptr, scale, window, cap, part_m, part_l, part_acc, splits); \
+    const unsigned int* tkv_ptr, float scale, int window, int cap,                            \
+    float* part_m, float* part_l, float* part_acc, int splits) {                              \
+    fdg_split_impl<HD, NREP, T, KVF>(q, k, v, ks, vs, tkv_ptr, scale, window, cap, part_m, part_l, part_acc, splits); \
 }
 
-FDG_SPLIT(256, 1, fdg_bf16, bf16, false, )
-FDG_SPLIT(256, 2, fdg_bf16, bf16, false, )
-FDG_SPLIT(256, 4, fdg_bf16, bf16, false, )
-FDG_SPLIT(256, 8, fdg_bf16, bf16, false, )
-FDG_SPLIT(512, 2, fdg_bf16, bf16, false, )
-FDG_SPLIT(512, 4, fdg_bf16, bf16, false, )
-FDG_SPLIT(512, 8, fdg_bf16, bf16, false, )
-FDG_SPLIT(256, 1, __half, f16, false, )
-FDG_SPLIT(256, 2, __half, f16, false, )
-FDG_SPLIT(256, 4, __half, f16, false, )
-FDG_SPLIT(256, 8, __half, f16, false, )
-FDG_SPLIT(512, 2, __half, f16, false, )
-FDG_SPLIT(512, 4, __half, f16, false, )
-FDG_SPLIT(512, 8, __half, f16, false, )
-FDG_SPLIT(256, 1, __half, f16, true, _mx)
-FDG_SPLIT(256, 2, __half, f16, true, _mx)
-FDG_SPLIT(256, 4, __half, f16, true, _mx)
-FDG_SPLIT(256, 8, __half, f16, true, _mx)
-FDG_SPLIT(256, 1, fdg_bf16, bf16, true, _mx)
-FDG_SPLIT(256, 2, fdg_bf16, bf16, true, _mx)
-FDG_SPLIT(256, 4, fdg_bf16, bf16, true, _mx)
-FDG_SPLIT(256, 8, fdg_bf16, bf16, true, _mx)
+FDG_SPLIT(128, 16, fdg_bf16, bf16, 0, )
+FDG_SPLIT(256, 1, fdg_bf16, bf16, 0, )
+FDG_SPLIT(256, 2, fdg_bf16, bf16, 0, )
+FDG_SPLIT(256, 4, fdg_bf16, bf16, 0, )
+FDG_SPLIT(256, 8, fdg_bf16, bf16, 0, )
+FDG_SPLIT(512, 2, fdg_bf16, bf16, 0, )
+FDG_SPLIT(512, 4, fdg_bf16, bf16, 0, )
+FDG_SPLIT(512, 8, fdg_bf16, bf16, 0, )
+FDG_SPLIT(128, 16, __half, f16, 0, )
+FDG_SPLIT(256, 1, __half, f16, 0, )
+FDG_SPLIT(256, 2, __half, f16, 0, )
+FDG_SPLIT(256, 4, __half, f16, 0, )
+FDG_SPLIT(256, 8, __half, f16, 0, )
+FDG_SPLIT(512, 2, __half, f16, 0, )
+FDG_SPLIT(512, 4, __half, f16, 0, )
+FDG_SPLIT(512, 8, __half, f16, 0, )
+FDG_SPLIT(256, 1, __half, f16, 1, _mx)
+FDG_SPLIT(256, 2, __half, f16, 1, _mx)
+FDG_SPLIT(256, 4, __half, f16, 1, _mx)
+FDG_SPLIT(256, 8, __half, f16, 1, _mx)
+FDG_SPLIT(256, 1, fdg_bf16, bf16, 1, _mx)
+FDG_SPLIT(256, 2, fdg_bf16, bf16, 1, _mx)
+FDG_SPLIT(256, 4, fdg_bf16, bf16, 1, _mx)
+FDG_SPLIT(256, 8, fdg_bf16, bf16, 1, _mx)
+FDG_SPLIT(128, 16, fdg_bf16, bf16, 2, _nvfp4)
+FDG_SPLIT(128, 16, __half, f16, 2, _nvfp4)
 
 #define FDG_MERGE(HD, T, TN)                                                                 \
 __global__ void fdg_merge_hd##HD##_##TN(const float* pm, const float* pl, const float* pa,   \
@@ -276,8 +336,10 @@ __global__ void fdg_merge_hd##HD##_##TN(const float* pm, const float* pl, const 
     fdg_merge_impl<HD, T>(pm, pl, pa, gate, gate_stride, out, mxp, mxs, S);                  \
 }
 
+FDG_MERGE(128, fdg_bf16, bf16)
 FDG_MERGE(256, fdg_bf16, bf16)
 FDG_MERGE(512, fdg_bf16, bf16)
+FDG_MERGE(128, __half, f16)
 FDG_MERGE(256, __half, f16)
 FDG_MERGE(512, __half, f16)
 

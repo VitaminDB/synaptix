@@ -271,29 +271,249 @@ __global__ void quantize_f16_to_nvfp4_fast(
     quantize_nvfp4_fast_impl(x, packed, scales_e4m3, outer_dim, inner_dim, sf_inner_dim, outer_cov, nullptr);
 }
 
-__global__ void quantize_prescaled_to_nvfp4_fast(
-    const syn_in_t* __restrict__ x, unsigned char* __restrict__ packed, unsigned char* __restrict__ scales_e4m3,
-    unsigned int outer_dim, unsigned int inner_dim, unsigned int sf_inner_dim, unsigned int outer_cov,
-    const syn_in_t* __restrict__ inv) {
-    quantize_nvfp4_fast_impl(x, packed, scales_e4m3, outer_dim, inner_dim, sf_inner_dim, outer_cov, inv);
+__global__ void quantize_nvfp4_rowscale(
+    const syn_in_t* __restrict__ x,
+    unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ scales_e4m3,
+    float* __restrict__ scale_out,
+    unsigned int outer_dim,
+    unsigned int inner_dim,
+    unsigned int sf_inner_dim,
+    float target
+) {
+    __shared__ float smax[32];
+    unsigned int row = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    unsigned int groups_per_row = inner_dim >> 4;
+
+    if (row >= outer_dim) {
+        for (unsigned int b = tid; b < groups_per_row; b += blockDim.x) {
+            scales_e4m3[tile_scale_offset(row, b, sf_inner_dim)] = 0;
+        }
+        return;
+    }
+
+    const syn_in_t* row_ptr = x + (size_t)row * inner_dim;
+    const uint4* row_u4 = reinterpret_cast<const uint4*>(row_ptr);
+    unsigned int n8 = inner_dim >> 3;
+    float local_max = 0.0f;
+    for (unsigned int i = tid; i < n8; i += blockDim.x) {
+        uint4 p = row_u4[i];
+        syn_in2_t h[4];
+        *reinterpret_cast<uint4*>(&h[0]) = p;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = SYN_IN2_TO_F2(h[j]);
+            local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    }
+    unsigned int warp = tid >> 5;
+    unsigned int nwarps = blockDim.x >> 5;
+    if ((tid & 31u) == 0u) smax[warp] = local_max;
+    __syncthreads();
+    if (warp == 0u) {
+        float m = (tid < nwarps) ? smax[tid] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        }
+        if (tid == 0u) {
+            float denom = fmaxf(m, 1e-12f);
+            smax[0] = target / denom;
+            scale_out[row] = denom / target;
+        }
+    }
+    __syncthreads();
+
+    float inv = smax[0];
+    for (unsigned int block_col = tid; block_col < groups_per_row; block_col += blockDim.x) {
+        const uint4* src = reinterpret_cast<const uint4*>(row_ptr + (size_t)block_col * 16u);
+        uint4 p0 = src[0];
+        uint4 p1 = src[1];
+        syn_in2_t h[8];
+        *reinterpret_cast<uint4*>(&h[0]) = p0;
+        *reinterpret_cast<uint4*>(&h[4]) = p1;
+
+        float v[16];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float2 f = SYN_IN2_TO_F2(h[i]);
+            float vx = f.x * inv;
+            float vy = f.y * inv;
+            v[2 * i] = vx;
+            v[2 * i + 1] = vy;
+            amax = fmaxf(amax, fmaxf(fabsf(vx), fabsf(vy)));
+        }
+
+        float scale_raw = (amax > 0.0f) ? (amax / 6.0f) : 1e-9f;
+        unsigned char scale_byte = encode_e4m3(scale_raw);
+        float scale_q = decode_e4m3(scale_byte);
+        if (scale_q == 0.0f) scale_q = 1e-9f;
+        scales_e4m3[tile_scale_offset(row, block_col, sf_inner_dim)] = scale_byte;
+
+        unsigned long long out8;
+        unsigned char* ob = reinterpret_cast<unsigned char*>(&out8);
+#ifdef SYN_E2M1_THRESHOLD
+        float t1 = 0.25f * scale_q, t2 = 0.75f * scale_q, t3 = 1.25f * scale_q;
+        float t4 = 1.75f * scale_q, t5 = 2.5f * scale_q, t6 = 3.5f * scale_q;
+        float t7 = 5.0f * scale_q;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float a0 = fabsf(v[2 * i]), a1 = fabsf(v[2 * i + 1]);
+            unsigned int lo = (unsigned int)(a0 >= t1) + (unsigned int)(a0 >= t2) + (unsigned int)(a0 >= t3)
+                            + (unsigned int)(a0 >= t4) + (unsigned int)(a0 >= t5) + (unsigned int)(a0 >= t6)
+                            + (unsigned int)(a0 >= t7);
+            unsigned int hi = (unsigned int)(a1 >= t1) + (unsigned int)(a1 >= t2) + (unsigned int)(a1 >= t3)
+                            + (unsigned int)(a1 >= t4) + (unsigned int)(a1 >= t5) + (unsigned int)(a1 >= t6)
+                            + (unsigned int)(a1 >= t7);
+            lo |= signbit(v[2 * i]) ? 8u : 0u;
+            hi |= signbit(v[2 * i + 1]) ? 8u : 0u;
+            ob[i] = (unsigned char)((lo & 0x0F) | ((hi & 0x0F) << 4));
+        }
+#else
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned char lo = encode_e2m1_rtne(v[2 * i] / scale_q);
+            unsigned char hi = encode_e2m1_rtne(v[2 * i + 1] / scale_q);
+            ob[i] = (unsigned char)((lo & 0x0F) | ((hi & 0x0F) << 4));
+        }
+#endif
+        *reinterpret_cast<unsigned long long*>(
+            packed + ((size_t)row * inner_dim + (size_t)block_col * 16u) / 2) = out8;
+    }
 }
 
-__global__ void prescale_absmax(const syn_in_t* __restrict__ x, unsigned long long n, unsigned int* out) {
-    float m = 0.0f;
-    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
-         i += (unsigned long long)gridDim.x * blockDim.x)
-        m = fmaxf(m, fabsf(SYN_IN_TO_F(x[i])));
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
-}
+__global__ void silu_mul_quantize_nvfp4_rowscale(
+    const syn_in_t* __restrict__ x,
+    unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ scales_e4m3,
+    float* __restrict__ scale_out,
+    unsigned int outer_dim,
+    unsigned int inner_dim,
+    unsigned int sf_inner_dim,
+    float target,
+    unsigned int act
+) {
+    __shared__ float smax[32];
+    unsigned int row = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    unsigned int groups_per_row = inner_dim >> 4;
 
-__global__ void prescale_finalize(const unsigned int* amax, float inv_target, syn_in_t* inv, syn_in_t* scale) {
-    float a = __uint_as_float(*amax);
-    float s = inv_target * a + 0.0f;
-    s = 1.0f * s + 1.17549435e-38f;
-    float r = 1.0f / s;
-    *inv = SYN_F_TO_IN(r);
-    *scale = SYN_F_TO_IN(s);
+    if (row >= outer_dim) {
+        for (unsigned int b = tid; b < groups_per_row; b += blockDim.x) {
+            scales_e4m3[tile_scale_offset(row, b, sf_inner_dim)] = 0;
+        }
+        return;
+    }
+
+    size_t row_base = (size_t)row * ((size_t)inner_dim * 2u);
+    const uint4* g_u4 = reinterpret_cast<const uint4*>(x + row_base);
+    const uint4* u_u4 = reinterpret_cast<const uint4*>(x + row_base + inner_dim);
+    unsigned int n8 = inner_dim >> 3;
+    float local_max = 0.0f;
+    for (unsigned int i = tid; i < n8; i += blockDim.x) {
+        uint4 gp = g_u4[i], up = u_u4[i];
+        syn_in2_t hg[4], hu[4];
+        *reinterpret_cast<uint4*>(&hg[0]) = gp;
+        *reinterpret_cast<uint4*>(&hu[0]) = up;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fg = SYN_IN2_TO_F2(hg[j]);
+            float2 fu = SYN_IN2_TO_F2(hu[j]);
+            float a0, a1;
+            if (act == 1u) {
+                float c0 = fg.x * fg.x * fg.x;
+                float c1 = fg.y * fg.y * fg.y;
+                a0 = 0.5f * fg.x * (1.0f + tanhf(0.7978845608028654f * (fg.x + 0.044715f * c0))) * fu.x;
+                a1 = 0.5f * fg.y * (1.0f + tanhf(0.7978845608028654f * (fg.y + 0.044715f * c1))) * fu.y;
+            } else {
+                float e0 = __expf(-fabsf(fg.x));
+                float e1 = __expf(-fabsf(fg.y));
+                float s0 = (fg.x >= 0.0f) ? (1.0f / (1.0f + e0)) : (e0 / (1.0f + e0));
+                float s1 = (fg.y >= 0.0f) ? (1.0f / (1.0f + e1)) : (e1 / (1.0f + e1));
+                a0 = fg.x * s0 * fu.x;
+                a1 = fg.y * s1 * fu.y;
+            }
+            local_max = fmaxf(local_max, fmaxf(fabsf(a0), fabsf(a1)));
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    }
+    unsigned int warp = tid >> 5;
+    unsigned int nwarps = blockDim.x >> 5;
+    if ((tid & 31u) == 0u) smax[warp] = local_max;
+    __syncthreads();
+    if (warp == 0u) {
+        float m = (tid < nwarps) ? smax[tid] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        }
+        if (tid == 0u) {
+            float denom = fmaxf(m, 1e-12f);
+            smax[0] = target / denom;
+            scale_out[row] = denom / target;
+        }
+    }
+    __syncthreads();
+
+    float inv = smax[0];
+    for (unsigned int block_col = tid; block_col < groups_per_row; block_col += blockDim.x) {
+        const uint4* src_g = reinterpret_cast<const uint4*>(x + row_base + (size_t)block_col * 16u);
+        const uint4* src_u = reinterpret_cast<const uint4*>(x + row_base + inner_dim + (size_t)block_col * 16u);
+        uint4 g0 = src_g[0], g1 = src_g[1];
+        uint4 u0 = src_u[0], u1 = src_u[1];
+        syn_in2_t hg[8], hu[8];
+        *reinterpret_cast<uint4*>(&hg[0]) = g0;
+        *reinterpret_cast<uint4*>(&hg[4]) = g1;
+        *reinterpret_cast<uint4*>(&hu[0]) = u0;
+        *reinterpret_cast<uint4*>(&hu[4]) = u1;
+
+        float v[16];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float2 fg = SYN_IN2_TO_F2(hg[i]);
+            float2 fu = SYN_IN2_TO_F2(hu[i]);
+            float a0, a1;
+            if (act == 1u) {
+                float c0 = fg.x * fg.x * fg.x;
+                float c1 = fg.y * fg.y * fg.y;
+                a0 = 0.5f * fg.x * (1.0f + tanhf(0.7978845608028654f * (fg.x + 0.044715f * c0))) * fu.x * inv;
+                a1 = 0.5f * fg.y * (1.0f + tanhf(0.7978845608028654f * (fg.y + 0.044715f * c1))) * fu.y * inv;
+            } else {
+                float e0 = __expf(-fabsf(fg.x));
+                float e1 = __expf(-fabsf(fg.y));
+                float s0 = (fg.x >= 0.0f) ? (1.0f / (1.0f + e0)) : (e0 / (1.0f + e0));
+                float s1 = (fg.y >= 0.0f) ? (1.0f / (1.0f + e1)) : (e1 / (1.0f + e1));
+                a0 = fg.x * s0 * fu.x * inv;
+                a1 = fg.y * s1 * fu.y * inv;
+            }
+            v[2 * i] = a0;
+            v[2 * i + 1] = a1;
+            amax = fmaxf(amax, fmaxf(fabsf(a0), fabsf(a1)));
+        }
+
+        float scale_raw = (amax > 0.0f) ? (amax / 6.0f) : 1e-9f;
+        unsigned char scale_byte = encode_e4m3(scale_raw);
+        float scale_q = decode_e4m3(scale_byte);
+        if (scale_q == 0.0f) scale_q = 1e-9f;
+        scales_e4m3[tile_scale_offset(row, block_col, sf_inner_dim)] = scale_byte;
+
+        unsigned long long out8;
+        unsigned char* ob = reinterpret_cast<unsigned char*>(&out8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned char lo = encode_e2m1_rtne(v[2 * i] / scale_q);
+            unsigned char hi = encode_e2m1_rtne(v[2 * i + 1] / scale_q);
+            ob[i] = (unsigned char)((lo & 0x0F) | ((hi & 0x0F) << 4));
+        }
+        *reinterpret_cast<unsigned long long*>(
+            packed + ((size_t)row * inner_dim + (size_t)block_col * 16u) / 2) = out8;
+    }
 }
 
 __global__ void silu_mul_quantize_nvfp4_fast(

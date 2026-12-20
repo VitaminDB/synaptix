@@ -649,6 +649,59 @@ impl Backend for CpuBackend {
         attention::flash_attention_mxfp8kv_dev(q, k, v, k_scale, v_scale, t_cache, out, scale, causal, stream)
     }
 
+    fn kv_append_quant_nvfp4(
+        &self,
+        dst: (&mut Storage, &Layout),
+        scale_dst: (&mut Storage, &Layout),
+        src: (&Storage, &Layout),
+        seq_pos: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        attention::kv_append_quant_nvfp4(dst, scale_dst, src, seq_pos, stream)
+    }
+
+    fn kv_append_quant_nvfp4_dev(
+        &self,
+        dst: (&mut Storage, &Layout),
+        scale_dst: (&mut Storage, &Layout),
+        src: (&Storage, &Layout),
+        seq_pos: (&Storage, &Layout),
+        stream: &Stream,
+    ) -> Result<()> {
+        attention::kv_append_quant_nvfp4_dev(dst, scale_dst, src, seq_pos, stream)
+    }
+
+    fn flash_attention_nvfp4kv(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        k_scale: (&Storage, &Layout),
+        v_scale: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        causal: bool,
+        stream: &Stream,
+    ) -> Result<()> {
+        attention::flash_attention_nvfp4kv(q, k, v, k_scale, v_scale, out, scale, causal, stream)
+    }
+
+    fn flash_attention_nvfp4kv_dev(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        k_scale: (&Storage, &Layout),
+        v_scale: (&Storage, &Layout),
+        t_cache: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        causal: bool,
+        stream: &Stream,
+    ) -> Result<()> {
+        attention::flash_attention_nvfp4kv_dev(q, k, v, k_scale, v_scale, t_cache, out, scale, causal, stream)
+    }
+
     fn embed_gather(&self, table: (&Storage, &Layout), ids: (&Storage, &Layout), out: (&mut Storage, &Layout), stream: &Stream) -> Result<()> {
         gather::embed_gather(table, ids, out, stream)
     }
@@ -740,6 +793,23 @@ impl Backend for CpuBackend {
         stream: &Stream,
     ) -> Result<()> {
         conv::dwconv1d(input, weight, bias, out, stride, padding, transpose, stream)
+    }
+
+    fn dflash_block_conv(
+        &self,
+        x: (&Storage, &Layout),
+        delta: (&Storage, &Layout),
+        base: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        bs: usize,
+        h: usize,
+        taps: usize,
+        groups: usize,
+        group: usize,
+        side: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        conv::dflash_block_conv(x, delta, base, out, bs, h, taps, groups, group, side, stream)
     }
 
     fn reduce(&self, op: ReduceOp, src: (&Storage, &Layout), dst: (&mut Storage, &Layout), dims: &[usize], _stream: &Stream) -> Result<()> {

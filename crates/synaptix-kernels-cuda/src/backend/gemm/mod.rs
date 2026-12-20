@@ -127,6 +127,21 @@ impl CudaBackend {
             );
         }
         match w.dtype() {
+            DType::NVFP4 if w.is_a16() && bf16 => {
+                let gemv_k =
+                    crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?;
+                crate::ops::gemm::dispatch::nvfp4_w4a16_linear_bf16(
+                    &gemv_k,
+                    &ctx,
+                    &stream,
+                    ord,
+                    x_buf.slice(),
+                    out_buf.slice_mut(),
+                    w,
+                    m,
+                    out_lo.dtype() == DType::BF16,
+                )
+            }
             DType::NVFP4 => {
                 let (gemm_k, gemv_k, quant_k) = if bf16 {
                     (
@@ -153,6 +168,7 @@ impl CudaBackend {
                     w,
                     m,
                     bf16,
+                    None,
                     None,
                 )?;
                 Ok(())
@@ -516,10 +532,12 @@ impl CudaBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn linear_quant_prequant_impl(
         &self,
         packed_x: &Storage,
         scales_x: &Storage,
+        row_scale: Option<&Storage>,
         w: &QuantWeight,
         out: (&mut Storage, &Layout),
         m: usize,
@@ -531,6 +549,10 @@ impl CudaBackend {
         let s_buf = scales_x
             .as_cuda()
             .ok_or(SynaptixError::Unsupported("linear_quant_prequant: scales non-cuda"))?;
+        let rs_buf = match row_scale {
+            Some(rs) => Some(rs.as_cuda().ok_or(SynaptixError::Unsupported("linear_quant_prequant: row_scale non-cuda"))?),
+            None => None,
+        };
         let ord = p_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
@@ -567,6 +589,7 @@ impl CudaBackend {
                     m as u32,
                     out_bf16,
                     Some((p_buf.slice(), s_buf.slice())),
+                    rs_buf.map(|b| b.slice()),
                 )?;
                 Ok(())
             }
@@ -695,6 +718,54 @@ impl CudaBackend {
             &mut out_v,
             w_gate.n() as u32,
             k as u32,
+        )
+    }
+
+    pub(super) fn linear_quant_w4a16_grouped_impl(
+        &self,
+        x: (&Storage, &Layout),
+        weights: &[&QuantWeight],
+        outs: &mut [(&mut Storage, &Layout)],
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (x_st, x_lo) = x;
+        if !x_lo.is_contiguous() || x_lo.dtype() != DType::BF16 {
+            return Err(SynaptixError::Unsupported("linear_quant_w4a16_grouped: requires contiguous BF16"));
+        }
+        if weights.is_empty() || weights.len() > 3 || weights.len() != outs.len() {
+            return Err(SynaptixError::Unsupported("linear_quant_w4a16_grouped: invalid group count"));
+        }
+        let k = weights[0].k();
+        if k == 0 {
+            return Err(SynaptixError::Unsupported("linear_quant_w4a16_grouped: K=0"));
+        }
+        let m = (x_lo.numel() / k) as u32;
+        let x_buf = x_st
+            .as_cuda()
+            .ok_or(SynaptixError::Unsupported("linear_quant_w4a16_grouped: x non-cuda"))?;
+        let ord = x_buf.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let out_bf16 = outs[0].1.dtype() == DType::BF16;
+        let mut out_slices: Vec<&mut cudarc::driver::CudaSlice<u8>> = Vec::with_capacity(outs.len());
+        for (o_st, _) in outs.iter_mut() {
+            let ob = o_st
+                .as_cuda_mut()
+                .ok_or(SynaptixError::Unsupported("linear_quant_w4a16_grouped: out non-cuda"))?;
+            out_slices.push(ob.slice_mut());
+        }
+        let gemv_k =
+            crate::ops::gemm::nvfp4::gemv::Nvfp4MmaGemvShufKernels::for_context_bf16(&ctx)?;
+        crate::ops::gemm::dispatch::nvfp4_w4a16_grouped_bf16(
+            &gemv_k,
+            &ctx,
+            &stream,
+            ord,
+            x_buf.slice(),
+            &mut out_slices,
+            weights,
+            m,
+            out_bf16,
         )
     }
 

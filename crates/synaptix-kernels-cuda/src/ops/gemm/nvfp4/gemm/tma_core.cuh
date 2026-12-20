@@ -40,7 +40,9 @@ __device__ __forceinline__ void matmul_nvfp4_full_device(
     unsigned int sf_inner_dim_w,
     unsigned int sf_inner_dim_x,
     unsigned int BATCH,
-    const void* __restrict__ out_desc)
+    const void* __restrict__ out_desc,
+    float global_scale,
+    unsigned long long row_scale_ptr)
 {
     constexpr unsigned int CONS_WARPS   = WARPS_M * WARPS_N;
     constexpr unsigned int PROD_WARPS   = PROD_W;
@@ -420,6 +422,7 @@ __device__ __forceinline__ void matmul_nvfp4_full_device(
         unsigned int slot = sw_base_a + warp * WSLOT;
         unsigned int oct  = lane >> 3;
         unsigned int srow = lane & 7u;
+        const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
         #pragma unroll
         for (unsigned int mu = 0; mu < MU; mu++) {
             #pragma unroll
@@ -436,10 +439,18 @@ __device__ __forceinline__ void matmul_nvfp4_full_device(
                     soff ^= ((soff >> 7u) & 3u) << 4u;
                 }
                 unsigned int addr = slot + soff;
-                unsigned int v0 = pack_f2h2(d[mu][nu][0], d[mu][nu][1]);
-                unsigned int v1 = pack_f2h2(d[mu][nu][2], d[mu][nu][3]);
-                unsigned int v2 = pack_f2h2(d[mu][nu + 1][0], d[mu][nu + 1][1]);
-                unsigned int v3 = pack_f2h2(d[mu][nu + 1][2], d[mu][nu + 1][3]);
+                unsigned int c0 = base_n + nu * 8u + ((lane & 3u) << 1);
+                unsigned int c1 = c0 + 1u;
+                unsigned int c2 = c0 + 8u;
+                unsigned int c3 = c1 + 8u;
+                float sc0 = global_scale * ((rs && c0 < BATCH) ? rs[c0] : 1.0f);
+                float sc1 = global_scale * ((rs && c1 < BATCH) ? rs[c1] : 1.0f);
+                float sc2 = global_scale * ((rs && c2 < BATCH) ? rs[c2] : 1.0f);
+                float sc3 = global_scale * ((rs && c3 < BATCH) ? rs[c3] : 1.0f);
+                unsigned int v0 = pack_f2h2(d[mu][nu][0] * sc0, d[mu][nu][1] * sc1);
+                unsigned int v1 = pack_f2h2(d[mu][nu][2] * sc0, d[mu][nu][3] * sc1);
+                unsigned int v2 = pack_f2h2(d[mu][nu + 1][0] * sc2, d[mu][nu + 1][1] * sc3);
+                unsigned int v3 = pack_f2h2(d[mu][nu + 1][2] * sc2, d[mu][nu + 1][3] * sc3);
                 asm volatile(
                     "stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 [%0], {%1, %2, %3, %4};\n"
                     :: "r"(addr), "r"(v0), "r"(v1), "r"(v2), "r"(v3) : "memory");
@@ -535,6 +546,7 @@ __device__ __forceinline__ void matmul_nvfp4_full_device(
     }
     }
 
+    const float* rs = reinterpret_cast<const float*>((size_t)row_scale_ptr);
     #pragma unroll
     for (unsigned int mu = 0; mu < MU; mu++) {
         unsigned int m_row_top = base_m + mu * 16u + (lane >> 2);
@@ -544,13 +556,15 @@ __device__ __forceinline__ void matmul_nvfp4_full_device(
             unsigned int batch_col0 = base_n + nu * 8u + ((lane & 3u) << 1);
             unsigned int batch_col1 = batch_col0 + 1u;
             bool b0 = batch_col0 < BATCH, b1 = batch_col1 < BATCH;
+            float sc0 = global_scale * ((rs && b0) ? rs[batch_col0] : 1.0f);
+            float sc1 = global_scale * ((rs && b1) ? rs[batch_col1] : 1.0f);
             if (m_row_top < N) {
-                if (b0) __stcs(out + batch_col0 * N + m_row_top, SYN_TO_OUT(d[mu][nu][0]));
-                if (b1) __stcs(out + batch_col1 * N + m_row_top, SYN_TO_OUT(d[mu][nu][1]));
+                if (b0) __stcs(out + (size_t)batch_col0 * N + m_row_top, SYN_TO_OUT(d[mu][nu][0] * sc0));
+                if (b1) __stcs(out + (size_t)batch_col1 * N + m_row_top, SYN_TO_OUT(d[mu][nu][1] * sc1));
             }
             if (m_row_bot < N) {
-                if (b0) __stcs(out + batch_col0 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][2]));
-                if (b1) __stcs(out + batch_col1 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][3]));
+                if (b0) __stcs(out + (size_t)batch_col0 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][2] * sc0));
+                if (b1) __stcs(out + (size_t)batch_col1 * N + m_row_bot, SYN_TO_OUT(d[mu][nu][3] * sc1));
             }
         }
     }

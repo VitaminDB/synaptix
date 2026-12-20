@@ -586,4 +586,62 @@ impl CudaBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dflash_block_conv_impl(
+        &self,
+        x: (&Storage, &Layout),
+        delta: (&Storage, &Layout),
+        base: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        bs: usize,
+        h: usize,
+        taps: usize,
+        groups: usize,
+        group: usize,
+        side: usize,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (x_st, x_lo) = x;
+        let (d_st, d_lo) = delta;
+        let (b_st, b_lo) = base;
+        let (o_st, o_lo) = out;
+        let dtype = x_lo.dtype();
+        if !matches!(dtype, DType::BF16 | DType::F16 | DType::F32) {
+            return Err(SynaptixError::Unsupported("cuda dflash_block_conv: dtype"));
+        }
+        if d_lo.dtype() != dtype || b_lo.dtype() != dtype || o_lo.dtype() != dtype {
+            return Err(SynaptixError::Unsupported("cuda dflash_block_conv: dtype mismatch"));
+        }
+        if !x_lo.is_contiguous() || !d_lo.is_contiguous() || !b_lo.is_contiguous() || !o_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        let x_buf = x_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda dflash_block_conv: x non-cuda"))?;
+        let d_buf = d_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda dflash_block_conv: delta non-cuda"))?;
+        let b_buf = b_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda dflash_block_conv: base non-cuda"))?;
+        let ctx = x_buf.device().clone();
+        let ord = x_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let kernels = crate::ops::conv::block_conv::BlockConvKernels::for_context(&ctx)?;
+        let o_buf = o_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("cuda dflash_block_conv: out non-cuda"))?;
+        crate::ops::conv::block_conv::run_dflash_block_conv_u8(
+            &kernels,
+            &stream,
+            x_buf.slice(),
+            x_lo.byte_offset(),
+            d_buf.slice(),
+            d_lo.byte_offset(),
+            b_buf.slice(),
+            b_lo.byte_offset(),
+            o_buf.slice_mut(),
+            o_lo.byte_offset(),
+            bs,
+            h,
+            taps,
+            groups,
+            group,
+            side,
+            dtype,
+        )
+    }
+
 }

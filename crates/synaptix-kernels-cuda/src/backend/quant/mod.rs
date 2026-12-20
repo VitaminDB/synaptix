@@ -636,13 +636,12 @@ impl CudaBackend {
         let off = x.1.byte_offset();
         let xv = unsafe { x_buf.slice().slice(off..off + n * 2).transmute::<half::f16>(n) }
             .ok_or_else(|| SynaptixError::Cuda("nvfp4_prescale_quant: transmute".into()))?;
-        let mut inv: cudarc::driver::CudaSlice<u8> = stream.alloc_zeros(2).map_err(|e| SynaptixError::Cuda(format!("{e:?}")))?;
         let p = packed_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: packed"))?;
         let p_sl = p.slice_mut();
         let sc = scales_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: scales"))?;
         let sc_sl = sc.slice_mut();
         let so = scale_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: scale"))?;
-        crate::ops::quant::mxfp8::nvfp4_prescale_quant(&qk, &stream, &xv, p_sl, sc_sl, &mut inv, so.slice_mut(), m as u32, k as u32, target)
+        crate::ops::quant::mxfp8::nvfp4_prescale_quant(&qk, &stream, &xv, p_sl, sc_sl, so.slice_mut(), m as u32, k as u32, target)
     }
 
     pub(super) fn rms_mod_quant_mxfp8_impl(

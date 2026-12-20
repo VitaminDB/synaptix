@@ -10,24 +10,15 @@ use crate::tensor::storage::Storage;
 
 pub struct QuantWeight {
     packed: Mutex<Option<Arc<Storage>>>,
-    /// Отдельный тензор масштабов — только у NVFP4/MXFP8. У одноблобных
-    /// форматов (`DType::Sq`, `DType::Ggml`) шкалы лежат внутри блоков и
-    /// здесь `None`.
     scales: Option<Arc<Storage>>,
     dtype: DType,
     n: usize,
     k: usize,
     device: Device,
     shuffled: OnceCell<Arc<Storage>>,
-    /// Вес живёт в кэше экспертов MoE: его перемешанная копия должна лечь в
-    /// пул экспертов, а не в default'ный рядом с резидентными весами — иначе
-    /// вытеснение эксперта не возвращает драйверу ничего (см.
-    /// `synaptix_core::device::cuda::experts_pool`).
     expert_pool: std::sync::atomic::AtomicBool,
-    /// Общий множитель тензора (ModelOpt NVFP4 `weight_scale_2`): настоящий
-    /// вес = деквант кодов · `global`. Коды и блочные шкалы лежат как в
-    /// чекпойнте, множитель применяется к выходу умножения. 1 — нет множителя.
     global: f32,
+    a16: bool,
 }
 
 impl QuantWeight {
@@ -60,6 +51,7 @@ impl QuantWeight {
             shuffled: OnceCell::new(),
             expert_pool: std::sync::atomic::AtomicBool::new(false),
             global: 1.0,
+            a16: false,
         })
     }
 
@@ -90,6 +82,7 @@ impl QuantWeight {
             shuffled: OnceCell::new(),
             expert_pool: std::sync::atomic::AtomicBool::new(false),
             global: 1.0,
+            a16: false,
         })
     }
 
@@ -237,6 +230,7 @@ impl QuantWeight {
             shuffled: cell,
             expert_pool: std::sync::atomic::AtomicBool::new(false),
             global: 1.0,
+            a16: false,
         })
     }
 
@@ -299,23 +293,30 @@ impl QuantWeight {
             shuffled: OnceCell::new(),
             expert_pool: std::sync::atomic::AtomicBool::new(self.expert_pool.load(std::sync::atomic::Ordering::Relaxed)),
             global: self.global,
+            a16: self.a16,
         })
     }
 
-    /// Вес с общим множителем выхода (см. поле `global`).
     pub fn with_global(mut self, global: f32) -> Self {
         self.global = global;
         self
     }
 
-    /// Общий множитель выхода; 1 — нет.
     pub fn global(&self) -> f32 {
         self.global
     }
 
-    /// Есть ли множитель, который умножение обязано применить.
     pub fn has_global(&self) -> bool {
         self.global != 1.0
+    }
+
+    pub fn with_a16(mut self, a16: bool) -> Self {
+        self.a16 = a16;
+        self
+    }
+
+    pub fn is_a16(&self) -> bool {
+        self.a16
     }
 
     pub fn release_packed(&self) {
@@ -488,6 +489,7 @@ impl QuantWeight {
                 ));
             }
         };
+        let out = out.with_global(self.global).with_a16(self.a16);
         if self.is_expert_pool() {
             out.mark_expert_pool();
         }

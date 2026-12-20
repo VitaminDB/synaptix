@@ -623,6 +623,64 @@ fn elem_size(dtype: DType) -> Result<usize> {
     Ok((dtype.size_in_bits() / 8).max(1))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_block_conv(
+    x: (&Storage, &Layout),
+    delta: (&Storage, &Layout),
+    base: (&Storage, &Layout),
+    out: (&mut Storage, &Layout),
+    bs: usize,
+    h: usize,
+    taps: usize,
+    groups: usize,
+    group: usize,
+    side: usize,
+    _stream: &Stream,
+) -> Result<()> {
+    let (x_st, x_lo) = x;
+    let (d_st, d_lo) = delta;
+    let (b_st, b_lo) = base;
+    let (o_st, o_lo) = out;
+    check_contig(x_lo)?;
+    check_contig(d_lo)?;
+    check_contig(b_lo)?;
+    check_contig(o_lo)?;
+    let dt = x_lo.dtype();
+    if !matches!(dt, DType::F32 | DType::F16 | DType::BF16) {
+        return Err(SynaptixError::Unsupported("cpu dflash_block_conv: dtype"));
+    }
+    if d_lo.dtype() != dt || b_lo.dtype() != dt || o_lo.dtype() != dt {
+        return Err(SynaptixError::Unsupported("cpu dflash_block_conv: dtype mismatch"));
+    }
+    let xb = cpu(x_st, "cpu dflash_block_conv: x")?.as_bytes();
+    let db = cpu(d_st, "cpu dflash_block_conv: delta")?.as_bytes();
+    let bb = cpu(b_st, "cpu dflash_block_conv: base")?.as_bytes();
+    let ob = cpu_mut(o_st, "cpu dflash_block_conv: out")?.as_bytes_mut();
+    let mut xf = vec![0.0f32; bs * h];
+    let mut df = vec![0.0f32; bs * 2 * taps * groups];
+    let mut bf = vec![0.0f32; 2 * taps * h];
+    row_to_f32(dt, xb, x_lo.offset(), &mut xf);
+    row_to_f32(dt, db, d_lo.offset(), &mut df);
+    row_to_f32(dt, bb, b_lo.offset(), &mut bf);
+    let mut of = vec![0.0f32; bs * h];
+    for pos in 0..bs {
+        let lim = taps.min(pos + 1);
+        for col in 0..h {
+            let g = col / group;
+            let mut acc = 0.0f32;
+            for t in 0..lim {
+                let bv = bf[(side * taps + t) * h + col];
+                let dv = df[((pos * 2 + side) * taps + t) * groups + g];
+                let xv = xf[(pos - t) * h + col];
+                acc += (bv + dv) * xv;
+            }
+            of[pos * h + col] = acc;
+        }
+    }
+    row_from_f32(dt, &of, ob, o_lo.offset());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
