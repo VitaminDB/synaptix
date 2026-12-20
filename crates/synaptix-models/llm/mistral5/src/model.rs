@@ -718,7 +718,28 @@ impl Mistral5Model {
             None => None,
         };
         let cv = kern::conv_silu(&mixed, &g.conv_w, conv, c.conv_kernel, per.as_ref().map(|p| &p.0))?;
-        let o = kern::gdp_scan(&cv, &db, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder, per.as_ref().map(|p| &p.1))?;
+        // Длинный кусок — чанковым сканом (тензорные ядра вместо T шагов подряд);
+        // короткий и проверочный — последовательным (там нужны состояния по токенам).
+        let o = if per.is_none() && t >= chunked_scan_from() {
+            // Окнами по 4096 токенов: рабочие буферы чанкового скана растут с
+            // длиной (подшагов втрое больше токенов).
+            const WIN: usize = 4096;
+            if t <= WIN {
+                kern::gdp_scan_chunked(&cv, &db, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder)?
+            } else {
+                let mut parts = Vec::with_capacity(t.div_ceil(WIN));
+                for st in (0..t).step_by(WIN) {
+                    let n = WIN.min(t - st);
+                    let cvw = kern::contig(&cv.narrow(0, st, n).map_err(fe)?)?;
+                    let dbw = kern::contig(&db.narrow(0, st, n).map_err(fe)?)?;
+                    parts.push(kern::gdp_scan_chunked(&cvw, &dbw, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder)?);
+                }
+                let refs: Vec<&Tensor> = parts.iter().collect();
+                Tensor::cat(&refs, 0).map_err(fe)?
+            }
+        } else {
+            kern::gdp_scan(&cv, &db, &g.a_log, &g.dt_bias, ssm, c.heads, c.householder, per.as_ref().map(|p| &p.1))?
+        };
         if let (Some(cap), Some((pc, ps))) = (cap, per) {
             cap.push((bi, pc, ps));
         }
@@ -772,6 +793,17 @@ impl Mistral5Model {
         }
         a.wo.forward(&o)
     }
+}
+
+/// С какой длины куска скан GDP идёт чанковым ядром (`MISTRAL5_CHUNKED_SCAN` —
+/// свой порог, `0` — всегда последовательный).
+fn chunked_scan_from() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("MISTRAL5_CHUNKED_SCAN").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => 256,
+    })
 }
 
 /// Отладка: свой порог top-k индексатора (`MISTRAL5_TOPK`) — сверка

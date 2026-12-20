@@ -171,6 +171,61 @@ extern "C" __global__ void __launch_bounds__(GDP_DV) mistral5_gdp_scan(Hy4Args a
     for (unsigned k = 0; k < GDP_DK; ++k) state[(size_t)k * GDP_DV + v] = S[k];
 }
 
+// ── Чанковый префилл GDP через общий chunk gated delta rule ───────────────
+// Шаг DeltaProduct с NH отражениями — это NH подшагов Gated DeltaNet: затухание
+// только на первом (log g), на остальных 0; выход только после последнего
+// (q на прочих — нули). Подшаги раскладываются в последовательность длины
+// T·NH, добитую нулями до Tp (k = 0, β = 0 — подшаг ничего не меняет).
+// a0 conv [T, C] F32 (q | k | v, как у mistral5_gdp_scan), a1 db [T, H + H·NH] F32,
+// a2 A_log [H], a3 dt_bias [H]; выход: a4 q [H, Tp, DK], a5 k [H, Tp, DK],
+// a6 v [H, Tp, DV], a7 g [H, Tp], a8 beta [H, Tp] — всё F32.
+// u0 T, u1 H, u2 NH, u3 Tp. Сетка (Tp, H), блок 128 нитей.
+extern "C" __global__ void mistral5_gdp_expand(Hy4Args args) {
+    const unsigned p = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const unsigned T = args.u[0], H = args.u[1], NH = args.u[2], Tp = args.u[3];
+    const unsigned C = H * GDP_DK + H * NH * GDP_DK + H * NH * GDP_DV;
+    const unsigned DB = H + H * NH;
+    const size_t o = (size_t)h * Tp + p;
+    float* q = (float*)args.a[4] + o * GDP_DK;
+    float* k = (float*)args.a[5] + o * GDP_DK;
+    float* v = (float*)args.a[6] + o * GDP_DV;
+    const unsigned t = p / NH, j = p % NH;
+    if (t >= T) {
+        q[i] = 0.0f;
+        k[i] = 0.0f;
+        if (i < GDP_DV) v[i] = 0.0f;
+        if (i == 0) {
+            ((float*)args.a[7])[o] = 0.0f;
+            ((float*)args.a[8])[o] = 0.0f;
+        }
+        return;
+    }
+    const float* row = (const float*)args.a[0] + (size_t)t * C;
+    q[i] = j + 1 == NH ? row[(size_t)h * GDP_DK + i] : 0.0f;
+    k[i] = row[H * GDP_DK + ((size_t)h * NH + j) * GDP_DK + i];
+    if (i < GDP_DV) v[i] = row[H * GDP_DK + H * NH * GDP_DK + ((size_t)h * NH + j) * GDP_DV + i];
+    if (i == 0) {
+        const float* db = (const float*)args.a[1] + (size_t)t * DB;
+        float g = 0.0f;
+        if (j == 0) {
+            const float dl = db[h] + ((const float*)args.a[3])[h];
+            const float sp = dl > 20.0f ? dl : log1pf(__expf(dl));
+            g = -__expf(((const float*)args.a[2])[h]) * sp;
+        }
+        ((float*)args.a[7])[o] = g;
+        ((float*)args.a[8])[o] = 1.0f / (1.0f + __expf(-db[H + h * NH + j]));
+    }
+}
+
+// Выход подшагов [H, Tp, DV] → выход шагов [T, H, DV] (последний подшаг шага).
+// a0 in, a1 out; u0 T, u1 H, u2 NH, u3 Tp. Сетка (T, H), блок DV нитей.
+extern "C" __global__ void mistral5_gdp_gather(Hy4Args args) {
+    const unsigned t = blockIdx.x, h = blockIdx.y, v = threadIdx.x;
+    const unsigned H = args.u[1], NH = args.u[2], Tp = args.u[3];
+    const float* src = (const float*)args.a[0] + ((size_t)h * Tp + (size_t)t * NH + NH - 1) * GDP_DV;
+    ((float*)args.a[1])[((size_t)t * H + h) * GDP_DV + v] = src[v];
+}
+
 // Гейт Mamba2 и групповая RMSNorm: y = o·silu(z); y /= rms(y по группе G);
 // y ·= w. Блок — (t, h), нить — канал группы.
 // a0 o F32 [T, H·G], a1 z (kind u3) [T, H·G], a2 w F32 [H·G], a3 out (kind u4).

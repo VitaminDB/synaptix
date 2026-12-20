@@ -169,6 +169,49 @@ pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, st
     Ok(out)
 }
 
+/// Чанковый скан GDP для длинного куска: `NH` отражений шага — подшаги общего
+/// Gated DeltaNet (`gated_delta_rule_prefill`, чанк 64), см. `mistral5_gdp_expand`.
+/// Вход и выход — как у [`gdp_scan`]; состояние `[H, 128, 64]` обновляется.
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_chunked(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &mut Tensor, heads: usize, nh: usize) -> R<Tensor> {
+    const CS: usize = 64;
+    let t = conv.dims()[0];
+    let dev = conv.device();
+    let db = contig(&to(db, DType::F32)?)?;
+    let tp = (t * nh).div_ceil(CS) * CS;
+    let q = empty(vec![heads, tp, 128], DType::F32, dev)?;
+    let k = empty(vec![heads, tp, 128], DType::F32, dev)?;
+    let v = empty(vec![heads, tp, 64], DType::F32, dev)?;
+    let g = empty(vec![heads, tp], DType::F32, dev)?;
+    let beta = empty(vec![heads, tp], DType::F32, dev)?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(conv)?;
+    a.a[1] = addr(&db)?;
+    a.a[2] = addr(a_log)?;
+    a.a[3] = addr(dt_bias)?;
+    a.a[4] = addr(&q)?;
+    a.a[5] = addr(&k)?;
+    a.a[6] = addr(&v)?;
+    a.a[7] = addr(&g)?;
+    a.a[8] = addr(&beta)?;
+    a.u[0] = t as u32;
+    a.u[1] = heads as u32;
+    a.u[2] = nh as u32;
+    a.u[3] = tp as u32;
+    launch(dev, "mistral5_gdp_expand", &a, (tp as u32, heads as u32, 1), 128)?;
+    let o = q.gated_delta_rule_prefill(&k, &v, &g, &beta, state, 1.0 / (128f32).sqrt(), CS).map_err(fe)?;
+    let out = empty(vec![t, heads, 64], DType::F32, dev)?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&o)?;
+    a.a[1] = addr(&out)?;
+    a.u[0] = t as u32;
+    a.u[1] = heads as u32;
+    a.u[2] = nh as u32;
+    a.u[3] = tp as u32;
+    launch(dev, "mistral5_gdp_gather", &a, (t as u32, heads as u32, 1), 64)?;
+    Ok(out)
+}
+
 /// `o·silu(z)` и RMS-норма по группам `g` с весом → `out_dt`.
 pub fn gate_norm(o: &Tensor, z: &Tensor, w: &Tensor, heads: usize, g: usize, eps: f32, out_dt: DType) -> R<Tensor> {
     let t = o.dims()[0];

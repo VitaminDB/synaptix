@@ -18,6 +18,8 @@ const NAMES: &[&str] = &[
     "mistral5_wide_init",
     "mistral5_conv_silu",
     "mistral5_gdp_scan",
+    "mistral5_gdp_expand",
+    "mistral5_gdp_gather",
     "mistral5_gate_norm",
     "mistral5_cache_put",
     "mistral5_relu2c",

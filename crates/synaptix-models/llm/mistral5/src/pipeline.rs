@@ -35,8 +35,29 @@ pub enum PipelineError {
     Model(#[from] ModelError),
 }
 
-/// Чанк префилла.
-pub const PREFILL_CHUNK: usize = 2048;
+/// Наибольший чанк префилла (`SYN_MISTRAL5_CHUNK` — свой).
+pub const PREFILL_CHUNK: usize = 4096;
+
+fn chunk_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SYN_MISTRAL5_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&c| c >= 64))
+}
+
+/// Чанк префилла, который кончается не раньше позиции `end`. Каждый кусок
+/// заново прогоняет через карту все эксперты (кэш экспертов на префилле мал),
+/// поэтому крупный кусок — меньше проходов: на 14K токенов 4096 против 2048 —
+/// 1070 против 790 ток/с. Но оценки индексатора DSA — `[кусок, контекст]` F32,
+/// и на длинном контексте кусок меньше.
+fn prefill_chunk(end: usize) -> usize {
+    if let Some(c) = chunk_override() {
+        return c;
+    }
+    match end {
+        0..=32768 => PREFILL_CHUNK,
+        32769..=65536 => PREFILL_CHUNK / 2,
+        _ => PREFILL_CHUNK / 4,
+    }
+}
 /// Запас VRAM под KV и активации хода.
 const VRAM_RESERVE: usize = 3 << 30;
 /// Потолок кэша экспертов на префилле при zero-copy.
@@ -161,7 +182,7 @@ impl Mistral5Pipeline {
         };
         let t0 = Instant::now();
         let guard = synaptix_core::device::cuda::WeightsAllocGuard::for_device(device);
-        let mut model = no_grad(|| Mistral5Model::build(&w, device, cache, source, PREFILL_CHUNK))?;
+        let mut model = no_grad(|| Mistral5Model::build(&w, device, cache, source, chunk_override().unwrap_or(PREFILL_CHUNK)))?;
         // MTP: `SYN_MISTRAL5_MTP=0` — выключить, `=N` — своя глубина драфта.
         let mtp_depth = match std::env::var("SYN_MISTRAL5_MTP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
             Some(d) => d.min(w.config.mtp_depth.max(1) * 2),
@@ -380,7 +401,7 @@ impl Mistral5Pipeline {
                 s.snap = None;
                 return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
             }
-            let mut end = (at + PREFILL_CHUNK).min(prompt_ids.len());
+            let mut end = (at + prefill_chunk(prompt_ids.len())).min(prompt_ids.len());
             if snap_at > at && end > snap_at {
                 end = snap_at;
             }
