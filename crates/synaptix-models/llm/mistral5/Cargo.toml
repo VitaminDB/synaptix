@@ -10,11 +10,12 @@ description = "Mistral 5 (Nano, NemoChonk / Mistral Large 5): гибрид Gated
 synaptix-core        = { workspace = true }
 synaptix-ops         = { workspace = true }
 synaptix-nn          = { workspace = true }
-synaptix-io          = { workspace = true }
+synaptix-io          = { workspace = true, features = ["image"] }
 synaptix-bundle      = { workspace = true }
 synaptix-llm-common  = { workspace = true }
 synaptix-tokenizer   = { workspace = true }
 synaptix-infer       = { workspace = true }
+synaptix-vision      = { workspace = true }
 synaptix-kernels-cpu = { workspace = true }
 serde                = { workspace = true }
 serde_json           = { workspace = true }

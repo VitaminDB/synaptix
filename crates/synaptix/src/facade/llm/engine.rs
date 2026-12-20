@@ -799,6 +799,16 @@ impl LlmPipeline {
                     .map(|_| ())
                     .map_err(|e| LlmError(e.to_string()))
             }
+            LlmPipeline::Mistral5(p) => {
+                if media.iter().any(|m| m.kind != MediaKind::Image) {
+                    return Err(LlmError("Mistral 5 принимает только картинки".into()));
+                }
+                let images: Vec<(&Tensor, u64)> = media.iter().enumerate().map(|(i, m)| (&m.embeds, i as u64)).collect();
+                let mut s = p.new_session(prompt_ids.len() + cfg.max_new_tokens + 1).map_err(|e| LlmError(e.to_string()))?;
+                p.generate_cached_media_streaming(&mut s, prompt_ids, &images, &cfg, sink)
+                    .map(|_| ())
+                    .map_err(|e| LlmError(e.to_string()))
+            }
             LlmPipeline::Ling32(p) => {
                 let inputs = ling32_media_inputs(p, media)?;
                 p.generate_media_streaming(prompt_ids, &inputs, &cfg, sink)
@@ -2544,6 +2554,7 @@ impl Llm {
                 }
                 LlmPipeline::Inkling2(p) => p.config.vision.is_some(),
                 LlmPipeline::Hy4(p) => p.has_vision_weights(),
+                LlmPipeline::Mistral5(p) => p.has_vision_weights(),
                 LlmPipeline::Ling32(p) => {
                     p.config().image_token_id.is_some()
                         && Ling32Pipeline::bundle_has_vision(&self.model_path)
@@ -2564,6 +2575,7 @@ impl Llm {
                 LlmPipeline::Gemma4(g) => g.has_vision(),
                 LlmPipeline::Inkling2(p) => p.has_vision(),
                 LlmPipeline::Hy4(p) => p.has_vision(),
+                LlmPipeline::Mistral5(p) => p.has_vision(),
                 LlmPipeline::Ling32(p) => p.has_vision(),
                 _ => false,
             },
@@ -2608,6 +2620,7 @@ impl Llm {
                 .map_err(|e| LlmError(format!("vision load: {e}"))),
             LlmPipeline::Inkling2(p) => p.load_vision().map_err(|e| LlmError(format!("vision load: {e}"))),
             LlmPipeline::Hy4(p) => p.load_vision().map_err(|e| LlmError(format!("vision load: {e}"))),
+            LlmPipeline::Mistral5(p) => p.load_vision().map_err(|e| LlmError(format!("vision load: {e}"))),
             LlmPipeline::Ling32(p) => {
                 if p.has_vision() {
                     return Ok(true);
@@ -2642,6 +2655,7 @@ impl Llm {
                 LlmPipeline::Gemma4(g) => g.release_vision(),
                 LlmPipeline::Inkling2(p) => p.release_vision(),
                 LlmPipeline::Hy4(p) => p.release_vision(),
+                LlmPipeline::Mistral5(p) => p.release_vision(),
                 LlmPipeline::Ling32(p) => p.release_vision(),
                 _ => {}
             }
@@ -2732,6 +2746,24 @@ impl Llm {
                     .map_err(|e| LlmError(format!("image encode: {e}")))?,
                 (0, 0),
             ),
+            // Mistral 5: блок `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` по сетке, признаки —
+            // только на места `[IMG]`.
+            LlmPipeline::Mistral5(p) => {
+                let (embeds, (rows, cols)) = p
+                    .encode_image(path, max_tokens)
+                    .map_err(|e| LlmError(format!("image encode: {e}")))?;
+                return Ok(MediaEmbedding {
+                    kind: MediaKind::Image,
+                    embeds,
+                    tokens: rows * (cols + 1),
+                    prompt_block: p.image_block(rows, cols),
+                    grid_hw: (rows, cols),
+                    blocks: 1,
+                    layout: None,
+                    audio: None,
+                    deepstack: Vec::new(),
+                });
+            }
             // Hy4: сетка (строк, столбцов с newline) — для позиций M-RoPE.
             LlmPipeline::Hy4(p) => p
                 .encode_image(path, max_tokens)
@@ -4083,6 +4115,24 @@ impl<'a> LlmGeneration<'a> {
                 let images = media
                     .iter()
                     .map(|m| Ok((&m.embeds, embeds_hash(&m.embeds, m.embeds.dims()[0])?, m.grid_hw)))
+                    .collect::<Result<Vec<_>, LlmError>>()?;
+                let (_, _, reuse) = p
+                    .generate_cached_media_streaming(s, prompt_ids, &images, &cfg, &mut sink)
+                    .map_err(|e| LlmError(e.to_string()))?;
+                Ok(reuse)
+            }
+            // Mistral 5: отпечатки картинок — чтобы взять префикс из кэша, только
+            // пока картинки в нём те же (состояние GDP назад не откатывается).
+            LlmPipeline::Mistral5(p) => {
+                let SessionKind::Mistral5(s) = &mut session.kind else {
+                    return Err(LlmError("префикс-KV: сессия от другой модели".into()));
+                };
+                if media.iter().any(|m| m.kind != MediaKind::Image) {
+                    return Err(LlmError("Mistral 5 принимает только картинки".into()));
+                }
+                let images = media
+                    .iter()
+                    .map(|m| Ok((&m.embeds, embeds_hash(&m.embeds, m.embeds.dims()[0])?)))
                     .collect::<Result<Vec<_>, LlmError>>()?;
                 let (_, _, reuse) = p
                     .generate_cached_media_streaming(s, prompt_ids, &images, &cfg, &mut sink)

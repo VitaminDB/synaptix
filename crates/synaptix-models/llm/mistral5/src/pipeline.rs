@@ -51,6 +51,8 @@ pub struct Mistral5Pipeline {
     pub config: Mistral5Config,
     pub path: PathBuf,
     max_seq: usize,
+    vision: Option<crate::vision::Mistral5Vision>,
+    has_vision_weights: bool,
 }
 
 impl synaptix_llm_common::MoeZeroCopyModel for Mistral5Pipeline {
@@ -63,6 +65,8 @@ pub struct Mistral5Session {
     pub cache: ModelCache,
     resume_at: Option<usize>,
     parked: bool,
+    /// Картинки в прогнанных токенах: (начало блока, конец блока, отпечаток).
+    images: Vec<(usize, usize, u64)>,
 }
 
 impl Mistral5Session {
@@ -75,6 +79,7 @@ impl Mistral5Session {
     /// Забыть прогнанные токены: следующий ход считается с нуля.
     pub fn invalidate(&mut self) {
         self.cache.ids.clear();
+        self.images.clear();
     }
     pub fn is_parked(&self) -> bool {
         self.parked
@@ -163,7 +168,8 @@ impl Mistral5Pipeline {
             if zc.pool().is_some() { ", декод MoE zero-copy" } else { "" }
         );
         let max_seq = max_seq.unwrap_or(32768).min(w.config.max_positions);
-        Ok(Self { zc, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, max_seq })
+        let has_vision_weights = crate::vision::Mistral5Vision::present(&w);
+        Ok(Self { zc, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, max_seq, vision: None, has_vision_weights })
     }
 
     pub fn placement_probe(&self) -> Option<synaptix_llm_common::placement::PlacementProbe> {
@@ -228,8 +234,65 @@ impl Mistral5Pipeline {
         }
     }
 
+    /// Есть ли башня зрения в бандле.
+    pub fn has_vision_weights(&self) -> bool {
+        self.has_vision_weights
+    }
+
+    /// Башня зрения в памяти устройства.
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Догрузить башню зрения (`Ok(false)` — её нет в бандле).
+    pub fn load_vision(&mut self) -> Result<bool, PipelineError> {
+        if self.vision.is_some() {
+            return Ok(true);
+        }
+        if !self.has_vision_weights {
+            return Ok(false);
+        }
+        let w = Mistral5Weights::open(&self.path).map_err(|e| PipelineError::Load(e.to_string()))?;
+        let guard = synaptix_core::device::cuda::WeightsAllocGuard::for_device(self.model.device);
+        let t0 = Instant::now();
+        self.vision = Some(no_grad(|| crate::vision::Mistral5Vision::load(&w, self.model.device))?);
+        drop(guard);
+        eprintln!("[mistral5] башня зрения поднята за {:.1} с", t0.elapsed().as_secs_f64());
+        Ok(true)
+    }
+
+    /// Отпустить башню зрения.
+    pub fn release_vision(&mut self) {
+        if self.vision.take().is_some() {
+            if let Device::Cuda(o) = self.model.device {
+                let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(o);
+            }
+        }
+    }
+
+    /// Признаки картинки `[rows·cols, H]` и её сетка `(rows, cols)`.
+    /// `max_tokens` — потолок длины блока в промпте (картинка уменьшается).
+    pub fn encode_image(&self, path: &Path, max_tokens: Option<usize>) -> Result<(Tensor, (usize, usize)), PipelineError> {
+        let v = self.vision.as_ref().ok_or_else(|| PipelineError::Load("башня зрения не загружена".into()))?;
+        let p = crate::vision::prepare(path, v.config(), max_tokens)?;
+        let f = no_grad(|| v.encode(&p))?;
+        Ok((f, (p.rows, p.cols)))
+    }
+
+    /// Блок картинки в тексте промпта: `([IMG]·cols + [IMG_BREAK])·rows`,
+    /// последний разрыв — `[IMG_END]`.
+    pub fn image_block(&self, rows: usize, cols: usize) -> String {
+        let row = format!("{}[IMG_BREAK]", "[IMG]".repeat(cols));
+        let mut s = row.repeat(rows);
+        if s.ends_with("[IMG_BREAK]") {
+            s.truncate(s.len() - "[IMG_BREAK]".len());
+            s.push_str("[IMG_END]");
+        }
+        s
+    }
+
     pub fn new_session(&self, ctx: usize) -> Result<Mistral5Session, PipelineError> {
-        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false })
+        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false, images: Vec::new() })
     }
 
     /// Увеличить ёмкость сессии (KV переносится, состояние GDP сохраняется).
@@ -243,12 +306,20 @@ impl Mistral5Pipeline {
     /// Префилл промпта (с продолжением кэша): логиты последней позиции `[1, V]`
     /// F32 и сколько токенов взято из кэша.
     pub fn prefill(&self, s: &mut Mistral5Session, prompt_ids: &[u32], sink: &mut dyn StreamSink) -> Result<(Tensor, usize), PipelineError> {
+        self.prefill_media(s, prompt_ids, None, sink)
+    }
+
+    /// [`Self::prefill`] с картинками: `media` — признаки всех картинок `[n, H]`
+    /// F32 на хосте и номер строки признаков для каждой позиции `[IMG]`
+    /// промпта (`None` у остальных).
+    fn prefill_media(&self, s: &mut Mistral5Session, prompt_ids: &[u32], media: Option<(&[f32], &[Option<usize>])>, sink: &mut dyn StreamSink) -> Result<(Tensor, usize), PipelineError> {
         if prompt_ids.is_empty() {
             return Err(PipelineError::Tokenize("пустой промпт".into()));
         }
         let reuse = s.reusable(prompt_ids);
         if reuse == 0 && s.cache.seq_len() > 0 {
             self.model.reset_cache(&mut s.cache)?;
+            s.images.clear();
         }
         if let Some(pool) = self.zc.pool().filter(|_| prompt_ids.len() - reuse > 1024) {
             pool.release_all();
@@ -261,14 +332,20 @@ impl Mistral5Pipeline {
         while at < prompt_ids.len() {
             if sink.interrupted() {
                 self.model.reset_cache(&mut s.cache)?;
+                s.images.clear();
                 return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
             }
             let end = (at + PREFILL_CHUNK).min(prompt_ids.len());
-            let h = no_grad(|| self.model.forward(&prompt_ids[at..end], &mut s.cache, Some(1)));
+            let inject: Vec<(usize, usize)> = media
+                .map(|(_, rows)| (at..end).filter_map(|p| rows[p].map(|r| (p - at, r))).collect())
+                .unwrap_or_default();
+            let m = media.map(|(feats, _)| crate::model::Media { feats, inject: &inject });
+            let h = no_grad(|| self.model.forward_media(&prompt_ids[at..end], &mut s.cache, Some(1), m.as_ref()));
             let h = match h {
                 Ok(h) => h,
                 Err(e) => {
                     self.model.reset_cache(&mut s.cache)?;
+                    s.images.clear();
                     return Err(e.into());
                 }
             };
@@ -282,6 +359,48 @@ impl Mistral5Pipeline {
     }
 
     pub fn generate_cached_streaming(&self, s: &mut Mistral5Session, prompt_ids: &[u32], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
+        self.generate_inner(s, prompt_ids, None, cfg, sink)
+    }
+
+    /// Ход с картинками в сессии. `images` — по порядку блоков картинок в
+    /// промпте ([`Self::image_block`]): признаки `[rows·cols, H]` от
+    /// [`Self::encode_image`] и отпечаток (по нему префикс из кэша берётся,
+    /// только пока картинки в нём те же).
+    pub fn generate_cached_media_streaming(&self, s: &mut Mistral5Session, prompt_ids: &[u32], images: &[(&Tensor, u64)], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
+        let v = self.config.vision.as_ref().ok_or_else(|| PipelineError::Tokenize("модель без зрения".into()))?;
+        let blocks = image_blocks(prompt_ids, v.image_token_id, v.image_end_token_id);
+        let counts: Vec<usize> = images.iter().map(|(t, _)| t.dims()[0]).collect();
+        let found: Vec<usize> = blocks.iter().map(|b| b.2).collect();
+        if found != counts {
+            return Err(PipelineError::Tokenize(format!("в промпте блоки картинок на {found:?} токенов [IMG], признаков {counts:?}")));
+        }
+        // Номер строки признаков на каждой позиции [IMG].
+        let mut rows = vec![None; prompt_ids.len()];
+        let mut k = 0;
+        for (p, id) in prompt_ids.iter().enumerate() {
+            if *id == v.image_token_id {
+                rows[p] = Some(k);
+                k += 1;
+            }
+        }
+        // Картинки в уже прогнанной части должны совпасть — иначе ход с нуля
+        // (состояние GDP назад не откатывается).
+        let spans: Vec<(usize, usize, u64)> = blocks.iter().zip(images).map(|(b, (_, h))| (b.0, b.1, *h)).collect();
+        let cached = s.cache.ids.len();
+        if s.images.iter().filter(|im| im.0 < cached).any(|im| !spans.contains(im)) {
+            s.invalidate();
+        }
+        let mut feats = Vec::with_capacity(k * self.config.hidden);
+        for (t, _) in images {
+            let f = t.to_device(Device::Cpu).and_then(|t| t.to_dtype(synaptix_core::dtype::DType::F32)).and_then(|t| t.flatten_all()).and_then(|t| t.to_vec1::<f32>());
+            feats.extend(f.map_err(|e| PipelineError::Model(ModelError::Forward(e.to_string())))?);
+        }
+        let out = self.generate_inner(s, prompt_ids, Some((&feats, &rows)), cfg, sink)?;
+        s.images = spans;
+        Ok(out)
+    }
+
+    fn generate_inner(&self, s: &mut Mistral5Session, prompt_ids: &[u32], media: Option<(&[f32], &[Option<usize>])>, cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
         if s.parked {
             s.unpark_to(self.model.device)?;
         }
@@ -292,7 +411,7 @@ impl Mistral5Pipeline {
         let eos = eos_set(cfg);
         let mut sampler = TokenSampler::new(cfg, prompt_ids);
         let t0 = Instant::now();
-        let (logits, reuse) = self.prefill(s, prompt_ids, sink)?;
+        let (logits, reuse) = self.prefill_media(s, prompt_ids, media, sink)?;
         let prefill_ms = t0.elapsed().as_millis();
         let mut out = Vec::with_capacity(cfg.max_new_tokens);
         if cfg.max_new_tokens == 0 {
@@ -318,5 +437,35 @@ impl Mistral5Pipeline {
         let mut s = self.new_session(prompt_ids.len() + cfg.max_new_tokens + 1)?;
         let (out, st, _) = self.generate_cached_streaming(&mut s, prompt_ids, cfg, sink)?;
         Ok((out, st))
+    }
+}
+
+/// Блоки картинок в промпте: (начало, конец после `[IMG_END]`, число `[IMG]`).
+/// Блок начинается первым `[IMG]` после текста и кончается `[IMG_END]`.
+fn image_blocks(ids: &[u32], img: u32, end: u32) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut cur: Option<(usize, usize)> = None;
+    for (p, &id) in ids.iter().enumerate() {
+        if id == img {
+            let c = cur.get_or_insert((p, 0));
+            c.1 += 1;
+        } else if id == end {
+            if let Some((st, n)) = cur.take() {
+                out.push((st, p + 1, n));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_blocks;
+
+    #[test]
+    fn blocks_follow_img_end() {
+        // текст, картинка 2×2, текст, картинка 1×1
+        let ids = [5, 10, 10, 12, 10, 10, 13, 7, 10, 13, 8];
+        assert_eq!(image_blocks(&ids, 10, 13), vec![(1, 7, 4), (8, 10, 1)]);
     }
 }

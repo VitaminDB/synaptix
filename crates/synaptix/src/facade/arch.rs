@@ -225,7 +225,8 @@ mod tests {
 /// Принимает ли языковая модель картинки — без загрузки, по `config.json` и
 /// бандлу; правила те же, что у [`crate::facade::llm::Llm::supports_media`]:
 /// Gemma4 и Hy4-flash — `image_token_id` и `vision_config`; Qwen-гибрид и Qwen4Exp —
-/// `image_token_id` и башня в бандле; Muse Glimmer и Inkling-2 — `vision_config`.
+/// `image_token_id` и башня в бандле; Muse Glimmer и Inkling-2 — `vision_config`;
+/// Mistral 5 — `vision_encoder`.
 /// Для каталога службы: найти модель со зрением, не поднимая все подряд.
 pub fn config_supports_media(path: &Path) -> bool {
     let Some(bytes) = read_model_file(path, "config.json") else { return false };
@@ -239,6 +240,8 @@ pub fn config_supports_media(path: &Path) -> bool {
         Ok(LlmArch::Hybrid) => image_token && bundle_has_vision_hybrid(path),
         Ok(LlmArch::Qwen4Exp) => image_token && bundle_has_vision_qwen4(path),
         Ok(LlmArch::Ling32) => image_token && bundle_has_vision_ling32(path),
+        // Mistral 5: config.json — это params.json с башней в `vision_encoder`.
+        Ok(LlmArch::Mistral5) => v.get("vision_encoder").is_some_and(|x| x.is_object()),
         _ => false,
     }
 }

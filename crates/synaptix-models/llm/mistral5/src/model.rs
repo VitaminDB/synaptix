@@ -138,6 +138,13 @@ pub enum LayerState {
     Attn { k: Tensor, v: Tensor, ik: Option<Tensor> },
 }
 
+/// Признаки картинок для куска префилла: строки `[n, H]` F32 на хосте и пары
+/// (позиция в куске, строка признаков).
+pub struct Media<'a> {
+    pub feats: &'a [f32],
+    pub inject: &'a [(usize, usize)],
+}
+
 pub struct ModelCache {
     pub layers: Vec<LayerState>,
     pub ids: Vec<u32>,
@@ -388,7 +395,7 @@ impl Mistral5Model {
         n * 2 * self.config.head_dim * ACT.bytes_for_numel(1)
     }
 
-    fn embed_rows(&self, ids: &[u32]) -> R<Tensor> {
+    fn embed_rows(&self, ids: &[u32], media: Option<&Media>) -> R<Tensor> {
         let h = self.config.hidden;
         let mut v = vec![0f32; ids.len() * h];
         for (i, id) in ids.iter().enumerate() {
@@ -397,30 +404,42 @@ impl Mistral5Model {
                 *o = f32::from_bits((*b as u32) << 16);
             }
         }
+        if let Some(m) = media {
+            for &(pos, row) in m.inject {
+                let src = m.feats.get(row * h..(row + 1) * h).ok_or_else(|| fe(format!("признаков картинки меньше {}", row + 1)))?;
+                v[pos * h..(pos + 1) * h].copy_from_slice(src);
+            }
+        }
         Tensor::from_vec(v, vec![ids.len(), h], self.device).map_err(fe)
     }
 
     /// Прогнать новые токены, дописав состояние. Возвращает скрытое после
     /// финальной нормы `[rows, H]` BF16 (`rows = None` — все строки).
     pub fn forward(&self, ids: &[u32], cache: &mut ModelCache, rows: Option<usize>) -> R<Tensor> {
+        self.forward_media(ids, cache, rows, None)
+    }
+
+    /// [`Self::forward`] с признаками картинок вместо эмбеддингов на позициях
+    /// `[IMG]` этого куска.
+    pub fn forward_media(&self, ids: &[u32], cache: &mut ModelCache, rows: Option<usize>, media: Option<&Media>) -> R<Tensor> {
         let p0 = cache.ids.len();
         let t = ids.len();
         if p0 + t > cache.max_seq {
             return Err(fe(format!("контекст {} > ёмкости {}", p0 + t, cache.max_seq)));
         }
-        let out = self.forward_inner(ids, p0, cache, rows)?;
+        let out = self.forward_inner(ids, p0, cache, rows, media)?;
         cache.ids.extend_from_slice(ids);
         Ok(out)
     }
 
-    fn forward_inner(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, rows: Option<usize>) -> R<Tensor> {
+    fn forward_inner(&self, ids: &[u32], p0: usize, cache: &mut ModelCache, rows: Option<usize>, media: Option<&Media>) -> R<Tensor> {
         let c = &self.config;
         let t = ids.len();
         let dev = self.device;
         let eps = c.norm_eps;
         let pos: Vec<i32> = (p0..p0 + t).map(|p| p as i32).collect();
         let pos = Tensor::from_vec(pos, vec![t], dev).map_err(fe)?;
-        let x = kern::wide_init(&self.embed_rows(ids)?, c.streams)?;
+        let x = kern::wide_init(&self.embed_rows(ids, media)?, c.streams)?;
         for (bi, (blk, st)) in self.blocks.iter().zip(cache.layers.iter_mut()).enumerate() {
             let h = kern::wide_read(&x, &blk.attn_port.read, Some(&blk.in_norm), eps, ACT)?;
             let shortcut = match &blk.ffn {
