@@ -191,7 +191,14 @@ impl MagicPrompt {
             let resp = self.generate(&self.prompts.edit, references, &user, seed)?;
             Expansion { caption: caption::instruction_caption(&resp).map_err(IdeogramError::Config)?, brief: None }
         };
-        eprintln!("[ideogram] промпт развёрнут за {:.1} с", t0.elapsed().as_secs_f64());
+        // В журнал — что ушло в DiT: по нему видно, откуда на картинке лишняя
+        // или искажённая надпись (улучшатель иногда добавляет свои элементы).
+        eprintln!("[ideogram] промпт развёрнут за {:.1} с (зерно {seed}, референсов {})", t0.elapsed().as_secs_f64(), references.len());
+        eprintln!("[ideogram] исходный промпт: {prompt}");
+        if let Some(b) = &out.brief {
+            eprintln!("[ideogram] бриф: {}", b.replace('\n', " ⏎ "));
+        }
+        eprintln!("[ideogram] описание: {}", out.caption);
         Ok(out)
     }
 }

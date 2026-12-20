@@ -241,13 +241,8 @@ fn run_ideogram(args: ImagineArgs) -> R<()> {
             }
             let aspect = (args.width.filter(|&v| v > 0).unwrap_or(1024), args.height.filter(|&v| v > 0).unwrap_or(1024));
             match m.expand_prompt(&args.prompt, aspect, &sources, args.seed)? {
-                Some(x) => {
-                    if let Some(b) = &x.brief {
-                        eprintln!("synaptix imagine [Ideogram 4.6]: бриф:\n{b}");
-                    }
-                    eprintln!("synaptix imagine [Ideogram 4.6]: описание: {}", x.caption);
-                    x.caption
-                }
+                // бриф и описание печатает сам улучшатель (`[ideogram] …`)
+                Some(x) => x.caption,
                 None => args.prompt.clone(),
             }
         }
