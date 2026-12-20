@@ -16,6 +16,7 @@
 pub mod caption;
 pub mod config;
 pub mod latent_norm;
+pub mod magic;
 pub mod model;
 pub mod schedule;
 pub mod snapback;

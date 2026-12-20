@@ -37,6 +37,11 @@ pub struct ImageModel {
     resolution: usize,
     /// Трансформер квантован (запросом или в самом файле) — внимание в FP8.
     fp8_attention: bool,
+    /// Ideogram: улучшатель промпта (если его бандл рядом), размер выхода —
+    /// для соотношения сторон в брифе, зерно сэмплинга улучшателя.
+    magic_prompt: bool,
+    aspect: Option<(usize, usize)>,
+    magic_seed: u64,
     inner: Inner,
 }
 
@@ -233,7 +238,17 @@ pub fn open(path: &Path, device: Device, quant: Option<&str>) -> R<ImageModel> {
         Family::Ideogram => Inner::Ideogram(synaptix_image_ideogram::IdeogramModel::open(path, device, DType::BF16, quant).map_err(err)?),
     };
     let fp8_attention = quant.is_quantized() || crate::video::stored_format(path).is_some_and(|q| q.is_quantized());
-    Ok(ImageModel { family, path: path.to_path_buf(), quant, resolution: synaptix_image_qwen21::model::DEFAULT_RESOLUTION, fp8_attention, inner })
+    Ok(ImageModel {
+        family,
+        path: path.to_path_buf(),
+        quant,
+        resolution: synaptix_image_qwen21::model::DEFAULT_RESOLUTION,
+        fp8_attention,
+        magic_prompt: true,
+        aspect: None,
+        magic_seed: 0,
+        inner,
+    })
 }
 
 fn size_or(w: usize, h: usize, fallback: (usize, usize), snap: impl Fn(usize) -> usize) -> (usize, usize) {
@@ -251,6 +266,21 @@ impl ImageModel {
         if px > 0 {
             self.resolution = px;
         }
+        self
+    }
+
+    /// Ideogram: улучшатель промпта (по умолчанию включён, если его бандл
+    /// лежит рядом с моделью).
+    pub fn with_magic_prompt(mut self, on: bool) -> Self {
+        self.magic_prompt = on;
+        self
+    }
+
+    /// Ideogram: размер будущей картинки (соотношение сторон в брифе
+    /// улучшателя) и зерно его сэмплинга.
+    pub fn with_magic_hints(mut self, size: Option<(usize, usize)>, seed: u64) -> Self {
+        self.aspect = size.filter(|&(w, h)| w > 0 && h > 0);
+        self.magic_seed = seed;
         self
     }
 
@@ -313,7 +343,20 @@ impl ImageModel {
             Inner::Qwen21(m) => CondInner::Qwen21(m.encode_prompt(prompt, negative, pics.rgba()?, self.resolution).map_err(err)?),
             // Шаблон промпта зависит от того, будут ли референсы (картинки
             // энкодер не видит).
-            Inner::Ideogram(m) => CondInner::Ideogram(m.encode_prompt(prompt, !pics.is_empty()).map_err(err)?),
+            Inner::Ideogram(m) => {
+                let refs = pics.rgb()?;
+                let caption = if self.magic_prompt {
+                    let aspect = self.aspect.or_else(|| refs.first().map(image_size)).unwrap_or((1024, 1024));
+                    m.expand_prompt(prompt, aspect, refs, self.magic_seed).map_err(err)?.map(|x| x.caption)
+                } else {
+                    None
+                };
+                let text = caption.as_deref().unwrap_or(prompt);
+                let c = m.encode_prompt(text, !refs.is_empty()).map_err(err)?;
+                let pics = if matches!(self.family, Family::QwenImage | Family::QwenImage21) { pics } else { Pics::Rgb(Vec::new()) };
+                // Перекодировать в сэмплере (другой режим) — уже по описанию.
+                return Ok(Cond { prompt: text.to_string(), pics, inner: CondInner::Ideogram(c) });
+            }
         };
         let pics = if matches!(self.family, Family::QwenImage | Family::QwenImage21) { pics } else { Pics::Rgb(Vec::new()) };
         Ok(Cond { prompt: prompt.to_string(), pics, inner })

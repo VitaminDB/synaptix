@@ -255,7 +255,8 @@ impl HybridConfig {
         // Обычный Qwen3 (языковая часть MOSS-Audio): нормы без «+1», без
         // гейта выхода внимания, RoPE на всю голову, `rope_theta` в корне.
         let tc_type = tc.get("model_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let plain = tc_type == "qwen3" || tc_type == "qwen2" || tc_type == "qwen3_omni_moe_text";
+        // Qwen3-VL (плотная): языковая часть — тот же обычный Qwen3 с MRoPE.
+        let plain = tc_type == "qwen3" || tc_type == "qwen2" || tc_type == "qwen3_omni_moe_text" || tc_type == "qwen3_vl_text";
         // Qwen2/2.5 (языковая часть Audio Flamingo Next): ещё и без qk-норм,
         // со смещениями q/k/v, `head_dim` = hidden / heads.
         let qwen2 = tc_type == "qwen2";
@@ -276,7 +277,16 @@ impl HybridConfig {
                 o.entry("attn_output_gate").or_insert(false.into());
                 if !o.contains_key("rope_parameters") {
                     let theta = o.get("rope_theta").cloned().unwrap_or(1_000_000.0.into());
-                    o.insert("rope_parameters".into(), serde_json::json!({ "rope_theta": theta }));
+                    let mut rp = serde_json::json!({ "rope_theta": theta });
+                    // Старый формат Qwen3-VL: MRoPE — в `rope_scaling`.
+                    if let Some(rs) = o.get("rope_scaling").and_then(|v| v.as_object()) {
+                        for k in ["mrope_section", "mrope_interleaved"] {
+                            if let Some(v) = rs.get(k) {
+                                rp[k] = v.clone();
+                            }
+                        }
+                    }
+                    o.insert("rope_parameters".into(), rp);
                 }
             }
         }
@@ -594,6 +604,32 @@ mod tests {
             "vocab_size": 248320
         }
     }"#;
+
+    #[test]
+    fn parses_qwen3_vl_dense() {
+        // Qwen3-VL-8B: обычный Qwen3 с MRoPE (24, 20, 20) чередованием.
+        let j = br#"{"model_type":"qwen3_vl","image_token_id":151655,"video_token_id":151656,
+            "text_config":{"model_type":"qwen3_vl_text","hidden_size":4096,"intermediate_size":12288,
+            "num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+            "rms_norm_eps":1e-6,"vocab_size":151936,
+            "rope_parameters":{"mrope_interleaved":true,"mrope_section":[24,20,20],"rope_theta":5000000,"rope_type":"default"}}}"#;
+        let c = HybridConfig::from_hf_bytes(j).unwrap();
+        assert!(c.plain_norm && c.qk_norm && !c.attn_output_gate);
+        assert_eq!(c.partial_rotary_factor, 1.0);
+        assert_eq!(c.image_token_id, Some(151655));
+        let m = c.mrope.as_ref().expect("mrope");
+        assert_eq!((m.section.clone(), m.interleaved), (vec![24, 20, 20], true));
+        // Старый формат: MRoPE в `rope_scaling`, theta в корне `text_config`.
+        let old = br#"{"model_type":"qwen3_vl","image_token_id":151655,
+            "text_config":{"model_type":"qwen3_vl_text","hidden_size":4096,"intermediate_size":12288,
+            "num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+            "vocab_size":151936,"rope_theta":5000000,
+            "rope_scaling":{"mrope_interleaved":true,"mrope_section":[24,20,20],"rope_type":"default"}}}"#;
+        let c = HybridConfig::from_hf_bytes(old).unwrap();
+        let m = c.mrope.as_ref().expect("mrope из rope_scaling");
+        assert_eq!((m.section.clone(), m.interleaved), (vec![24, 20, 20], true));
+        assert_eq!(c.rope_theta, 5_000_000.0);
+    }
 
     #[test]
     fn parses_text_config() {

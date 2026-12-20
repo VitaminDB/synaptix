@@ -124,6 +124,53 @@ impl PartialEq for WeightDeltas {
 
 impl Eq for WeightDeltas {}
 
+impl WeightDeltas {
+    /// Адаптер PEFT (`adapter_config.json` + `adapter_model.safetensors`):
+    /// добавки `α/r · B·A` по именам матриц модели (`base_model.model.` снят,
+    /// `….weight`). `format` — формат изменённых матриц (см. поле).
+    pub fn from_peft_dir(dir: &Path, format: Option<DType>) -> Result<Self> {
+        let e = |m: String| IoError::Bundle(m);
+        let cfg: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("adapter_config.json")).map_err(|x| e(format!("adapter_config.json: {x}")))?,
+        )
+        .map_err(|x| e(format!("adapter_config.json: {x}")))?;
+        for k in ["use_dora", "use_rslora", "fan_in_fan_out"] {
+            if cfg.get(k).and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err(e(format!("adapter_config.json: {k} не поддерживается")));
+            }
+        }
+        let r = cfg.get("r").and_then(|v| v.as_u64()).ok_or_else(|| e("adapter_config.json: нет r".into()))? as usize;
+        let alpha = cfg.get("lora_alpha").and_then(|v| v.as_f64()).unwrap_or(r as f64) as f32;
+        let scale = alpha / r as f32;
+        let bytes = std::fs::read(dir.join("adapter_model.safetensors")).map_err(|x| e(format!("adapter_model.safetensors: {x}")))?;
+        let st = safetensors::SafeTensors::deserialize(&bytes).map_err(|x| e(x.to_string()))?;
+        let read = |name: &str| -> Result<(Vec<usize>, Vec<f32>)> {
+            let v = st.tensor(name).map_err(|x| e(format!("{name}: {x}")))?;
+            let data: Vec<f32> = match v.dtype() {
+                safetensors::Dtype::F32 => v.data().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                safetensors::Dtype::BF16 => v.data().chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+                safetensors::Dtype::F16 => v.data().chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+                d => return Err(e(format!("{name}: тип {d:?}"))),
+            };
+            Ok((v.shape().to_vec(), data))
+        };
+        let mut map = HashMap::new();
+        for name in st.names() {
+            let Some(module) = name.strip_prefix("base_model.model.").and_then(|n| n.strip_suffix(".lora_A.weight")) else { continue };
+            let (ash, a) = read(name)?;
+            let (bsh, b) = read(&format!("base_model.model.{module}.lora_B.weight"))?;
+            if ash.len() != 2 || bsh.len() != 2 || ash[0] != bsh[1] {
+                return Err(e(format!("{module}: формы A {ash:?} и B {bsh:?} не согласованы")));
+            }
+            map.insert(format!("{module}.weight"), WeightDelta { a, b, r: ash[0], scale });
+        }
+        if map.is_empty() {
+            return Err(e(format!("{}: в адаптере нет матриц LoRA", dir.display())));
+        }
+        Ok(Self { map: Arc::new(map), format })
+    }
+}
+
 impl TranscodeSpec {
     /// Один формат на attn/mlp/экспертов/голову, эмбеддинг как есть.
     pub fn uniform(dt: DType) -> Self {
@@ -473,15 +520,26 @@ fn plan_items(loader: &SynBundleLoader, spec: &TranscodeSpec) -> Vec<Item> {
 /// Матрица среза в плотном виде на `device` (F16; с добавкой LoRA — F32).
 fn dense_slice(loader: Option<&SynBundleLoader>, item: &Item, slice: usize, device: Device) -> Result<Tensor> {
     let (slices, n, k) = item.dims;
-    if let Some(r) = origin_slice(item.origin.as_ref(), item, slice) {
-        let v = r?;
-        return Tensor::from_vec(v, vec![n, k], Device::Cpu)
-            .and_then(|t| t.to_device(device))
-            .and_then(|t| t.to_dtype(DType::F16))
-            .map_err(|e| IoError::Bundle(format!("{}: срез {slice} из оригинала: {e}", item.name)));
-    }
+    let from_origin = match origin_slice(item.origin.as_ref(), item, slice) {
+        Some(r) => {
+            let v = r?;
+            let dt = if item.delta.is_some() { DType::F32 } else { DType::F16 };
+            let t = Tensor::from_vec(v, vec![n, k], Device::Cpu)
+                .and_then(|t| t.to_device(device))
+                .and_then(|t| t.to_dtype(dt))
+                .map_err(|e| IoError::Bundle(format!("{}: срез {slice} из оригинала: {e}", item.name)))?;
+            if item.delta.is_none() {
+                return Ok(t);
+            }
+            Some(t)
+        }
+        None => None,
+    };
+    let dense: Tensor = match (from_origin, item.current) {
+        (Some(t), _) => t,
+        (None, current) => {
     let loader = loader.ok_or_else(|| IoError::Bundle(format!("{}: среза {slice} нет в оригинале", item.name)))?;
-    let dense: Tensor = match item.current {
+    match current {
         Some(_) => {
             let qw = loader
                 .load_quant_expert(&item.name, slice, device)
@@ -507,6 +565,8 @@ fn dense_slice(loader: Option<&SynBundleLoader>, item: &Item, slice: usize, devi
                 .and_then(|t| t.contiguous())
                 .and_then(|t| t.reshape((n, k)))
                 .map_err(|e| IoError::Bundle(format!("{}: срез {slice} на карту: {e}", item.name)))?
+        }
+    }
         }
     };
     let Some(d) = &item.delta else { return Ok(dense) };
@@ -1495,6 +1555,24 @@ fn hf_items(hf: &Arc<super::hf_origin::HfOrigin>, tensors: &[super::hf_origin::H
                 [e, n, k] => (*e, *n, *k),
                 _ => return None,
             };
+            let delta = spec.deltas.as_ref().and_then(|d| d.map.get(&t.name).map(|w| (w.clone(), d.format)));
+            if let Some((dw, fmt)) = delta {
+                // Матрица с добавкой LoRA: в формат добавок или в общий; если
+                // квант к форме не подходит — плотно в исходном типе.
+                if dims.0 == 1 {
+                    let target = fmt.or_else(|| spec.target_for(&t.name, dims.0)).unwrap_or(DType::BF16);
+                    let target = if is_dense(target) || target_ok(target, dims.1, dims.2) {
+                        target
+                    } else {
+                        match t.dtype.as_str() {
+                            "F32" => DType::F32,
+                            "F16" => DType::F16,
+                            _ => DType::BF16,
+                        }
+                    };
+                    return Some(Item { name: t.name.clone(), dims, shape: t.shape.clone(), current: None, target, delta: Some(dw), origin: Some(Origin(hf.clone())) });
+                }
+            }
             let target = spec.target_for(&t.name, dims.0)?;
             if is_dense(target) || !target_ok(target, dims.1, dims.2) {
                 return None;
@@ -1522,6 +1600,8 @@ struct HfStream {
 enum HfKind {
     Pass(usize),
     Quant(usize, bool),
+    /// Плотная матрица с добавкой LoRA (квант к форме не подошёл).
+    DenseDelta(usize),
 }
 
 impl HfStream {
@@ -1533,6 +1613,12 @@ impl HfStream {
         let mut items = Vec::new();
         for (ti, (t, it)) in tensors.iter().zip(decided).enumerate() {
             match it {
+                Some(it) if is_dense(it.target) => {
+                    let st = st_dtype_of(it.target).ok_or_else(|| IoError::Bundle(format!("{}: тип {:?}", it.name, it.target)))?;
+                    plan.push(StreamTensor { name: it.name.clone(), dtype: st, shape: it.shape.clone() });
+                    kinds.push(HfKind::DenseDelta(items.len()));
+                    items.push(it);
+                }
                 Some(it) => {
                     let entry = entry_for(&it);
                     let kind = entry.kind().unwrap();
@@ -1567,6 +1653,15 @@ impl TensorStream for HfStream {
         let err = |e: IoError| synaptix_bundle::Error::Safetensors(e.to_string());
         match self.kinds[index] {
             HfKind::Pass(ti) => self.hf.write_pass(&self.tensors[ti], w).map_err(err),
+            HfKind::DenseDelta(ii) => {
+                let item = &self.items[ii];
+                if let Some(p) = &self.progress {
+                    p(self.done, self.items.len(), &item.name);
+                }
+                let bytes = dense_bytes(None, item, self.device).map_err(err)?;
+                self.done += 1;
+                w.write_all(&bytes).map_err(synaptix_bundle::Error::Io)
+            }
             HfKind::Quant(ii, true) => {
                 let item = &self.items[ii];
                 let (i, bytes) = self.pending_scales.take().ok_or_else(|| synaptix_bundle::Error::Safetensors(format!("{}: масштабы не посчитаны", item.name)))?;

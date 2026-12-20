@@ -16,6 +16,8 @@ synaptix-nn          = { workspace = true }
 synaptix-tokenizer   = { workspace = true }
 synaptix-diffusion   = { workspace = true }
 synaptix-image-flux2 = { workspace = true }
+synaptix-llm-common  = { workspace = true }
+synaptix-llm-qwen3-next-hybrid = { workspace = true }
 synaptix-io          = { workspace = true, features = ["image"] }
 thiserror            = { workspace = true }
 serde_json           = { workspace = true }

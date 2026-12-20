@@ -652,6 +652,33 @@ impl HybridPipeline {
         Ok((feats, grid_hw))
     }
 
+    /// Как [`Self::encode_image_with_grid`], плюс deepstack-отводы башни
+    /// (`[токены, hidden]` на слот) — у Qwen3-VL они прибавляются к первым
+    /// блокам LLM на местах заполнителей; у башни без deepstack — пусто.
+    pub fn encode_image_deepstack(
+        &self,
+        path: impl AsRef<Path>,
+        max_tokens: Option<usize>,
+    ) -> Result<(synaptix_core::tensor::Tensor, (usize, usize), Vec<synaptix_core::tensor::Tensor>), PipelineError> {
+        use synaptix_core::grad::no_grad;
+        let limits = self.image_limits(max_tokens)?;
+        let tower = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| PipelineError::Model("vision-башня не загружена".into()))?;
+        if tower.deepstack_len() == 0 {
+            let (f, g) = self.encode_image_with_grid(path, limits)?;
+            return Ok((f, g, Vec::new()));
+        }
+        let prepared = synaptix_vlm_qwen3::prepare_image(path, &tower.config, limits, self.model.device)
+            .map_err(|e| PipelineError::Load(format!("image: {e}")))?;
+        let m = tower.config.spatial_merge_size.max(1);
+        let grid_hw = (prepared.grid.h / m, prepared.grid.w / m);
+        let (feats, ds) = no_grad(|| tower.forward_deepstack(&prepared.patches, prepared.grid))
+            .map_err(|e| PipelineError::Forward(format!("vision forward: {e}")))?;
+        Ok((feats, grid_hw, ds))
+    }
+
     /// Как [`Self::encode_image_limited`], плюс merged-сетка картинки.
     pub fn encode_image_limited_with_grid(
         &self,

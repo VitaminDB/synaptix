@@ -2716,8 +2716,8 @@ impl Llm {
             // текст остаётся на полной скорости, а не уходит в RAM ради зрения.
             LlmPipeline::Hybrid(h) => {
                 let mut cap = max_tokens;
-                loop {
-                    match h.encode_image_limited_with_grid(path, cap) {
+                let (embeds, grid_hw, deepstack) = loop {
+                    match h.encode_image_deepstack(path, cap) {
                         Ok(v) => break v,
                         Err(e) if is_oom(&e.to_string()) => {
                             let used = h
@@ -2736,7 +2736,12 @@ impl Llm {
                         }
                         Err(e) => return Err(LlmError(format!("image encode: {e}"))),
                     }
-                }
+                };
+                // Qwen3-VL: deepstack-отводы башни идут к первым блокам LLM.
+                let tokens = embeds.dims()[0];
+                let mut prompt_block = guard.image_block(tokens);
+                prompt_block.push_str(h.media_separator());
+                return Ok(MediaEmbedding { kind: MediaKind::Image, embeds, tokens, prompt_block, grid_hw, blocks: 1, layout: None, audio: None, deepstack });
             }
             LlmPipeline::Qwen4Exp(q) => {
                 let limits = q
@@ -4409,7 +4414,19 @@ fn hybrid_media_inputs(
             .filter(|m| m.kind == kind)
             .filter_map(|m| m.layout.clone())
             .collect();
-        inputs.push(MediaInput { pad, embeds, grids, layouts, deepstack: Vec::new() });
+        // Deepstack картинок Qwen3-VL — у всех картинок сразу, по слотам.
+        let mut deepstack = Vec::new();
+        let ds: Vec<&MediaEmbedding> = media.iter().copied().filter(|m| m.kind == kind && !m.deepstack.is_empty()).collect();
+        if kind == MediaKind::Image && !ds.is_empty() {
+            if ds.len() != media.iter().filter(|m| m.kind == kind).count() {
+                return Err(LlmError("deepstack есть не у всех картинок".into()));
+            }
+            for i in 0..ds[0].deepstack.len() {
+                let parts: Vec<&Tensor> = ds.iter().map(|m| &m.deepstack[i]).collect();
+                deepstack.push(Tensor::cat(&parts, 0).map_err(|e| LlmError(e.to_string()))?);
+            }
+        }
+        inputs.push(MediaInput { pad, embeds, grids, layouts, deepstack });
     }
     // Звук — отдельные вложения и дорожки видео, в порядке появления в
     // промпте; позиции у аудиотокенов текстовые (без сетки, см. M-RoPE).

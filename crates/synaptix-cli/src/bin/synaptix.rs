@@ -483,6 +483,10 @@ enum Commands {
         /// Показать план (что во что) и выйти, ничего не записывая.
         #[arg(long, default_value_t = false)]
         plan: bool,
+        /// Вмёрзить адаптер LoRA (каталог PEFT: adapter_config.json +
+        /// adapter_model.safetensors) в матрицы до кванта.
+        #[arg(long)]
+        lora: Option<PathBuf>,
     },
     /// Калибровка для квантования: прогнать модель по записям или тексту и сохранить статистику входов слоёв
     /// (E[x²]; у языковых моделей с MoE — по каждому эксперту, плюс матрицы связей входов под `quantize --gptq`).
@@ -1096,6 +1100,8 @@ enum Commands {
         t5_len: Option<usize>,
         #[arg(long, default_value_t = false, help = "Qwen-Image 2.1: не кэшировать K/V текста и референсов")]
         no_kv_cache: bool,
+        #[arg(long, default_value = "auto", help = "Ideogram 4.6: улучшатель промпта (простой текст → JSON-описание): auto — если рядом его бандл | on | off")]
+        magic_prompt: String,
     },
     /// Карта глубины Depth Anything V2: картинка → PNG (ближе — светлее).
     Depth {
@@ -1596,8 +1602,8 @@ fn main() -> ExitCode {
             warmup, weight_decay, max_grad_norm, eval_fraction, eval_every, save_every, max_samples, thinking, resume, eval_only, seed,
         }),
         Commands::MergeLora { model, adapter, output, format } => train::merge(&model, &adapter, &output, &format),
-        Commands::Quantize { input, output, format, attn, lm_head, embed, keep_quant, device, calib, gptq, origin, include, vision, rule, policy, component, plan } => {
-            quantize::run(quantize::QuantizeArgs { input, output, format, attn, lm_head, embed, keep_quant, device, calib, gptq, origin, include, vision, rule, policy, component, plan })
+        Commands::Quantize { input, output, format, attn, lm_head, embed, keep_quant, device, calib, gptq, origin, include, vision, rule, policy, component, plan, lora } => {
+            quantize::run(quantize::QuantizeArgs { input, output, format, attn, lm_head, embed, keep_quant, device, calib, gptq, origin, include, vision, rule, policy, component, plan, lora })
         }
         Commands::Warmup { model, device } => synaptix_cli::commands::calibrate::warmup(&model, &device),
         Commands::Calibrate { model, audio, output, device, limit } => {
@@ -1738,7 +1744,7 @@ fn main() -> ExitCode {
         Commands::Imagine {
             model, prompt, output, negative, steps, cfg, height, width, seed, device, compute_dtype,
             quant, storage_dtype, image, resolution, init_image, strength, fit, memory, t5_len,
-            no_kv_cache,
+            no_kv_cache, magic_prompt,
         } => imagine::run(imagine::ImagineArgs {
             model,
             prompt,
@@ -1761,6 +1767,7 @@ fn main() -> ExitCode {
             memory,
             t5_len,
             no_kv_cache,
+            magic_prompt,
         }),
         Commands::Depth { model, image, output, device } => imagine::run_depth(&model, &image, &output, &device),
         Commands::Svg { model, image, output, max_tokens, temperature, top_p, seed, device } => {

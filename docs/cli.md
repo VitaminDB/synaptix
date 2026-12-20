@@ -10,7 +10,7 @@
 | `synaptix inspect <file>` | Содержимое `.syn` / `.gguf` / `.safetensors` (`-v` подробно, `-f <filter>` фильтр по имени тензора) |
 | `synaptix convert <in> <out>` | Конвертация HF / GGUF в `.syn`-бандл (`--arch`, `--dtype`, `--mmproj`, `--tokenizer`, `--sha256`, `--blake3`). Каталог оригинала Mistral 5 (`params.json` + `consolidated-*` + `tekken.json`) пакуется без переквантования: эксперты MXFP4 → `ggml:mxfp4`, веса с `qscale_weight` → MXFP8 по заводской шкале (как vLLM), `tekken.json` → `tokenizer.json` |
 | `synaptix calibrate <model> <data> -o <out>` | Сбор статистики входов слоёв `E[x²]` (WAV-каталог или текст) для квантования / GPTQ |
-| `synaptix quantize <in> <out>` | Квантование `.syn` (`--format nvfp4\|mxfp8\|q8row\|…`, `--calib`, `--gptq`, `--include`, `--plan`) |
+| `synaptix quantize <in> <out>` | Квантование `.syn` (`--format nvfp4\|mxfp8\|q8row\|…`, `--calib`, `--gptq`, `--include`, `--plan`, `--lora <каталог PEFT>` — вмёрзить адаптер до кванта, и из бандла, и из каталога HF) |
 | `synaptix abliterate <model>` | Вычисление направлений отказа (`ablit.bin`) и запись внутрь `.syn`-бандла |
 | `synaptix warmup <model>` | Предсборка графов NPU по всем корзинам длины в локальный кэш |
 | `synaptix package-model <recipes…>` | Упаковка `.syn` / `.mfa` в пакеты `pacman` (`.pkg.tar.zst`) для `x86_64` / `aarch64` / NPU (см. [backends/model_packaging.md](backends/model_packaging.md)) |

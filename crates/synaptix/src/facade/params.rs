@@ -290,6 +290,13 @@ pub fn param_schema(task: Task, arch: &str, id: &str, path: Option<&Path>) -> Ve
                         steps(None, "Авто — 12 (без CFG)"),
                         spec("width", "Ширина", auto, int(0, 8192, 16), i(0)),
                         spec("height", "Высота", auto, int(0, 8192, 16), i(0)),
+                        spec(
+                            "magic_prompt",
+                            "Улучшатель промпта",
+                            "Простой текст переписывается в подробное JSON-описание (Qwen3-VL с LoRA Ideogram; у правки он смотрит на картинки) — как у оригинала по умолчанию; +4–16 с",
+                            ParamKind::Bool,
+                            Some(ParamValue::Bool(true)),
+                        ),
                         seed(),
                     ]
                 }

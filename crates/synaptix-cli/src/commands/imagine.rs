@@ -28,6 +28,8 @@ pub struct ImagineArgs {
     pub memory: String,
     pub t5_len: Option<usize>,
     pub no_kv_cache: bool,
+    /// Ideogram 4.6: улучшатель промпта — auto | on | off.
+    pub magic_prompt: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +230,29 @@ fn run_ideogram(args: ImagineArgs) -> R<()> {
         references.push(resize_bicubic(img, rw, rh)?);
     }
     let edit = !references.is_empty();
-    let cond = m.encode_prompt(&args.prompt, edit)?;
+    // Улучшатель промпта: простой текст → JSON-описание (как у эталона по
+    // умолчанию); референсы он видит в исходном виде.
+    let prompt = match args.magic_prompt.as_str() {
+        "off" => args.prompt.clone(),
+        mode @ ("auto" | "on") => {
+            if mode == "on" && !m.has_magic_prompt() {
+                return Err("--magic-prompt on: рядом с моделью нет бандла улучшателя (<имя>-magic-prompt.syn)".into());
+            }
+            let aspect = (args.width.filter(|&v| v > 0).unwrap_or(1024), args.height.filter(|&v| v > 0).unwrap_or(1024));
+            match m.expand_prompt(&args.prompt, aspect, &sources, args.seed)? {
+                Some(x) => {
+                    if let Some(b) = &x.brief {
+                        eprintln!("synaptix imagine [Ideogram 4.6]: бриф:\n{b}");
+                    }
+                    eprintln!("synaptix imagine [Ideogram 4.6]: описание: {}", x.caption);
+                    x.caption
+                }
+                None => args.prompt.clone(),
+            }
+        }
+        other => return Err(format!("--magic-prompt: auto | on | off, а не `{other}`").into()),
+    };
+    let cond = m.encode_prompt(&prompt, edit)?;
     let refs = if edit { Some(m.encode_references(&references)?) } else { None };
     let (width, height) = target_size(&args, IdeogramModel::default_size(refs.as_ref()), snap_side);
     let steps = pick_steps(args.steps, DEFAULT_STEPS);

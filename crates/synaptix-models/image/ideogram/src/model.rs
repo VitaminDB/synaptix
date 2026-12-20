@@ -310,6 +310,40 @@ impl IdeogramModel {
         Ok(r)
     }
 
+    /// Улучшатель промпта («magic prompt»): развернуть простой промпт в
+    /// JSON-описание. `None` — улучшатель не нужен (промпт уже JSON) или его
+    /// бандла нет рядом (см. [`crate::magic::MagicPrompt::locate`]).
+    /// `references` — исходные картинки правки `[3, H, W]` в [0, 1].
+    pub fn expand_prompt(
+        &self,
+        prompt: &str,
+        aspect: (usize, usize),
+        references: &[Tensor],
+        seed: u64,
+    ) -> Result<Option<crate::magic::Expansion>> {
+        use crate::magic::{MagicPrompt, SystemPrompts, SYSTEM_PROMPTS};
+        if prompt.trim_start().starts_with('{') {
+            return Ok(None);
+        }
+        let Some(path) = MagicPrompt::locate(self.source.path()) else {
+            return Ok(None);
+        };
+        let prompts = SystemPrompts::from_json(&self.source.read(SYSTEM_PROMPTS).map_err(|e| IdeogramError::Load(e.to_string()))?)?;
+        memory::release_pools(self.device);
+        let out = {
+            let mp = MagicPrompt::open(&path, prompts, self.device)?;
+            let ar = crate::caption::lowest_terms_aspect(aspect.0.max(1), aspect.1.max(1));
+            mp.expand(prompt, &ar, references, seed)?
+        };
+        memory::release_pools(self.device);
+        Ok(Some(out))
+    }
+
+    /// Есть ли рядом бандл улучшателя промпта.
+    pub fn has_magic_prompt(&self) -> bool {
+        crate::magic::MagicPrompt::locate(self.source.path()).is_some()
+    }
+
     /// Загрузить DiT под проход в `tokens` токенов (см. [`Self::tokens_for`]).
     pub fn load_transformer(&self, tokens: usize) -> Result<IdeogramTransformer> {
         memory::release_pools(self.device);

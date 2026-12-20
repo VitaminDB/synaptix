@@ -35,6 +35,8 @@ pub struct QuantizeArgs {
     pub policy: Option<String>,
     pub component: Vec<String>,
     pub plan: bool,
+    /// Адаптер PEFT (каталог): `α/r · B·A` вмёрживается в матрицы до кванта.
+    pub lora: Option<PathBuf>,
 }
 
 /// Поле `config.json` бандла (в т. ч. внутри `text_config`).
@@ -168,7 +170,15 @@ pub fn run(args: QuantizeArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(d) => Some(synaptix_io::weights::transcode::Origin(synaptix_io::weights::hf_origin::HfOrigin::open(d)?)),
         None => None,
     };
-    let spec = TranscodeSpec { attn, mlp: Some(main), experts, lm_head, embed, requant: !args.keep_quant, quantize_dense: true, include: args.include.clone(), vision, rules, components: args.component.clone(), deltas: None, origin };
+    let deltas = match &args.lora {
+        Some(dir) => {
+            let d = synaptix_io::weights::transcode::WeightDeltas::from_peft_dir(dir, None)?;
+            println!("  LoRA:       {} ({} матриц)", dir.display(), d.map.len());
+            Some(d)
+        }
+        None => None,
+    };
+    let spec = TranscodeSpec { attn, mlp: Some(main), experts, lm_head, embed, requant: !args.keep_quant, quantize_dense: true, include: args.include.clone(), vision, rules, components: args.component.clone(), deltas, origin };
     if args.plan {
         let items = match &hf_plan {
             Some(p) => synaptix_io::weights::transcode::plan_hf(p, &spec)?,

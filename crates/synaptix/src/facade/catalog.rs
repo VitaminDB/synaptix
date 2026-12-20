@@ -197,6 +197,9 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
         })
         .collect();
     let h3_encoder = find(&|f| f.arch == "qwen3_vl" && name(f).contains("minimax"));
+    // Улучшатель промпта Ideogram (Qwen3-VL с LoRA) — часть модели картинок,
+    // не отдельный чат.
+    let ideogram_mp = find(&|f| f.arch == "qwen3_vl" && name(f).contains("ideogram") && name(f).contains("magic-prompt"));
     let ace_vae = find(&|f| f.arch == "ace-step-vae");
     let ace_lm_big = find(&|f| name(f).starts_with("acestep_5hz_lm") && name(f).contains("4b"));
     let ace_lm_small = find(&|f| name(f).starts_with("acestep_5hz_lm") && !name(f).contains("4b"));
@@ -210,6 +213,7 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
             || Some(&f.path) == ltx_distill_lora.as_ref()
             || ltx_ic.iter().any(|(_, p)| *p == f.path)
             || Some(&f.path) == h3_encoder.as_ref()
+            || Some(&f.path) == ideogram_mp.as_ref()
             || Some(&f.path) == ace_vae.as_ref()
             || Some(&f.path) == ace_lm_big.as_ref()
             || Some(&f.path) == ace_lm_small.as_ref()
@@ -222,7 +226,7 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
         }
         let n = name(f);
         let plan = match f.arch.as_str() {
-            "gemma4" | "gemma3" | "qwen3_5" | "qwen3_5_moe" | "wemm_qwen3_5_moe" | "moss_audio" | "musicflamingo" | "qwen3_omni_moe" | "minicpmv4_7" | "qwen4_exp" | "qwen4_moe" | "muse_glimmer" | "llama" | "qwen3_next" | "lfm3" | "inkling2_loop" | "inkling2" | "hy_v4_flash" | "hy_v4_flash_text" | "gpt_oss" | "mistral5" | "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" if !n.contains("embedding") => {
+            "gemma4" | "gemma3" | "qwen3_5" | "qwen3_vl" | "qwen3_5_moe" | "wemm_qwen3_5_moe" | "moss_audio" | "musicflamingo" | "qwen3_omni_moe" | "minicpmv4_7" | "qwen4_exp" | "qwen4_moe" | "muse_glimmer" | "llama" | "qwen3_next" | "lfm3" | "inkling2_loop" | "inkling2" | "hy_v4_flash" | "hy_v4_flash_text" | "gpt_oss" | "mistral5" | "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" if !n.contains("embedding") => {
                 Some(single(f, Task::Llm, &f.arch, "Языковая модель"))
             }
             "qwen3" if n.contains("embedding") => Some(single(f, Task::Embed, "qwen3_embedding", "Эмбеддинги для поиска по смыслу")),
@@ -250,7 +254,11 @@ fn plan_parsed(files: &[File]) -> CatalogPlan {
             "sdxl" => Some(single(f, Task::Image, "sdxl", "Генерация картинок")),
             "qwen-image-2.1" => Some(single(f, Task::Image, "qwen_image21", "Генерация картинок с текстом")),
             "qwen-image-edit" => Some(single(f, Task::Image, "qwen_image", "Правка картинок по описанию")),
-            "ideogram-4.6" | "ideogram46pipeline" => Some(single(f, Task::Image, "ideogram", "Точная правка картинок по образцам (меняет только сказанное) и картинка по тексту")),
+            "ideogram-4.6" | "ideogram46pipeline" => {
+                let mut p = single(f, Task::Image, "ideogram", "Точная правка картинок по образцам (меняет только сказанное) и картинка по тексту");
+                p.components.extend(ideogram_mp.iter().map(|x| ("magic_prompt".to_string(), x.clone())));
+                Some(p)
+            }
             "ltx-2.3" => {
                 let mut p = single(f, Task::Video, "ltx23", "Видео со звуком по тексту и картинке");
                 p.components.extend(ltx_encoder.iter().map(|x| ("text_encoder".to_string(), x.clone())));
