@@ -368,8 +368,8 @@ impl CudaBackend {
         let (f_st, f_lo) = filter_krsc;
         let (out_st, out_lo) = out;
         let dtype = in_lo.dtype();
-        if !matches!(dtype, DType::F16 | DType::BF16) {
-            return Err(SynaptixError::Unsupported("conv2d_implicit: dtype F16/BF16"));
+        if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(SynaptixError::Unsupported("conv2d_implicit: dtype F32/F16/BF16"));
         }
         if f_lo.dtype() != dtype {
             return Err(SynaptixError::Unsupported("conv2d_implicit: filter dtype"));
@@ -436,7 +436,6 @@ impl CudaBackend {
         let ctx = in_buf.device().clone();
         let ord = in_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let kernels = crate::ops::conv::d2::implicit::ImplicitConvKernels::for_context(&ctx)?;
         let in_slice = in_buf.slice();
         let in_off = in_lo.byte_offset();
         let f_slice = f_buf.slice();
@@ -447,6 +446,37 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("conv2d_implicit: out non-cuda"))?;
+        if dtype == DType::F32 {
+            let kernels = crate::ops::conv::d2::implicit::f32::ImplicitConvF32Kernels::for_context(&ctx)?;
+            return crate::ops::conv::d2::implicit::f32::run_conv2d_implicit_nhwc_f32_u8(
+                &kernels,
+                &stream,
+                in_slice,
+                in_off,
+                f_slice,
+                f_off,
+                out_buf.slice_mut(),
+                0,
+                n as u32,
+                h as u32,
+                w as u32,
+                c as u32,
+                k as u32,
+                r as u32,
+                s as u32,
+                p as u32,
+                q as u32,
+                padding.0 as u32,
+                padding.1 as u32,
+                stride.0 as u32,
+                stride.1 as u32,
+                bias_s,
+                res_s,
+                temb_s,
+                out_nhwc,
+            );
+        }
+        let kernels = crate::ops::conv::d2::implicit::ImplicitConvKernels::for_context(&ctx)?;
         crate::ops::conv::d2::implicit::run_conv2d_implicit_nhwc_u8(
             &kernels,
             &stream,

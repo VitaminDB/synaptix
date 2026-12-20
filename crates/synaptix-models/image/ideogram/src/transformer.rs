@@ -1,18 +1,3 @@
-//! `Ideogram4_6Transformer` — однопоточный DiT Ideogram 4.6 dev
-//! (`modeling_ideogram4_6.py`): текст, референсы и шум — одна
-//! последовательность, 34 одинаковых блока.
-//!
-//! - Вход: у каждого вида токенов своя проекция (`llm_cond_proj` после
-//!   RMSNorm по склейке 13 слоёв энкодера, `ref_latent_proj`, `input_proj`)
-//!   плюс строки двух таблиц-индикаторов (картинка выхода / референс).
-//! - Блок: RMSNorm·(1+scale) → внимание (qk RMSNorm на голову, MRoPE по
-//!   осям t/h/w с чередованием частот) → RMSNorm выхода → `x += tanh(gate)·…`;
-//!   то же для SwiGLU-MLP. Модуляция — из одной строки времени, без shift.
-//! - Выход: LayerNorm без affine · (1 + scale) → линейный слой на 128.
-//!
-//! Блоки, не влезшие в VRAM (MXFP8 весит ~9,6 ГБ), лежат пиннованной копией
-//! на хосте и приезжают на карту по одному, следующий — параллельно счёту.
-
 use synaptix_core::{
     device::Device,
     dtype::DType,
@@ -28,13 +13,35 @@ use synaptix_ops::norm::{layer_norm, rms_norm};
 
 use crate::config::IdeogramConfig;
 
-/// Линейный слой: квантуемый вес читается сразу в F16 (квант делается
-/// здесь), плотный — в `compute`; bias — если есть в файле.
 fn lin(w: &Weights, name: &str, dev: Device, compute: DType, quant: DType, bias: bool) -> Result<QuantLinear> {
     let q = quant.is_quantized() && dev.is_cuda();
-    let raw = w.get(&format!("{name}.weight"), dev, if q { DType::F16 } else { compute })?;
     let b = if bias { Some(w.get(&format!("{name}.bias"), dev, compute)?) } else { None };
+    if q {
+        if let Some(res) = w.get_quant(&format!("{name}.weight"), dev) {
+            let qw = res?;
+            if qw.dtype() == quant {
+                return Ok(QuantLinear::Quant { w: qw, bias: b });
+            }
+        }
+    }
+    let raw = w.get(&format!("{name}.weight"), dev, if q { DType::F16 } else { compute })?;
     QuantLinear::build(raw, b, if q { quant } else { compute }, compute)
+}
+
+fn lin_cat(w: &Weights, names: &[&str], dev: Device, compute: DType, quant: DType) -> Result<QuantLinear> {
+    let q = quant.is_quantized() && dev.is_cuda();
+    let keys: Vec<String> = names.iter().map(|n| format!("{n}.weight")).collect();
+    let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+    if q {
+        if let Some(res) = w.get_quant_cat(&key_refs, dev, quant) {
+            return Ok(QuantLinear::Quant { w: res?, bias: None });
+        }
+    }
+    let load_dt = if q { DType::F16 } else { compute };
+    let parts: Vec<Tensor> = key_refs.iter().map(|k| w.get(k, dev, load_dt)).collect::<Result<_>>()?;
+    let refs: Vec<&Tensor> = parts.iter().collect();
+    let cat = Tensor::cat(&refs, 0)?;
+    QuantLinear::build(cat, None, if q { quant } else { compute }, compute)
 }
 
 fn rms(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
@@ -44,7 +51,6 @@ fn rms(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
     rms_norm(x, w, eps)
 }
 
-/// `x·(1+scale)` (scale `[1, D]` — строка модуляции).
 fn scale_rows(x: &Tensor, scale: &Tensor, zero: &Tensor) -> Result<Tensor> {
     if x.dtype() == scale.dtype() {
         if let Ok(y) = x.fused_mod_row(scale, zero) {
@@ -54,20 +60,16 @@ fn scale_rows(x: &Tensor, scale: &Tensor, zero: &Tensor) -> Result<Tensor> {
     x.broadcast_mul(&scale.add_scalar(1.0)?)
 }
 
-/// `acc + gate·y` по `[S, D]` (gate `[1, D]`) — общий с FLUX.2.
 fn gate_add(acc: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
     let d = acc.dims().to_vec();
     let r = synaptix_image_flux2::transformer::gate_add(&acc.reshape((1, d[0], d[1]))?, gate, &y.reshape((1, d[0], d[1]))?)?;
     r.reshape((d[0], d[1]))
 }
 
-/// Split-half RoPE по `[H, S, D]` с таблицами `[S, D/2]` (F32) — общий с
-/// энкодером FLUX.2.
 fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     synaptix_image_flux2::text_encoder::rope(x, cos, sin, x.dims()[2])
 }
 
-/// Полное внимание без маски: `[H, S, D]` ×3 → `[S, H·D]`.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let d = q.dims().to_vec();
     let (h, s, hd) = (d[0], d[1], d[2]);
@@ -85,7 +87,6 @@ fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     out.reshape((h, s, hd))?.transpose(0, 1)?.contiguous()?.reshape((s, h * hd))
 }
 
-/// `silu(a)·b`.
 fn swiglu(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     match a.silu_and_mul(b) {
         Ok(y) => Ok(y),
@@ -93,8 +94,6 @@ fn swiglu(a: &Tensor, b: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// Синусоидальный эмбеддинг времени (`_sinusoidal_embedding`, scale 1e4):
-/// `cat[sin, cos]`, частоты `exp(−i·ln(1e4)/(half−1))`, всё в f32.
 fn time_embedding(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let freq = ((1e4f64).ln() / (half - 1) as f64) as f32;
@@ -108,13 +107,8 @@ fn time_embedding(t: f32, dim: usize) -> Vec<f32> {
     v
 }
 
-/// Координаты токена для MRoPE: `(t, h, w)`.
 pub type Pos = [u32; 3];
 
-/// Таблицы cos/sin `[S, D/2]` (F32, значения округлены до BF16 — как
-/// `cos.to(h.dtype)` у эталона). Частоты — `inv_freq·pos` в f32; оси
-/// чередуются: индекс `j ≡ 1 (mod 3)` при `j < 3·sec[1]` — h, `j ≡ 2` при
-/// `j < 3·sec[2]` — w, остальные — t.
 pub fn build_rope(pos: &[Pos], head_dim: usize, theta: f64, sec: [usize; 3], device: Device) -> Result<(Tensor, Tensor)> {
     let half = head_dim / 2;
     let theta32 = theta as f32;
@@ -143,9 +137,7 @@ pub fn build_rope(pos: &[Pos], head_dim: usize, theta: f64, sec: [usize; 3], dev
 
 struct Block {
     modulation: QuantLinear,
-    to_q: QuantLinear,
-    to_k: QuantLinear,
-    to_v: QuantLinear,
+    qkv: QuantLinear,
     to_out: QuantLinear,
     norm_q: Tensor,
     norm_k: Tensor,
@@ -153,9 +145,8 @@ struct Block {
     attn_norm2: Tensor,
     ffn_norm1: Tensor,
     ffn_norm2: Tensor,
-    w1: QuantLinear,
+    w13: QuantLinear,
     w2: QuantLinear,
-    w3: QuantLinear,
 }
 
 impl Streamable for Block {
@@ -164,9 +155,7 @@ impl Streamable for Block {
         let t = |x: &Tensor| x.to_device(dev);
         Ok(Self {
             modulation: l(&self.modulation)?,
-            to_q: l(&self.to_q)?,
-            to_k: l(&self.to_k)?,
-            to_v: l(&self.to_v)?,
+            qkv: l(&self.qkv)?,
             to_out: l(&self.to_out)?,
             norm_q: t(&self.norm_q)?,
             norm_k: t(&self.norm_k)?,
@@ -174,21 +163,17 @@ impl Streamable for Block {
             attn_norm2: t(&self.attn_norm2)?,
             ffn_norm1: t(&self.ffn_norm1)?,
             ffn_norm2: t(&self.ffn_norm2)?,
-            w1: l(&self.w1)?,
+            w13: l(&self.w13)?,
             w2: l(&self.w2)?,
-            w3: l(&self.w3)?,
         })
     }
 }
 
-/// Пиковые активации прохода в `tokens` токенов (BF16): остаток, норма,
-/// q/k/v, выход внимания, gate/up MLP и их произведение — с запасом.
 pub fn activation_bytes(cfg: &IdeogramConfig, tokens: usize) -> usize {
     let (d, m) = (cfg.hidden(), cfg.intermediate);
     tokens * 2 * (8 * d + 3 * m) + (512 << 20)
 }
 
-/// Байты весов блока в формате `quant`.
 fn block_bytes(cfg: &IdeogramConfig, quant: DType) -> usize {
     let p = cfg.block_params();
     match quant {
@@ -203,13 +188,14 @@ impl Block {
         let p = format!("layers.{idx}");
         let t = |n: &str| w.get(&format!("{p}.{n}"), dev, compute);
         let q = |n: &str| lin(w, &format!("{p}.{n}"), dev, compute, quant, false);
+        let q_name = format!("{p}.attention.to_q");
+        let k_name = format!("{p}.attention.to_k");
+        let v_name = format!("{p}.attention.to_v");
+        let w1_name = format!("{p}.feed_forward.w1");
+        let w3_name = format!("{p}.feed_forward.w3");
         Ok(Self {
-            // Модуляция — из одной строки времени и прямо масштабирует
-            // нормированные активации: плотная (как у FLUX.2).
             modulation: lin(w, &format!("{p}.adaln_modulation"), dev, compute, compute, true)?,
-            to_q: q("attention.to_q")?,
-            to_k: q("attention.to_k")?,
-            to_v: q("attention.to_v")?,
+            qkv: lin_cat(w, &[&q_name, &k_name, &v_name], dev, compute, quant)?,
             to_out: q("attention.to_out.0")?,
             norm_q: t("attention.norm_q.weight")?,
             norm_k: t("attention.norm_k.weight")?,
@@ -217,9 +203,8 @@ impl Block {
             attn_norm2: t("attention_norm2.weight")?,
             ffn_norm1: t("ffn_norm1.weight")?,
             ffn_norm2: t("ffn_norm2.weight")?,
-            w1: q("feed_forward.w1")?,
+            w13: lin_cat(w, &[&w1_name, &w3_name], dev, compute, quant)?,
             w2: q("feed_forward.w2")?,
-            w3: q("feed_forward.w3")?,
         })
     }
 
@@ -228,20 +213,72 @@ impl Block {
         let (h, hd, eps) = (cfg.num_heads, cfg.head_dim, cfg.norm_eps);
         let s = x.dims()[0];
         let d = cfg.hidden();
-        let m = self.modulation.forward(c.adaln)?; // [1, 4D]
-        let part = |i: usize| -> Result<Tensor> { m.narrow(1, i * d, d)?.contiguous() };
-        let (scale_msa, gate_msa, scale_mlp, gate_mlp) = (part(0)?, part(1)?.tanh()?, part(2)?, part(3)?.tanh()?);
+        let dt = x.dtype();
+        let m = self.modulation.forward(c.adaln)?;
+        let scale_msa = m.narrow(1, 0, d)?;
+        let gate_msa_raw = m.narrow(1, d, d)?;
+        let scale_mlp = m.narrow(1, 2 * d, d)?;
+        let gate_mlp_raw = m.narrow(1, 3 * d, d)?;
 
+        let fast_mxfp8 = x.device().is_cuda()
+            && matches!(dt, DType::BF16 | DType::F16)
+            && self.qkv.quant_dtype() == Some(DType::MXFP8)
+            && self.w13.quant_dtype() == Some(DType::MXFP8)
+            && self.w2.quant_dtype() == Some(DType::MXFP8)
+            && hd == 256;
+
+        if fast_mxfp8 {
+            let (pq, sc) = x.rms_w_scale_quant_mxfp8(&self.attn_norm1, &scale_msa, eps)?;
+            let mut qkv = self.qkv.forward_prequant(&pq, &sc, s, dt)?;
+            drop((pq, sc));
+            qkv.qkv_qk_norm_rope_inplace(&self.norm_q, &self.norm_k, c.cos, c.sin, s, h, hd, 1e-5)?;
+            let qkv5 = qkv.reshape((1, s, 3, h, hd))?;
+            let q = qkv5.narrow(2, 0, 1)?.squeeze(2)?;
+            let k = qkv5.narrow(2, 1, 1)?.squeeze(2)?;
+            let v = qkv5.narrow(2, 2, 1)?.squeeze(2)?;
+            let a = q.flash_attention_bshd(&k, &v, 1.0 / (hd as f32).sqrt(), false)?.reshape((s, d))?;
+            drop((q, k, v, qkv5, qkv));
+            let o = self.to_out.forward(&a)?;
+            drop(a);
+            let (x_mid, next) = x.rms_gate_res_rms_mod_quant_mxfp8(
+                &o,
+                &self.attn_norm2,
+                &gate_msa_raw,
+                Some((&self.ffn_norm1, &scale_mlp)),
+                eps,
+            )?;
+            drop(o);
+            let (mpq, msc) = next.unwrap();
+            let gu = self.w13.forward_prequant(&mpq, &msc, s, dt)?;
+            drop((mpq, msc));
+            let (fpq, fsc) = gu.silu_mul_quant_mxfp8()?;
+            drop(gu);
+            let f = self.w2.forward_prequant(&fpq, &fsc, s, dt)?;
+            drop((fpq, fsc));
+            let (x_out, _) = x_mid.rms_gate_res_rms_mod_quant_mxfp8(&f, &self.ffn_norm2, &gate_mlp_raw, None, eps)?;
+            return Ok(x_out);
+        }
+
+        let (scale_msa, gate_msa, scale_mlp, gate_mlp) = (
+            scale_msa.contiguous()?,
+            gate_msa_raw.contiguous()?.tanh()?,
+            scale_mlp.contiguous()?,
+            gate_mlp_raw.contiguous()?.tanh()?,
+        );
         let n = scale_rows(&rms(x, &self.attn_norm1, eps)?, &scale_msa, c.zero)?;
-        let qkv = QuantLinear::forward_many(&n, &[&self.to_q, &self.to_k, &self.to_v])?;
+        let qkv = self.qkv.forward(&n)?;
         drop(n);
+        let q_raw = qkv.narrow(1, 0, d)?.contiguous()?;
+        let k_raw = qkv.narrow(1, d, d)?.contiguous()?;
+        let v_raw = qkv.narrow(1, 2 * d, d)?.contiguous()?;
+        drop(qkv);
         let heads = |t: &Tensor, w: &Tensor| -> Result<Tensor> {
             rms(&t.reshape((s, h, hd))?, w, 1e-5)?.transpose(0, 1)?.contiguous()
         };
-        let q = rope(&heads(&qkv[0], &self.norm_q)?, c.cos, c.sin)?;
-        let k = rope(&heads(&qkv[1], &self.norm_k)?, c.cos, c.sin)?;
-        let v = qkv[2].reshape((s, h, hd))?.transpose(0, 1)?.contiguous()?;
-        drop(qkv);
+        let q = rope(&heads(&q_raw, &self.norm_q)?, c.cos, c.sin)?;
+        let k = rope(&heads(&k_raw, &self.norm_k)?, c.cos, c.sin)?;
+        let v = v_raw.reshape((s, h, hd))?.transpose(0, 1)?.contiguous()?;
+        drop((q_raw, k_raw, v_raw));
         let a = attention(&q, &k, &v)?;
         drop((q, k, v));
         let o = self.to_out.forward(&a)?;
@@ -250,15 +287,18 @@ impl Block {
         drop(o);
 
         let n = scale_rows(&rms(&x, &self.ffn_norm1, eps)?, &scale_mlp, c.zero)?;
-        let gu = QuantLinear::forward_many(&n, &[&self.w1, &self.w3])?;
+        let gu = self.w13.forward(&n)?;
         drop(n);
-        let f = self.w2.forward(&swiglu(&gu[0], &gu[1])?)?;
+        let inter = cfg.intermediate;
+        let g = gu.narrow(1, 0, inter)?.contiguous()?;
+        let u = gu.narrow(1, inter, inter)?.contiguous()?;
         drop(gu);
+        let f = self.w2.forward(&swiglu(&g, &u)?)?;
+        drop((g, u));
         gate_add(&x, &gate_mlp, &rms(&f, &self.ffn_norm2, eps)?)
     }
 }
 
-/// Общее для всех блоков одного прохода.
 struct Ctx<'a> {
     cfg: &'a IdeogramConfig,
     adaln: &'a Tensor,
@@ -267,16 +307,10 @@ struct Ctx<'a> {
     sin: &'a Tensor,
 }
 
-/// Входы одного прохода: текстовое условие, референсы и шумный латент —
-/// в этом порядке в последовательности.
 pub struct Inputs<'a> {
-    /// `[Lt, llm_features_dim]` (compute dtype).
     pub text: &'a Tensor,
-    /// `[Lr, ref_in_channels]` (compute dtype).
     pub refs: Option<&'a Tensor>,
-    /// `[Lo, in_channels]` (F32).
     pub latent: &'a Tensor,
-    /// cos/sin из [`build_rope`] по координатам всей последовательности.
     pub cos: &'a Tensor,
     pub sin: &'a Tensor,
 }
@@ -293,7 +327,6 @@ pub struct IdeogramTransformer {
     t_in: QuantLinear,
     t_out: QuantLinear,
     adaln_proj: QuantLinear,
-    /// Строки индикаторов `[1, D]`: выход 0/1, референс 0/1.
     img_ind: [Tensor; 2],
     ref_ind: [Tensor; 2],
     blocks: Vec<Slot<Block>>,
@@ -302,10 +335,6 @@ pub struct IdeogramTransformer {
 }
 
 impl IdeogramTransformer {
-    /// Загрузить DiT. `quant` — формат матриц блоков (MXFP8/NVFP4 или
-    /// плотный); квантованный файл задаёт формат сам. `tokens` — длина
-    /// самого крупного прохода: от неё запас VRAM под активации; блоки сверх
-    /// запаса (`Placement::Auto`) уходят пиннованной копией на хост.
     pub fn load(
         w: &Weights,
         cfg: &IdeogramConfig,
@@ -319,8 +348,6 @@ impl IdeogramTransformer {
         let quant = if cuda { w.stored_quant().unwrap_or(quant) } else { compute };
         let _g = synaptix_core::device::cuda::WeightsAllocGuard::for_device(device);
         let dense = |n: &str| lin(w, n, device, compute, compute, true);
-        // Вход текста — крупная матрица 53248→4608: терпит MXFP8 (NVFP4 —
-        // заметно хуже, опыт FLUX.2).
         let q_ctx = if quant.is_quantized() { DType::MXFP8 } else { compute };
         let ind = |n: &str| -> Result<[Tensor; 2]> {
             let t = w.get(n, device, compute)?;
@@ -386,16 +413,13 @@ impl IdeogramTransformer {
         self.quant
     }
 
-    /// Блоков на карте / на хосте.
     pub fn residency(&self) -> (usize, usize) {
         let dev = self.blocks.iter().filter(|s| matches!(s, Slot::Device(_))).count();
         (dev, self.blocks.len() - dev)
     }
 
-    /// Строка времени после `adaln_proj` и SiLU: `[1, adaln_dim]`.
     fn adaln_input(&self, t: f32) -> Result<Tensor> {
         let dt = self.compute;
-        // Время приводится к dtype параметров до эмбеддинга (как у эталона).
         let t = match dt {
             DType::BF16 => half::bf16::from_f32(t).to_f32(),
             DType::F16 => half::f16::from_f32(t).to_f32(),
@@ -407,37 +431,36 @@ impl IdeogramTransformer {
         self.adaln_proj.forward(&e)?.silu()
     }
 
-    /// Скорость на токенах латента: `[Lo, in_channels]` F32.
-    pub fn forward(&self, t: f32, inp: &Inputs<'_>) -> Result<Tensor> {
+    pub fn prepare_static(&self, text: &Tensor, refs: Option<&Tensor>) -> Result<Tensor> {
+        let dt = self.compute;
+        let txt = self.llm_cond_proj.forward(&rms(&text.to_dtype(dt)?, &self.llm_cond_norm, 1e-6)?)?;
+        let txt = txt.broadcast_add(&self.img_ind[0])?.broadcast_add(&self.ref_ind[0])?;
+        if let Some(r) = refs {
+            let r = self.ref_latent_proj.forward(&r.to_dtype(dt)?)?;
+            let r = r.broadcast_add(&self.img_ind[0])?.broadcast_add(&self.ref_ind[1])?;
+            Tensor::cat(&[&txt, &r], 0)
+        } else {
+            Ok(txt)
+        }
+    }
+
+    pub fn forward_prepared(&self, t: f32, static_prefix: &Tensor, latent: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let dt = self.compute;
         let adaln = self.adaln_input(t)?;
         let zero = Tensor::zeros((1, self.cfg.hidden()), dt, self.device)?;
-
-        // Вход: проекция по виду токена + строки индикаторов (в том же
-        // порядке сложений, что у эталона).
-        let txt = self.llm_cond_proj.forward(&rms(&inp.text.to_dtype(dt)?, &self.llm_cond_norm, 1e-6)?)?;
-        let txt = txt.broadcast_add(&self.img_ind[0])?.broadcast_add(&self.ref_ind[0])?;
-        let out = self.input_proj.forward(&inp.latent.to_dtype(dt)?)?;
+        let out = self.input_proj.forward(&latent.to_dtype(dt)?)?;
         let out = out.broadcast_add(&self.img_ind[1])?.broadcast_add(&self.ref_ind[0])?;
         let lo = out.dims()[0];
-        let mut parts = vec![txt];
-        if let Some(r) = inp.refs {
-            let r = self.ref_latent_proj.forward(&r.to_dtype(dt)?)?;
-            parts.push(r.broadcast_add(&self.img_ind[0])?.broadcast_add(&self.ref_ind[1])?);
-        }
-        parts.push(out);
-        let refs: Vec<&Tensor> = parts.iter().collect();
-        let mut x = Tensor::cat(&refs, 0)?;
-        drop(parts);
+        let mut x = Tensor::cat(&[static_prefix, &out], 0)?;
+        drop(out);
         let total = x.dims()[0];
-        if inp.cos.dims()[0] != total {
+        if cos.dims()[0] != total {
             return Err(SynaptixError::Other(format!(
                 "ideogram: таблица RoPE на {} токенов, последовательность {total}",
-                inp.cos.dims()[0]
+                cos.dims()[0]
             )));
         }
-
-        let ctx = Ctx { cfg: &self.cfg, adaln: &adaln, zero: &zero, cos: inp.cos, sin: inp.sin };
+        let ctx = Ctx { cfg: &self.cfg, adaln: &adaln, zero: &zero, cos, sin };
         memory::for_each_streamed(&self.blocks, self.device, |_, b| {
             x = b.forward(&ctx, &x)?;
             Ok(())
@@ -446,6 +469,11 @@ impl IdeogramTransformer {
         let scale = self.final_mod.forward(&adaln.silu()?)?;
         let n = scale_rows(&layer_norm(&x, None, None, 1e-6)?.to_dtype(dt)?, &scale, &zero)?;
         self.final_linear.forward(&n)?.to_dtype(DType::F32)
+    }
+
+    pub fn forward(&self, t: f32, inp: &Inputs<'_>) -> Result<Tensor> {
+        let prefix = self.prepare_static(inp.text, inp.refs)?;
+        self.forward_prepared(t, &prefix, inp.latent, inp.cos, inp.sin)
     }
 }
 
@@ -458,19 +486,17 @@ mod tests {
         let v = time_embedding(0.0, 8);
         assert_eq!(v, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         let v = time_embedding(1e-4, 8);
-        // x = 1, частота первой пары 1.
         assert!((v[0] - 1f32.sin()).abs() < 1e-6 && (v[4] - 1f32.cos()).abs() < 1e-6);
     }
 
     #[test]
     fn rope_axes_interleave() {
-        // head_dim 16 → 8 частот; sec [2,2,2]: h — j=1,4; w — j=2,5; t — прочие.
         let (cos, _) = build_rope(&[[0, 5, 9]], 16, 10000.0, [2, 2, 2], Device::Cpu).unwrap();
         let c: Vec<f32> = cos.to_vec1().unwrap_or_else(|_| cos.flatten_all().unwrap().to_vec1().unwrap());
-        assert_eq!(c[0], 1.0); // t = 0
+        assert_eq!(c[0], 1.0);
         assert_eq!(c[3], 1.0);
-        assert_ne!(c[1], 1.0); // h
-        assert_ne!(c[2], 1.0); // w
+        assert_ne!(c[1], 1.0);
+        assert_ne!(c[2], 1.0);
         assert_eq!(c[6], 1.0);
     }
 }

@@ -489,17 +489,11 @@ impl CudaBackend {
 
         let (b, s_q, h, d) = (q_lo.dims()[0], q_lo.dims()[1], q_lo.dims()[2], q_lo.dims()[3]);
         let (s_kv, hkv) = (k_lo.dims()[1], k_lo.dims()[2]);
-        if !(d == 64 || d == 128) || k_lo.dims()[0] != b || k_lo.dims()[3] != d || v_lo.dims() != k_lo.dims() {
+        if !(d == 64 || d == 128 || d == 256) || k_lo.dims()[0] != b || k_lo.dims()[3] != d || v_lo.dims() != k_lo.dims() {
             return Err(SynaptixError::Unsupported("flash_bshd: shape/HD"));
         }
         if hkv == 0 || h % hkv != 0 {
             return Err(SynaptixError::Unsupported("flash_bshd: GQA"));
-        }
-        if !q_lo.is_contiguous() || !k_lo.is_contiguous() || !v_lo.is_contiguous() {
-            return Err(SynaptixError::NonContiguous);
-        }
-        if q_lo.offset() != 0 || k_lo.offset() != 0 || v_lo.offset() != 0 {
-            return Err(SynaptixError::Unsupported("flash_bshd: nonzero offset"));
         }
         let q_buf = q_st.as_cuda().ok_or(SynaptixError::Unsupported("flash_bshd: q non-cuda"))?;
         let k_buf = k_st.as_cuda().ok_or(SynaptixError::Unsupported("flash_bshd: k non-cuda"))?;
@@ -508,6 +502,48 @@ impl CudaBackend {
         let ord = q_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
         let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("flash_bshd: out non-cuda"))?;
+        if d == 256 {
+            let bshd_strides = |lo: &Layout, nh_l: usize| -> Result<[i64; 3]> {
+                let s = lo.strides().as_slice();
+                if s[3] != 1 || s[2] != 256 || s[1] < (nh_l * 256) as isize {
+                    return Err(SynaptixError::NonContiguous);
+                }
+                Ok([s[0] as i64, s[2] as i64, s[1] as i64])
+            };
+            let q_st3 = bshd_strides(q_lo, h)?;
+            let k_st3 = bshd_strides(k_lo, hkv)?;
+            let v_st3 = bshd_strides(v_lo, hkv)?;
+            if k_st3 != v_st3 {
+                return Err(SynaptixError::Unsupported("flash_bshd: k/v stride mismatch"));
+            }
+            let o_st3 = [(s_q * h * 256) as i64, 256i64, (h * 256) as i64];
+            let k256 = crate::ops::attention::prefill::fa4::FlashHd256Kernels::for_context(&ctx)?;
+            return crate::ops::attention::prefill::fa4::flash_hd256_strided(
+                &k256,
+                &stream,
+                dtype,
+                dptr(q_st, q_lo.byte_offset(), "flash_hd256: q")?,
+                dptr(k_st, k_lo.byte_offset(), "flash_hd256: k")?,
+                dptr(v_st, v_lo.byte_offset(), "flash_hd256: v")?,
+                dptr(out_st, 0, "flash_hd256: out")?,
+                b as u32,
+                h as u32,
+                hkv as u32,
+                s_q as u32,
+                s_kv as u32,
+                scale,
+                causal,
+                q_st3,
+                k_st3,
+                o_st3,
+            );
+        }
+        if !q_lo.is_contiguous() || !k_lo.is_contiguous() || !v_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        if q_lo.offset() != 0 || k_lo.offset() != 0 || v_lo.offset() != 0 {
+            return Err(SynaptixError::Unsupported("flash_bshd: nonzero offset"));
+        }
         if fp8_attention_applies(dtype, d, causal, h, hkv, s_q, s_kv) {
             let k8 = crate::ops::attention::prefill::fp8::FlashFp8Kernels::for_dtype(&ctx, dtype)?;
             return crate::ops::attention::prefill::fp8::flash_fp8_bshd(

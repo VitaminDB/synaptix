@@ -7,6 +7,149 @@ use super::*;
 
 impl CudaBackend {
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rms_w_scale_quant_mxfp8_impl(
+        &self,
+        x: (&Storage, &Layout),
+        w: (&Storage, &Layout),
+        scale: (&Storage, &Layout),
+        packed_out: &mut Storage,
+        scales_out: &mut Storage,
+        m: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        for lo in [x.1, w.1, scale.1] {
+            if !lo.strides().is_contiguous(lo.shape()) {
+                return Err(SynaptixError::NonContiguous);
+            }
+        }
+        let xb = x.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: x non-cuda"))?;
+        let wb = w.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: w non-cuda"))?;
+        let sb = scale.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: scale non-cuda"))?;
+        let ord = xb.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let k = crate::ops::norm::dit_rms::DitRmsKernels::for_context(&ctx)?;
+        let pb = packed_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: packed non-cuda"))?;
+        let scb = scales_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: scales non-cuda"))?;
+        crate::ops::norm::dit_rms::rms_w_scale_quant_mxfp8(
+            &k,
+            &stream,
+            (xb.slice(), x.1.byte_offset()),
+            (wb.slice(), w.1.byte_offset()),
+            (sb.slice(), scale.1.byte_offset()),
+            pb.slice_mut(),
+            scb.slice_mut(),
+            m,
+            d,
+            eps,
+            x.1.dtype(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(super) fn rms_gate_res_rms_mod_quant_mxfp8_impl(
+        &self,
+        x: (&Storage, &Layout),
+        o: (&Storage, &Layout),
+        w_o: (&Storage, &Layout),
+        gate_raw: (&Storage, &Layout),
+        x_out: &mut Storage,
+        next: Option<((&Storage, &Layout), (&Storage, &Layout), &mut Storage, &mut Storage)>,
+        m: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        for lo in [x.1, o.1, w_o.1, gate_raw.1] {
+            if !lo.strides().is_contiguous(lo.shape()) {
+                return Err(SynaptixError::NonContiguous);
+            }
+        }
+        let xb = x.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_gate_res: x non-cuda"))?;
+        let ob = o.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_gate_res: o non-cuda"))?;
+        let wob = w_o.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_gate_res: w_o non-cuda"))?;
+        let gb = gate_raw.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_gate_res: gate non-cuda"))?;
+        let ord = xb.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let k = crate::ops::norm::dit_rms::DitRmsKernels::for_context(&ctx)?;
+        let xob = x_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_gate_res: x_out non-cuda"))?;
+        let next_arg = match next {
+            Some((wn, sn, pq, sc)) => {
+                if !wn.1.strides().is_contiguous(wn.1.shape()) || !sn.1.strides().is_contiguous(sn.1.shape()) {
+                    return Err(SynaptixError::NonContiguous);
+                }
+                let wnb = wn.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_gate_res: w_next non-cuda"))?;
+                let snb = sn.0.as_cuda().ok_or(SynaptixError::Unsupported("rms_gate_res: scale_next non-cuda"))?;
+                let pqb = pq.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_gate_res: packed non-cuda"))?;
+                let scb = sc.as_cuda_mut().ok_or(SynaptixError::Unsupported("rms_gate_res: scales non-cuda"))?;
+                Some(((wnb.slice(), wn.1.byte_offset()), (snb.slice(), sn.1.byte_offset()), pqb.slice_mut(), scb.slice_mut()))
+            }
+            None => None,
+        };
+        crate::ops::norm::dit_rms::rms_gate_res_rms_mod_quant_mxfp8(
+            &k,
+            &stream,
+            (xb.slice(), x.1.byte_offset()),
+            (ob.slice(), o.1.byte_offset()),
+            (wob.slice(), w_o.1.byte_offset()),
+            (gb.slice(), gate_raw.1.byte_offset()),
+            xob.slice_mut(),
+            next_arg,
+            m,
+            d,
+            eps,
+            x.1.dtype(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn qkv_qk_norm_rope_inplace_impl(
+        &self,
+        qkv: (&mut Storage, &Layout),
+        norm_q: (&Storage, &Layout),
+        norm_k: (&Storage, &Layout),
+        cos: (&Storage, &Layout),
+        sin: (&Storage, &Layout),
+        s: usize,
+        h: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        for lo in [qkv.1, norm_q.1, norm_k.1, cos.1, sin.1] {
+            if !lo.strides().is_contiguous(lo.shape()) {
+                return Err(SynaptixError::NonContiguous);
+            }
+        }
+        let nqb = norm_q.0.as_cuda().ok_or(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: nq non-cuda"))?;
+        let nkb = norm_k.0.as_cuda().ok_or(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: nk non-cuda"))?;
+        let cb = cos.0.as_cuda().ok_or(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: cos non-cuda"))?;
+        let sb = sin.0.as_cuda().ok_or(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: sin non-cuda"))?;
+        let ord = nqb.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let k = crate::ops::norm::dit_rms::DitRmsKernels::for_context(&ctx)?;
+        let qkvb = qkv.0.as_cuda_mut().ok_or(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: qkv non-cuda"))?;
+        crate::ops::norm::dit_rms::qkv_qk_norm_rope_inplace(
+            &k,
+            &stream,
+            (qkvb.slice_mut(), qkv.1.byte_offset()),
+            (nqb.slice(), norm_q.1.byte_offset()),
+            (nkb.slice(), norm_k.1.byte_offset()),
+            (cb.slice(), cos.1.byte_offset()),
+            (sb.slice(), sin.1.byte_offset()),
+            s,
+            h,
+            d,
+            eps,
+            qkv.1.dtype(),
+        )
+    }
+
     pub(super) fn layer_norm_plain_impl(&self, x: (&Storage, &Layout), out: &mut Storage, rows: usize, n: usize, eps: f32, _stream: &Stream) -> Result<()> {
         if !x.1.is_contiguous() {
             return Err(SynaptixError::NonContiguous);

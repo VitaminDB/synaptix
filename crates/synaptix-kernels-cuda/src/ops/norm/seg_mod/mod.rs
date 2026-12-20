@@ -163,7 +163,7 @@ pub fn silu_mul_quant_mxfp8(
     if blocks == 0 {
         return Ok(());
     }
-    let cfg = LaunchConfig { grid_dim: (blocks.div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    let cfg = LaunchConfig { grid_dim: (blocks.div_ceil(8) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
     let (mi, fi) = (m as i32, f as i32);
     macro_rules! go {
         ($t:ty, $fun:expr) => {{

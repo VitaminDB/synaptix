@@ -466,6 +466,50 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.silu_mul_quant_mxfp8_impl(x, packed_out, scales_out, m, f, _stream)
     }
+    fn rms_w_scale_quant_mxfp8(
+        &self,
+        x: (&Storage, &Layout),
+        w: (&Storage, &Layout),
+        scale: (&Storage, &Layout),
+        packed_out: &mut Storage,
+        scales_out: &mut Storage,
+        m: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.rms_w_scale_quant_mxfp8_impl(x, w, scale, packed_out, scales_out, m, d, eps, _stream)
+    }
+    fn rms_gate_res_rms_mod_quant_mxfp8(
+        &self,
+        x: (&Storage, &Layout),
+        o: (&Storage, &Layout),
+        w_o: (&Storage, &Layout),
+        gate_raw: (&Storage, &Layout),
+        x_out: &mut Storage,
+        next: Option<((&Storage, &Layout), (&Storage, &Layout), &mut Storage, &mut Storage)>,
+        m: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.rms_gate_res_rms_mod_quant_mxfp8_impl(x, o, w_o, gate_raw, x_out, next, m, d, eps, _stream)
+    }
+    fn qkv_qk_norm_rope_inplace(
+        &self,
+        qkv: (&mut Storage, &Layout),
+        norm_q: (&Storage, &Layout),
+        norm_k: (&Storage, &Layout),
+        cos: (&Storage, &Layout),
+        sin: (&Storage, &Layout),
+        s: usize,
+        h: usize,
+        d: usize,
+        eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.qkv_qk_norm_rope_inplace_impl(qkv, norm_q, norm_k, cos, sin, s, h, d, eps, _stream)
+    }
     fn nvfp4_prescale_quant(
         &self,
         x: (&Storage, &Layout),
@@ -1776,6 +1820,14 @@ impl Backend for CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         self.upsample_nearest2x_impl(input, out, _stream)
+    }
+    fn upsample_nearest2x_nhwc(
+        &self,
+        input: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.upsample_nearest2x_nhwc_impl(input, out, _stream)
     }
     fn upsample_nearest2d(
         &self,

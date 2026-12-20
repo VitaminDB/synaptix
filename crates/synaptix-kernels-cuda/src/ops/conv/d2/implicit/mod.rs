@@ -1,3 +1,5 @@
+pub mod f32;
+
 use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::sys::CUfunction_attribute_enum;
@@ -114,7 +116,7 @@ impl ImplicitConvKernels {
     }
 }
 
-fn launch_for(m: u32, n: u32, partial: bool, smem: u32) -> LaunchConfig {
+pub(super) fn launch_for(m: u32, n: u32, partial: bool, smem: u32) -> LaunchConfig {
     if partial {
         LaunchConfig {
             grid_dim: (n.div_ceil(BN), m.div_ceil(BM), 1),
@@ -166,7 +168,6 @@ pub fn run_conv2d_implicit_nhwc_u8(
     if m == 0 || n == 0 {
         return Ok(());
     }
-    // Тайл по K — 32; хвост в 16 обнуляется в ядре (загрузки A и B проверяют kg < K).
     if k % (K_STEP / 2) != 0 {
         return Err(SynaptixError::Unsupported(
             "implicit_conv: K=Kh*Kw*Cin не кратно 16",

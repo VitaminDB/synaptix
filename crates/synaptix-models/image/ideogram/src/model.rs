@@ -1,15 +1,3 @@
-//! Стадии Ideogram 4.6 dev для нодовых пайплайнов: промпт → условие,
-//! референсы → токены, загрузка DiT, денойз, VAE decode.
-//!
-//! [`IdeogramModel`] держит источник, конфиги и токенайзер; энкодер живёт
-//! только на время кодирования, VAE — на время кода/декода. DiT
-//! возвращается вызывающему — его можно держать между прогонами.
-//!
-//! Последовательность одного прохода (`_build_inputs`): `[текст] [референсы]
-//! [латент]`. Координаты MRoPE: текст `(i, i, i)`; референсы — сетки
-//! Qwen-VL подряд сразу после текста (каждая следующая на `1 + max(gh, gw)`
-//! дальше); латент — `(0, h, w) + 65536`.
-
 use std::path::Path;
 
 use synaptix_core::{device::Device, dtype::DType, tensor::Tensor};
@@ -26,12 +14,9 @@ use crate::config::{
     MAX_REFERENCE_TOKENS, MAX_TEXT_TOKENS, OUT_PX, REF_PX, SCHEDULE_ALPHA, SCHEDULE_MU, SCHEDULE_STD,
 };
 use crate::schedule::LogitNormalSchedule;
-use crate::transformer::{build_rope, IdeogramTransformer, Inputs, Placement, Pos};
+use crate::transformer::{build_rope, IdeogramTransformer, Placement, Pos};
 use crate::{vae, IdeogramError, Result};
 
-/// Закодированный промпт: склейка 13 слоёв энкодера `[Lt, 53248]` (BF16,
-/// CPU). `edit` — промпт закодирован для правки (без `assistant`-хвоста):
-/// шаблон зависит от наличия референсов.
 #[derive(Clone)]
 pub struct IdeogramConditioning {
     pub features: Tensor,
@@ -50,8 +35,6 @@ impl IdeogramConditioning {
     }
 }
 
-/// Референсы для правки: токены подряд `[N, 512]` (F32, CPU) и сетки
-/// `(gh, gw)` по порядку.
 #[derive(Clone)]
 pub struct IdeogramReferences {
     pub tokens: Tensor,
@@ -65,7 +48,6 @@ impl std::fmt::Debug for IdeogramReferences {
 }
 
 impl IdeogramReferences {
-    /// Склеить референсы по порядку (цепочка правок).
     pub fn join(parts: &[&IdeogramReferences]) -> Result<Self> {
         let parts: Vec<&IdeogramReferences> = parts.iter().copied().filter(|p| !p.grids.is_empty()).collect();
         if parts.is_empty() {
@@ -89,7 +71,6 @@ impl IdeogramReferences {
         self.grids.iter().map(|(h, w)| h * w).sum()
     }
 
-    /// Размер первого референса в пикселях (после приведения к сетке).
     pub fn first_size(&self) -> Option<(usize, usize)> {
         self.grids.first().map(|&(h, w)| (w * REF_PX, h * REF_PX))
     }
@@ -104,7 +85,6 @@ impl IdeogramReferences {
         Ok(())
     }
 
-    /// Координаты токенов референсов (`_reference_position_ids`).
     pub fn positions(&self, start: u32) -> Vec<Pos> {
         let mut out = Vec::with_capacity(self.num_tokens());
         let mut next = 0u32;
@@ -117,7 +97,6 @@ impl IdeogramReferences {
             }
             next = off + gh.max(gw) as u32;
         }
-        // Сдвиг: минимум (начало первой сетки) ложится на `start`.
         let min = out.iter().map(|p| p[0].min(p[1]).min(p[2])).min().unwrap_or(0);
         for p in &mut out {
             for v in p.iter_mut() {
@@ -142,16 +121,10 @@ impl Default for SampleParams {
     }
 }
 
-/// Размер, к которому приводится референс перед VAE.
 pub fn reference_size(w: usize, h: usize) -> (usize, usize) {
     snap_reference_size(w, h)
 }
 
-/// Размеры набора референсов перед VAE с учётом общего предела
-/// [`MAX_REFERENCE_TOKENS`]: число картинок не ограничено, но крупные фото
-/// (12 Мп — ~11,8 тыс. токенов) вдвоём в предел не влезают. Если сумма
-/// больше предела, уменьшаются только самые крупные — до общей наибольшей
-/// площади, при которой набор влезает; мелкие остаются как есть.
 pub fn reference_sizes(sizes: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let tokens = |(w, h): (usize, usize)| (w / REF_PX) * (h / REF_PX);
     let snapped: Vec<(usize, usize)> = sizes.iter().map(|&(w, h)| snap_reference_size(w, h)).collect();
@@ -200,9 +173,6 @@ pub struct IdeogramModel {
 }
 
 impl IdeogramModel {
-    /// Открыть модель: `.syn`-бандл или каталог diffusers. Читает конфиги и
-    /// токенайзер, веса не трогает. `compute` — активации DiT (BF16 на
-    /// CUDA), `quant` — веса блоков DiT: MXFP8/NVFP4 или плотные.
     pub fn open(path: impl AsRef<Path>, device: Device, compute: DType, quant: DType) -> Result<Self> {
         let source = Flux2Source::open(path).map_err(|e| IdeogramError::Load(e.to_string()))?;
         for c in [TRANSFORMER, TEXT_ENCODER, VAE] {
@@ -234,13 +204,11 @@ impl IdeogramModel {
         Ok(Self { source, device, compute, quant, config, te_config, vae_config, tokenizer, memory: Placement::Auto })
     }
 
-    /// Где держать блоки DiT (по умолчанию — по свободной VRAM).
     pub fn with_memory(mut self, mode: Placement) -> Self {
         self.memory = mode;
         self
     }
 
-    /// Токенов в проходе DiT: текст + референсы + латент.
     pub fn tokens_for(width: usize, height: usize, ref_tokens: usize, text_tokens: usize) -> usize {
         text_tokens + ref_tokens + (snap_side(width) / OUT_PX) * (snap_side(height) / OUT_PX)
     }
@@ -265,8 +233,6 @@ impl IdeogramModel {
         }
     }
 
-    /// Токены промпта (`_tokenize`): шаблон чата без системного сообщения;
-    /// у картинки по тексту — с началом ответа ассистента, у правки — без.
     pub fn tokenize(&self, prompt: &str, edit: bool) -> Result<Vec<u32>> {
         let mut text = format!("<|im_start|>user\n{prompt}<|im_end|>\n");
         if !edit {
@@ -282,7 +248,6 @@ impl IdeogramModel {
         Ok(ids)
     }
 
-    /// Промпт → условие. `edit` — будут ли референсы (меняет шаблон).
     pub fn encode_prompt(&self, prompt: &str, edit: bool) -> Result<IdeogramConditioning> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
         crate::caption::check_prompt(prompt).map_err(IdeogramError::Config)?;
@@ -290,18 +255,15 @@ impl IdeogramModel {
         memory::release_pools(dev);
         let ids = self.tokenize(prompt, edit)?;
         let s = ids.len();
-        // Индексы HF-цикла → индексы снятия `TextEncoder` (0 — эмбеддинги).
         let taps: Vec<usize> = ACTIVATION_LAYERS.iter().map(|i| i + 1).collect();
         let run = *taps.last().unwrap();
         let w = self.source.weights(TEXT_ENCODER).map_err(|e| IdeogramError::Load(e.to_string()))?;
         let t0 = std::time::Instant::now();
-        // Квантованный бандл: матрицы энкодера так и остаются квантованными.
         let q = w.stored_quant();
         let enc = TextEncoder::build_quant(w, self.te_config.clone(), run, dev, self.encoder_dtype(), q)?;
-        let joined = enc.encode(&PromptTokens { ids, real: 0..s }, &taps)?; // [1, S, 13·H]
+        let joined = enc.encode(&PromptTokens { ids, real: 0..s }, &taps)?;
         let resident = enc.resident_layers();
         drop(enc);
-        // `torch.stack(…).permute(1,2,3,0)`: признак `h·13 + слой`.
         let (n, hd) = (taps.len(), self.te_config.hidden);
         let features = joined
             .reshape((s, n, hd))?
@@ -319,8 +281,6 @@ impl IdeogramModel {
         Ok(IdeogramConditioning { features, edit })
     }
 
-    /// Референсы (каждый `[3, H, W]` в [0, 1], стороны кратны 32 — см.
-    /// [`reference_size`]) → токены.
     pub fn encode_references(&self, images: &[Tensor]) -> Result<IdeogramReferences> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
         if images.is_empty() {
@@ -348,10 +308,6 @@ impl IdeogramModel {
         Ok(r)
     }
 
-    /// Улучшатель промпта («magic prompt»): развернуть простой промпт в
-    /// JSON-описание. `None` — улучшатель не нужен (промпт уже JSON) или его
-    /// бандла нет рядом (см. [`crate::magic::MagicPrompt::locate`]).
-    /// `references` — исходные картинки правки `[3, H, W]` в [0, 1].
     pub fn expand_prompt(
         &self,
         prompt: &str,
@@ -377,12 +333,10 @@ impl IdeogramModel {
         Ok(Some(out))
     }
 
-    /// Есть ли рядом бандл улучшателя промпта.
     pub fn has_magic_prompt(&self) -> bool {
         crate::magic::MagicPrompt::locate(self.source.path()).is_some()
     }
 
-    /// Загрузить DiT под проход в `tokens` токенов (см. [`Self::tokens_for`]).
     pub fn load_transformer(&self, tokens: usize) -> Result<IdeogramTransformer> {
         memory::release_pools(self.device);
         let w = self.source.weights(TRANSFORMER).map_err(|e| IdeogramError::Load(e.to_string()))?;
@@ -401,15 +355,10 @@ impl IdeogramModel {
         Ok(t)
     }
 
-    /// Размер выхода по умолчанию: у правки — первый референс (по сетке),
-    /// иначе 1024×1024.
     pub fn default_size(refs: Option<&IdeogramReferences>) -> (usize, usize) {
         refs.and_then(|r| r.first_size()).unwrap_or((1024, 1024))
     }
 
-    /// Денойз → латент `[1, gh, gw, 128]` (F32, CPU). `noise` — заданный шум
-    /// `[gh·gw, 128]` вместо сгенерированного по `seed` (для сверки с
-    /// эталоном). `progress(шаг, всего)` → `false` прерывает.
     pub fn sample(
         &self,
         transformer: &IdeogramTransformer,
@@ -422,7 +371,6 @@ impl IdeogramModel {
         self.run(transformer, cond, refs, noise, p, None, progress)
     }
 
-    /// Только первые `limit` шагов расписания на `p.steps` (для сверки).
     pub fn sample_steps(
         &self,
         transformer: &IdeogramTransformer,
@@ -471,7 +419,6 @@ impl IdeogramModel {
             }
         };
 
-        // Координаты: текст, референсы, латент.
         let lt = cond.num_tokens();
         let mut pos: Vec<Pos> = (0..lt as u32).map(|i| [i, i, i]).collect();
         if let Some(r) = refs {
@@ -489,6 +436,8 @@ impl IdeogramModel {
             Some(r) => Some(r.tokens.to_device(dev)?.to_dtype(dt)?),
             None => None,
         };
+        let static_prefix = transformer.prepare_static(&text, ref_tokens.as_ref())?;
+        drop((text, ref_tokens));
 
         let sched = LogitNormalSchedule::for_resolution(p.width, p.height, SCHEDULE_MU, SCHEDULE_STD, SCHEDULE_ALPHA);
         let mut steps = sched.steps(p.steps.max(1));
@@ -498,8 +447,7 @@ impl IdeogramModel {
         let total = steps.len();
         let t0 = std::time::Instant::now();
         for (k, &(t, s)) in steps.iter().enumerate() {
-            let inp = Inputs { text: &text, refs: ref_tokens.as_ref(), latent: &z, cos: &cos, sin: &sin };
-            let v = transformer.forward(t, &inp)?;
+            let v = transformer.forward_prepared(t, &static_prefix, &z, &cos, &sin)?;
             z = z.add(&v.mul_scalar(s - t)?)?;
             if !progress(k + 1, total) && k + 1 < total {
                 return Err(IdeogramError::Cancelled);
@@ -518,8 +466,6 @@ impl IdeogramModel {
         Ok(out)
     }
 
-    /// Латент `[1, gh, gw, 128]` → картинка `[3, 16gh, 16gw]` F32 в [0, 1]
-    /// (CPU).
     pub fn decode(&self, latent: &Tensor) -> Result<Tensor> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
         memory::release_pools(self.device);
@@ -535,10 +481,8 @@ mod tests {
     #[test]
     fn reference_sizes_fit_token_budget() {
         let tok = |v: &[(usize, usize)]| v.iter().map(|&(w, h)| (w / REF_PX) * (h / REF_PX)).sum::<usize>();
-        // пять по 2048² — ровно предел, не трогаются
         let five = reference_sizes(&[(2048, 2048); 5]);
         assert_eq!(five, vec![(2048, 2048); 5]);
-        // три фото 12 Мп и одна маленькая: крупные ужаты поровну, маленькая цела
         let v = reference_sizes(&[(4032, 3024), (4032, 3024), (4032, 3024), (512, 512)]);
         assert!(tok(&v) <= MAX_REFERENCE_TOKENS, "{v:?}");
         assert!(tok(&v) > MAX_REFERENCE_TOKENS * 9 / 10, "{v:?}");
@@ -546,7 +490,6 @@ mod tests {
         assert_eq!(v[0], v[1]);
         let (w, h) = v[0];
         assert!((w as f64 / h as f64 - 4.0 / 3.0).abs() < 0.05, "пропорции сохранены: {v:?}");
-        // десять по 2048² — все ужаты, предел не превышен
         assert!(tok(&reference_sizes(&[(2048, 2048); 10])) <= MAX_REFERENCE_TOKENS);
     }
 
@@ -555,10 +498,8 @@ mod tests {
         let r = IdeogramReferences { tokens: Tensor::zeros((6 + 4, 512), DType::F32, Device::Cpu).unwrap(), grids: vec![(2, 3), (2, 2)] };
         let p = r.positions(10);
         assert_eq!(p.len(), 10);
-        // первая сетка начинается ровно с позиции текста
         assert_eq!(p[0], [10, 10, 10]);
         assert_eq!(p[5], [10, 11, 12]);
-        // вторая: off = 1 + max(2,3) + 1 = 5 → +4 от первой
         assert_eq!(p[6], [14, 14, 14]);
         assert_eq!(p[9], [14, 15, 15]);
     }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg,
 };
 use half::{bf16, f16};
 use synaptix_core::dtype::DType;
@@ -45,6 +45,46 @@ pub fn flash_splitq_u8(
         return Err(SynaptixError::Cuda(format!(
             "flash_splitq: NH={nh} must be a multiple of NKV={nkv}"
         )));
+    }
+    if d == 256 && t_q >= 64 && matches!(dtype, DType::BF16 | DType::F16) {
+        let k256 = super::hd256::FlashHd256Kernels::for_context(&stream.context())?;
+        let t_stride_eff = if t_stride > 0 { t_stride } else { t_kv } as i64;
+        let (q_st3, kv_st3, o_st3) = if bshd {
+            (
+                [(t_q as i64) * (nh as i64) * 256, 256, (nh as i64) * 256],
+                [(t_kv as i64) * (nkv as i64) * 256, 256, (nkv as i64) * 256],
+                [(t_q as i64) * (nh as i64) * 256, 256, (nh as i64) * 256],
+            )
+        } else {
+            (
+                [(nh as i64) * (t_q as i64) * 256, (t_q as i64) * 256, 256],
+                [(nkv as i64) * t_stride_eff * 256, t_stride_eff * 256, 256],
+                [(nh as i64) * (t_q as i64) * 256, (t_q as i64) * 256, 256],
+            )
+        };
+        let (qp, _rq) = q.device_ptr(stream);
+        let (kp, _rk) = k.device_ptr(stream);
+        let (vp, _rv) = v.device_ptr(stream);
+        let (op, _ro) = out.device_ptr_mut(stream);
+        return super::hd256::flash_hd256_strided(
+            &k256,
+            stream,
+            dtype,
+            qp + q_off as u64,
+            kp + k_off as u64,
+            vp + v_off as u64,
+            op + out_off as u64,
+            b,
+            nh,
+            nkv,
+            t_q,
+            t_kv,
+            scale,
+            causal,
+            q_st3,
+            kv_st3,
+            o_st3,
+        );
     }
     let use_v6 = d == 128 && t_q >= 1024;
     let k6;

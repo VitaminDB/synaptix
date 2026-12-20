@@ -130,7 +130,7 @@ Diffusion on the same card, 1024² (all weights resident):
 | Qwen-Image 2.1 2048², MXFP8 | 40 | 172 s | 23.2 GB |
 | Qwen-Image-Edit-2511, MXFP8 | 40 | 188 s | 17.8 GB |
 | Qwen-Image-Edit-2511, NVFP4 | 40 | 155 s | 13.2 GB |
-| Ideogram 4.6 dev 1344×768, MXFP8 | 12 | 19 s (7 s denoise) | 11.4 GB |
+| Ideogram 4.6 dev 1344×768, MXFP8 | 12 | 8.6 s (4.7 s denoise) | 11.4 GB |
 
 The 7 GB numbers quoted above are a different regime: most of the model is streamed, and
 the memory section says what stays resident.

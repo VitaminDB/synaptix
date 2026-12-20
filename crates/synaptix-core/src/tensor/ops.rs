@@ -1376,6 +1376,154 @@ impl Tensor {
         ))
     }
 
+    pub fn rms_w_scale_quant_mxfp8(&self, w: &Tensor, scale: &Tensor, eps: f32) -> Result<(Tensor, Tensor)> {
+        let dt = self.dtype();
+        let d = *self.dims().last().ok_or(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: scalar"))?;
+        if !matches!(dt, DType::F16 | DType::BF16) || d == 0 || d % 32 != 0 {
+            return Err(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: dtype or D%32"));
+        }
+        if w.dtype() != dt || scale.dtype() != dt || w.numel() != d || scale.numel() != d {
+            return Err(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8: w/scale mismatch"));
+        }
+        let m = self.layout.numel() / d;
+        let x = self.contiguous_view()?;
+        let wv = if w.layout.strides().is_contiguous(w.layout.shape()) { w.clone() } else { w.contiguous()? };
+        let sv = if scale.layout.strides().is_contiguous(scale.layout.shape()) { scale.clone() } else { scale.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let mut packed_st = backend.alloc_uninit(m * d, self.device())?;
+        let mut scales_st = backend.alloc_uninit(m * (d / 32), self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.rms_w_scale_quant_mxfp8(
+            (&x.storage, &x.layout),
+            (&wv.storage, &wv.layout),
+            (&sv.storage, &sv.layout),
+            &mut packed_st,
+            &mut scales_st,
+            m,
+            d,
+            eps,
+            &stream,
+        )?;
+        Ok((
+            Tensor::from_parts(Arc::new(packed_st), Layout::contiguous(Shape::new(vec![m * d]), DType::U8)),
+            Tensor::from_parts(Arc::new(scales_st), Layout::contiguous(Shape::new(vec![m * (d / 32)]), DType::U8)),
+        ))
+    }
+
+    pub fn rms_gate_res_rms_mod_quant_mxfp8(
+        &self,
+        o: &Tensor,
+        w_o: &Tensor,
+        gate_raw: &Tensor,
+        next: Option<(&Tensor, &Tensor)>,
+        eps: f32,
+    ) -> Result<(Tensor, Option<(Tensor, Tensor)>)> {
+        let dt = self.dtype();
+        let d = *self.dims().last().ok_or(SynaptixError::Unsupported("rms_gate_res_rms_mod_quant_mxfp8: scalar"))?;
+        if !matches!(dt, DType::F16 | DType::BF16) || d == 0 || d % 32 != 0 {
+            return Err(SynaptixError::Unsupported("rms_gate_res_rms_mod_quant_mxfp8: dtype or D%32"));
+        }
+        if o.dtype() != dt || w_o.dtype() != dt || gate_raw.dtype() != dt || o.dims() != self.dims() || w_o.numel() != d || gate_raw.numel() != d {
+            return Err(SynaptixError::Unsupported("rms_gate_res_rms_mod_quant_mxfp8: mismatch"));
+        }
+        let m = self.layout.numel() / d;
+        let x = self.contiguous_view()?;
+        let ov = o.contiguous_view()?;
+        let wov = if w_o.layout.strides().is_contiguous(w_o.layout.shape()) { w_o.clone() } else { w_o.contiguous()? };
+        let gv = if gate_raw.layout.strides().is_contiguous(gate_raw.layout.shape()) { gate_raw.clone() } else { gate_raw.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let mut x_out_st = backend.alloc_uninit(dt.bytes_for_numel(self.layout.numel()), self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        if let Some((w_next, scale_next)) = next {
+            if w_next.dtype() != dt || scale_next.dtype() != dt || w_next.numel() != d || scale_next.numel() != d {
+                return Err(SynaptixError::Unsupported("rms_gate_res_rms_mod_quant_mxfp8: next mismatch"));
+            }
+            let wnv = if w_next.layout.strides().is_contiguous(w_next.layout.shape()) { w_next.clone() } else { w_next.contiguous()? };
+            let snv = if scale_next.layout.strides().is_contiguous(scale_next.layout.shape()) { scale_next.clone() } else { scale_next.contiguous()? };
+            let mut packed_st = backend.alloc_uninit(m * d, self.device())?;
+            let mut scales_st = backend.alloc_uninit(m * (d / 32), self.device())?;
+            backend.rms_gate_res_rms_mod_quant_mxfp8(
+                (&x.storage, &x.layout),
+                (&ov.storage, &ov.layout),
+                (&wov.storage, &wov.layout),
+                (&gv.storage, &gv.layout),
+                &mut x_out_st,
+                Some(((&wnv.storage, &wnv.layout), (&snv.storage, &snv.layout), &mut packed_st, &mut scales_st)),
+                m,
+                d,
+                eps,
+                &stream,
+            )?;
+            let x_out = Tensor::from_parts(Arc::new(x_out_st), Layout::contiguous(self.layout.shape().clone(), dt));
+            let pq = Tensor::from_parts(Arc::new(packed_st), Layout::contiguous(Shape::new(vec![m * d]), DType::U8));
+            let sc = Tensor::from_parts(Arc::new(scales_st), Layout::contiguous(Shape::new(vec![m * (d / 32)]), DType::U8));
+            Ok((x_out, Some((pq, sc))))
+        } else {
+            backend.rms_gate_res_rms_mod_quant_mxfp8(
+                (&x.storage, &x.layout),
+                (&ov.storage, &ov.layout),
+                (&wov.storage, &wov.layout),
+                (&gv.storage, &gv.layout),
+                &mut x_out_st,
+                None,
+                m,
+                d,
+                eps,
+                &stream,
+            )?;
+            let x_out = Tensor::from_parts(Arc::new(x_out_st), Layout::contiguous(self.layout.shape().clone(), dt));
+            Ok((x_out, None))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_qk_norm_rope_inplace(
+        &mut self,
+        norm_q: &Tensor,
+        norm_k: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        s: usize,
+        h: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let dt = self.dtype();
+        if !matches!(dt, DType::F16 | DType::BF16) || d == 0 || d % 64 != 0 || d > 512 {
+            return Err(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: dtype or D"));
+        }
+        if !self.layout.strides().is_contiguous(self.layout.shape()) || self.layout.numel() != s * 3 * h * d {
+            return Err(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: qkv shape/contig"));
+        }
+        if norm_q.dtype() != dt || norm_k.dtype() != dt || norm_q.numel() != d || norm_k.numel() != d {
+            return Err(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: norm_q/k mismatch"));
+        }
+        if cos.dtype() != DType::F32 || sin.dtype() != DType::F32 || cos.numel() != s * (d / 2) || sin.numel() != s * (d / 2) {
+            return Err(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace: cos/sin mismatch"));
+        }
+        let nq = if norm_q.layout.strides().is_contiguous(norm_q.layout.shape()) { norm_q.clone() } else { norm_q.contiguous()? };
+        let nk = if norm_k.layout.strides().is_contiguous(norm_k.layout.shape()) { norm_k.clone() } else { norm_k.contiguous()? };
+        let cv = if cos.layout.strides().is_contiguous(cos.layout.shape()) { cos.clone() } else { cos.contiguous()? };
+        let sv = if sin.layout.strides().is_contiguous(sin.layout.shape()) { sin.clone() } else { sin.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let qkv_layout = self.layout.clone();
+        let qkv_storage = Arc::get_mut(&mut self.storage)
+            .ok_or_else(|| SynaptixError::Other("qkv_qk_norm_rope_inplace: storage aliased".into()))?;
+        backend.qkv_qk_norm_rope_inplace(
+            (qkv_storage, &qkv_layout),
+            (&nq.storage, &nq.layout),
+            (&nk.storage, &nk.layout),
+            (&cv.storage, &cv.layout),
+            (&sv.storage, &sv.layout),
+            s,
+            h,
+            d,
+            eps,
+            &stream,
+        )
+    }
+
     pub fn nvfp4_prescale_quant(&self, target: f32) -> Result<(Tensor, Tensor, Tensor)> {
         let dt = self.dtype();
         let k = *self.dims().last().ok_or(SynaptixError::Unsupported("nvfp4_prescale_quant: scalar"))?;
@@ -2177,6 +2325,27 @@ impl Tensor {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
+    pub fn upsample_nearest2x_nhwc(&self) -> Result<Self> {
+        if self.rank() != 4 {
+            return Err(SynaptixError::Unsupported("upsample_nearest2x_nhwc: rank != 4"));
+        }
+        let d = self.dims();
+        let (b, h, w, c) = (d[0], d[1], d[2], d[3]);
+        let x = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let out_layout =
+            Layout::contiguous(Shape::new(vec![b, h * 2, w * 2, c]), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.upsample_nearest2x_nhwc(
+            (&x.storage, &x.layout),
+            (&mut storage, &out_layout),
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
     pub fn upsample_nearest2d(&self, stride: (usize, usize)) -> Result<Self> {
         if self.rank() != 4 {
             return Err(SynaptixError::Unsupported("upsample_nearest2d: rank != 4"));
@@ -2365,7 +2534,12 @@ impl Tensor {
         in_is_nhwc: bool,
         out_nhwc: bool,
     ) -> Result<Self> {
-        if !matches!(self.dtype(), DType::F16 | DType::BF16) {
+        let ok_dt = match self.dtype() {
+            DType::F16 | DType::BF16 => true,
+            DType::F32 => in_is_nhwc && out_nhwc,
+            _ => false,
+        };
+        if !ok_dt {
             return Err(SynaptixError::Unsupported("try_conv2d_nhwc: dtype"));
         }
         let b = self.dims()[0];
@@ -3222,9 +3396,17 @@ impl Tensor {
         if self.rank() != 4 {
             return Err(SynaptixError::Unsupported("flash_bshd: q rank != 4"));
         }
-        // CPU-ядро читает любые шаги по B/S/H (нужен только единичный шаг по Dh): виды
-        // q/k/v из общей проекции `[B, S, 3, H, Dh]` идут без копий.
-        let pass = |t: &Tensor| t.is_contiguous() || (t.device().is_cpu() && t.layout.strides().as_slice().last() == Some(&1));
+        let pass = |t: &Tensor| {
+            if t.is_contiguous() {
+                return true;
+            }
+            let s = t.layout.strides().as_slice();
+            let dd = t.dims();
+            if t.device().is_cpu() && s.last() == Some(&1) {
+                return true;
+            }
+            t.device().is_cuda() && dd[3] == 256 && s[3] == 1 && s[2] == 256 && s[1] >= (dd[2] * 256) as isize
+        };
         let q = if pass(self) { self.clone() } else { self.contiguous()? };
         let k_c = if pass(k) { k.clone() } else { k.contiguous()? };
         let v_c = if pass(v) { v.clone() } else { v.contiguous()? };

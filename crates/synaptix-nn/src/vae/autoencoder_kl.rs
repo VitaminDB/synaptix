@@ -270,7 +270,7 @@ impl VaeAttention {
     /// q/k/v → внимание → to_out по последовательности `[B, HW, C]`.
     fn core(&self, seq: &Tensor, b: usize, hw: usize, c: usize) -> Result<Tensor> {
         let scale = 1.0 / (self.channels as f32).sqrt();
-        if seq.device().is_cuda() && seq.dtype() == DType::BF16 && c == 512 && std::env::var("SYN_VAE_WIDE_ATTN").as_deref() != Ok("0") {
+        if seq.device().is_cuda() && seq.dtype() == DType::BF16 && c == 512 {
             let (q, k, v) = (self.to_q.forward(seq)?, self.to_k.forward(seq)?, self.to_v.forward(seq)?);
             match q.attention_wide(&k, &v, scale) {
                 Ok(a) => return self.to_out.forward(&a),
@@ -348,11 +348,8 @@ fn upsample_nearest2x(x: &Tensor) -> Result<Tensor> {
     xh.contiguous()
 }
 
-/// VAE в NHWC целиком (CUDA, F16/BF16): перестановка раскладки только на
-/// входе и выходе, свёртки NHWC→NHWC со слитыми bias и остатком.
-/// `SYN_VAE_NHWC=0` — прежний NCHW-путь.
 fn nhwc_on(x: &Tensor) -> bool {
-    x.device().is_cuda() && matches!(x.dtype(), DType::F16 | DType::BF16) && std::env::var("SYN_VAE_NHWC").as_deref() != Ok("0")
+    x.device().is_cuda() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
 }
 
 fn to_nhwc(x: &Tensor) -> Result<Tensor> {
@@ -371,8 +368,12 @@ fn to_nchw(x: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// Ближайший ×2 по H и W в NHWC.
 fn upsample_nearest2x_nhwc(x: &Tensor) -> Result<Tensor> {
+    match x.upsample_nearest2x_nhwc() {
+        Ok(out) => return Ok(out),
+        Err(SynaptixError::Unsupported(_)) | Err(SynaptixError::NonContiguous) => {}
+        Err(e) => return Err(e),
+    }
     let d = x.dims();
     let (b, h, w, c) = (d[0], d[1], d[2], d[3]);
     let xw = x.reshape(vec![b, h, w, 1, c])?;
@@ -486,12 +487,12 @@ impl AutoencoderKlDecoder {
     /// (raw `decoder` output, как `AutoencoderKL.decode(z).sample` — без
     /// деления на `scaling_factor`, это делает пайплайн).
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
-        let z = match &self.post_quant_conv {
-            Some(pq) => pq.forward(z)?,
-            None => z.clone(),
-        };
-        if nhwc_on(&z) {
-            let mut h = self.conv_in.forward_nhwc(&to_nhwc(&z)?, None)?;
+        if nhwc_on(z) {
+            let mut h = to_nhwc(z)?;
+            if let Some(pq) = &self.post_quant_conv {
+                h = pq.forward_nhwc(&h, None)?;
+            }
+            h = self.conv_in.forward_nhwc(&h, None)?;
             h = self.mid_resnet1.forward_nhwc(&h)?;
             h = self.mid_attn.forward_nhwc(&h)?;
             h = self.mid_resnet2.forward_nhwc(&h)?;
@@ -506,6 +507,10 @@ impl AutoencoderKlDecoder {
             let h = self.conv_norm_out.forward_nhwc(&h, true)?;
             return self.conv_out.forward(&to_nchw(&h)?);
         }
+        let z = match &self.post_quant_conv {
+            Some(pq) => pq.forward(z)?,
+            None => z.clone(),
+        };
         let mut h = self.conv_in.forward(&z)?;
         h = self.mid_resnet1.forward(&h)?;
         h = self.mid_attn.forward(&h)?;

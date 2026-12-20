@@ -123,14 +123,21 @@ struct Layer {
 }
 
 impl Layer {
-    /// `quant` — держать матрицы в этом формате (на CUDA): вес читается в
-    /// F16 и квантуется заново (повторный квант MXFP8 даёт те же байты).
     fn load(w: &Weights, cfg: &TextEncoderConfig, idx: usize, dev: Device, dt: DType, quant: Option<DType>) -> Result<Self> {
         let p = format!("{}.layers.{idx}", cfg.prefix());
         let t = |n: &str| w.get(&format!("{p}.{n}"), dev, dt);
         let q = quant.filter(|q| q.is_quantized() && dev.is_cuda());
         let l = |n: &str| match q {
-            Some(q) => QuantLinear::build(w.get(&format!("{p}.{n}.weight"), dev, DType::F16)?, None, q, dt),
+            Some(qd) => {
+                let key = format!("{p}.{n}.weight");
+                if let Some(res) = w.get_quant(&key, dev) {
+                    let qw = res?;
+                    if qw.dtype() == qd {
+                        return Ok(QuantLinear::Quant { w: qw, bias: None });
+                    }
+                }
+                QuantLinear::build(w.get(&key, dev, DType::F16)?, None, qd, dt)
+            }
             None => QuantLinear::build(t(&format!("{n}.weight"))?, None, dt, dt),
         };
         Ok(Self {

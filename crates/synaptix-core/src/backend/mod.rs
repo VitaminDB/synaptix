@@ -747,6 +747,56 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("silu_mul_quant_mxfp8 не поддержан этим backend"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn rms_w_scale_quant_mxfp8(
+        &self,
+        _x: (&Storage, &Layout),
+        _w: (&Storage, &Layout),
+        _scale: (&Storage, &Layout),
+        _packed_out: &mut Storage,
+        _scales_out: &mut Storage,
+        _m: usize,
+        _d: usize,
+        _eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("rms_w_scale_quant_mxfp8 unsupported"))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn rms_gate_res_rms_mod_quant_mxfp8(
+        &self,
+        _x: (&Storage, &Layout),
+        _o: (&Storage, &Layout),
+        _w_o: (&Storage, &Layout),
+        _gate_raw: (&Storage, &Layout),
+        _x_out: &mut Storage,
+        _next: Option<((&Storage, &Layout), (&Storage, &Layout), &mut Storage, &mut Storage)>,
+        _m: usize,
+        _d: usize,
+        _eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("rms_gate_res_rms_mod_quant_mxfp8 unsupported"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_qk_norm_rope_inplace(
+        &self,
+        _qkv: (&mut Storage, &Layout),
+        _norm_q: (&Storage, &Layout),
+        _norm_k: (&Storage, &Layout),
+        _cos: (&Storage, &Layout),
+        _sin: (&Storage, &Layout),
+        _s: usize,
+        _h: usize,
+        _d: usize,
+        _eps: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("qkv_qk_norm_rope_inplace unsupported"))
+    }
+
     /// Предмасштаб + NVFP4-квант активации `x [m, k]` (F16|BF16): шкала
     /// `max|x|/target + MIN_POSITIVE` (скаляр dtype входа → `scale_out`),
     /// квант `round(x/шкала)` (бит-в-бит с abs→max→recip→broadcast_mul→квант).
@@ -2399,6 +2449,15 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("upsample_nearest2x не поддержан этим backend"))
+    }
+
+    fn upsample_nearest2x_nhwc(
+        &self,
+        _input: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("upsample_nearest2x_nhwc unsupported"))
     }
 
     fn upsample_nearest2d(

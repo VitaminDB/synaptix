@@ -15,6 +15,9 @@ pub struct Upsample2xKernels {
     f32: CudaFunction,
     f16: CudaFunction,
     bf16: CudaFunction,
+    nhwc_f32: CudaFunction,
+    nhwc_f16: CudaFunction,
+    nhwc_bf16: CudaFunction,
     nd_f32: CudaFunction,
     nd_f16: CudaFunction,
     nd_bf16: CudaFunction,
@@ -43,6 +46,9 @@ impl Upsample2xKernels {
             f32: load_fn(&module, "upsample_nearest2x_f32")?,
             f16: load_fn(&module, "upsample_nearest2x_f16")?,
             bf16: load_fn(&module, "upsample_nearest2x_bf16")?,
+            nhwc_f32: load_fn(&module, "upsample_nearest2x_nhwc_f32")?,
+            nhwc_f16: load_fn(&module, "upsample_nearest2x_nhwc_f16")?,
+            nhwc_bf16: load_fn(&module, "upsample_nearest2x_nhwc_bf16")?,
             nd_f32: load_fn(&module, "upsample_nearest2d_f32")?,
             nd_f16: load_fn(&module, "upsample_nearest2d_f16")?,
             nd_bf16: load_fn(&module, "upsample_nearest2d_bf16")?,
@@ -123,6 +129,80 @@ pub fn run_upsample2x_u8(
         other => {
             return Err(SynaptixError::Cuda(format!(
                 "upsample2x: unsupported dtype {other:?}"
+            )))
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_upsample2x_nhwc_u8(
+    kernels: &Upsample2xKernels,
+    stream: &Arc<CudaStream>,
+    input: &CudaSlice<u8>,
+    input_off: usize,
+    output: &mut CudaSlice<u8>,
+    output_off: usize,
+    b: u32,
+    h: u32,
+    w: u32,
+    c: u32,
+    dtype: DType,
+) -> Result<()> {
+    let n_in = (b as usize) * (h as usize) * (w as usize) * (c as usize);
+    let n_out = n_in * 4;
+    if n_out == 0 {
+        return Ok(());
+    }
+    let esz = (dtype.size_in_bits() / 8) as usize;
+    let vec_n = 16 / esz;
+    let work = if (c as usize) % vec_n == 0 && input_off % 16 == 0 && output_off % 16 == 0 {
+        n_out / vec_n
+    } else {
+        n_out
+    };
+    const BLOCK: u32 = 256;
+    let grid = ((work as u64).div_ceil(BLOCK as u64).min(65535) as u32).max(1);
+    let cfg = LaunchConfig {
+        grid_dim: (grid, 1, 1),
+        block_dim: (BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let (b_i, h_i, w_i, c_i) = (b as i32, h as i32, w as i32, c as i32);
+    macro_rules! go {
+        ($t:ty, $func:expr) => {{
+            let in_v = unsafe {
+                input
+                    .slice(input_off..input_off + n_in * esz)
+                    .transmute::<$t>(n_in)
+                    .ok_or_else(|| SynaptixError::Cuda("upsample2x_nhwc: transmute input".into()))?
+            };
+            let mut out_s = output.slice_mut(output_off..output_off + n_out * esz);
+            let mut out_v = unsafe {
+                out_s
+                    .transmute_mut::<$t>(n_out)
+                    .ok_or_else(|| SynaptixError::Cuda("upsample2x_nhwc: transmute output".into()))?
+            };
+            let mut bld = stream.launch_builder($func);
+            bld.arg(&in_v)
+                .arg(&mut out_v)
+                .arg(&b_i)
+                .arg(&h_i)
+                .arg(&w_i)
+                .arg(&c_i);
+            unsafe {
+                bld.launch(cfg)
+                    .map_err(|e| SynaptixError::Cuda(format!("launch upsample2x_nhwc: {e:?}")))?;
+            }
+        }};
+    }
+    match dtype {
+        DType::F32 => go!(f32, &kernels.nhwc_f32),
+        DType::F16 => go!(f16, &kernels.nhwc_f16),
+        DType::BF16 => go!(bf16, &kernels.nhwc_bf16),
+        other => {
+            return Err(SynaptixError::Cuda(format!(
+                "upsample2x_nhwc: unsupported dtype {other:?}"
             )))
         }
     }

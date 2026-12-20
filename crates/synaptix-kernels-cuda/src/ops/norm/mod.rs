@@ -6,4 +6,5 @@ pub mod rms_mod_quant;
 pub mod rms_residual;
 pub mod seg_mod;
 pub mod dit_mod;
+pub mod dit_rms;
 pub mod chan_mod;

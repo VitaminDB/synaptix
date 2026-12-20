@@ -13,6 +13,7 @@ use synaptix_bundle::{Bundle, ChunkType};
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::error::SynaptixError;
+use synaptix_core::tensor::quant::QuantWeight;
 use synaptix_core::tensor::Tensor;
 use synaptix_io::weights::safetensors::{scan_shards, SafetensorsLoader};
 use synaptix_io::weights::WeightLoader;
@@ -129,11 +130,62 @@ pub struct Weights {
 }
 
 impl Weights {
-    /// Тензор в `dtype` на `device`.
     pub fn get(&self, name: &str, device: Device, dtype: DType) -> Result<Tensor, SynaptixError> {
         self.loader
             .load_to(name, device, dtype)
             .map_err(|e| SynaptixError::Other(format!("load '{name}': {e}")))
+    }
+
+    pub fn get_quant(&self, name: &str, device: Device) -> Option<Result<QuantWeight, SynaptixError>> {
+        self.loader
+            .load_quant(name, device)
+            .map(|r| r.map_err(|e| SynaptixError::Other(format!("load_quant '{name}': {e}"))))
+    }
+
+    pub fn get_quant_cat(&self, names: &[&str], device: Device, want_quant: DType) -> Option<Result<QuantWeight, SynaptixError>> {
+        if want_quant != DType::MXFP8 || names.is_empty() {
+            return None;
+        }
+        let mut total_n = 0usize;
+        let mut k_common: Option<usize> = None;
+        let mut parts: Vec<(&[u8], &[u8])> = Vec::with_capacity(names.len());
+        for &name in names {
+            let info = self.loader.tensor_info(name)?;
+            if info.dtype != DType::MXFP8 || info.shape.len() != 2 {
+                return None;
+            }
+            let (n, k) = (info.shape[0], info.shape[1]);
+            if k == 0 || k % 32 != 0 {
+                return None;
+            }
+            if let Some(kc) = k_common {
+                if kc != k {
+                    return None;
+                }
+            } else {
+                k_common = Some(k);
+            }
+            let (p, _, _) = self.loader.raw_bytes(&format!("{name}.qpacked"))?;
+            let (s, _, _) = self.loader.raw_bytes(&format!("{name}.qscales"))?;
+            if p.len() != n * k || s.len() != n * (k / 32) {
+                return None;
+            }
+            total_n += n;
+            parts.push((p, s));
+        }
+        let k = k_common?;
+        let mut packed = Vec::with_capacity(total_n * k);
+        let mut scales = Vec::with_capacity(total_n * (k / 32));
+        for (p, s) in parts {
+            packed.extend_from_slice(p);
+            scales.extend_from_slice(s);
+        }
+        let res = (|| -> Result<QuantWeight, SynaptixError> {
+            let pt = Tensor::from_raw_slice(&packed, vec![packed.len()], DType::U8, device)?;
+            let st = Tensor::from_raw_slice(&scales, vec![scales.len()], DType::U8, device)?;
+            QuantWeight::new(pt.storage_arc(), st.storage_arc(), DType::MXFP8, total_n, k)
+        })();
+        Some(res)
     }
 
     pub fn names(&self) -> Vec<String> {

@@ -94,6 +94,50 @@ __device__ __forceinline__ void pixel_shuffle_crop_bias_impl(
     }
 }
 
+template <typename T>
+__device__ __forceinline__ void upsample_nearest2x_nhwc_impl(
+    const T* __restrict__ input, T* __restrict__ output,
+    int B, int H, int W, int C
+) {
+    constexpr int VEC = 16 / (int)sizeof(T);
+    int Ho = H * 2;
+    int Wo = W * 2;
+    if ((C % VEC) == 0 && (((unsigned long long)input & 15ULL) == 0) && (((unsigned long long)output & 15ULL) == 0)) {
+        int Cv = C / VEC;
+        long long total = (long long)B * Ho * Wo * Cv;
+        long long step = (long long)gridDim.x * blockDim.x;
+        const uint4* in4 = reinterpret_cast<const uint4*>(input);
+        uint4* out4 = reinterpret_cast<uint4*>(output);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < total; idx += step) {
+            int cv = (int)(idx % Cv);
+            long long t = idx / Cv;
+            int wo = (int)(t % Wo);
+            t /= Wo;
+            int ho = (int)(t % Ho);
+            int b = (int)(t / Ho);
+            int hi = ho >> 1;
+            int wi = wo >> 1;
+            out4[idx] = in4[(((long long)b * H + hi) * W + wi) * Cv + cv];
+        }
+    } else {
+        long long total = (long long)B * Ho * Wo * C;
+        long long step = (long long)gridDim.x * blockDim.x;
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < total; idx += step) {
+            int c = (int)(idx % C);
+            long long t = idx / C;
+            int wo = (int)(t % Wo);
+            t /= Wo;
+            int ho = (int)(t % Ho);
+            int b = (int)(t / Ho);
+            int hi = ho >> 1;
+            int wi = wo >> 1;
+            output[idx] = input[(((long long)b * H + hi) * W + wi) * C + c];
+        }
+    }
+}
+
 extern "C" __global__ void upsample_nearest2x_f32(
     const float* input, float* output, int B, int C, int H, int W
 ) { upsample_nearest2x_impl<float>(input, output, B, C, H, W); }
@@ -105,6 +149,18 @@ extern "C" __global__ void upsample_nearest2x_f16(
 extern "C" __global__ void upsample_nearest2x_bf16(
     const __nv_bfloat16* input, __nv_bfloat16* output, int B, int C, int H, int W
 ) { upsample_nearest2x_impl<__nv_bfloat16>(input, output, B, C, H, W); }
+
+extern "C" __global__ void upsample_nearest2x_nhwc_f32(
+    const float* input, float* output, int B, int H, int W, int C
+) { upsample_nearest2x_nhwc_impl<float>(input, output, B, H, W, C); }
+
+extern "C" __global__ void upsample_nearest2x_nhwc_f16(
+    const __half* input, __half* output, int B, int H, int W, int C
+) { upsample_nearest2x_nhwc_impl<__half>(input, output, B, H, W, C); }
+
+extern "C" __global__ void upsample_nearest2x_nhwc_bf16(
+    const __nv_bfloat16* input, __nv_bfloat16* output, int B, int H, int W, int C
+) { upsample_nearest2x_nhwc_impl<__nv_bfloat16>(input, output, B, H, W, C); }
 
 extern "C" __global__ void upsample_nearest2d_f32(
     const float* input, float* output, int B, int C, int H, int W, int sh, int sw

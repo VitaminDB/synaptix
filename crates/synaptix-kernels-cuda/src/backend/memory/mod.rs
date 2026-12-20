@@ -854,11 +854,11 @@ impl CudaBackend {
         )
     }
 
-    pub(super) fn upsample_nearest2x_impl(
+    fn upsample_nearest2x_common(
         &self,
         input: (&Storage, &Layout),
         out: (&mut Storage, &Layout),
-        _stream: &Stream,
+        nhwc: bool,
     ) -> Result<()> {
         let (in_st, in_lo) = input;
         let (out_st, _out_lo) = out;
@@ -873,7 +873,6 @@ impl CudaBackend {
             return Err(SynaptixError::NonContiguous);
         }
         let d = in_lo.dims();
-        let (b, c, h, w) = (d[0], d[1], d[2], d[3]);
         let in_buf = in_st
             .as_cuda()
             .ok_or(SynaptixError::Unsupported("cuda upsample2x: in non-cuda"))?;
@@ -886,19 +885,53 @@ impl CudaBackend {
         let out_buf = out_st
             .as_cuda_mut()
             .ok_or(SynaptixError::Unsupported("cuda upsample2x: out non-cuda"))?;
-        crate::ops::conv::layout::upsample::run_upsample2x_u8(
-            &kernels,
-            &stream,
-            in_slice,
-            in_off,
-            out_buf.slice_mut(),
-            0,
-            b as u32,
-            c as u32,
-            h as u32,
-            w as u32,
-            dtype,
-        )
+        if nhwc {
+            crate::ops::conv::layout::upsample::run_upsample2x_nhwc_u8(
+                &kernels,
+                &stream,
+                in_slice,
+                in_off,
+                out_buf.slice_mut(),
+                0,
+                d[0] as u32,
+                d[1] as u32,
+                d[2] as u32,
+                d[3] as u32,
+                dtype,
+            )
+        } else {
+            crate::ops::conv::layout::upsample::run_upsample2x_u8(
+                &kernels,
+                &stream,
+                in_slice,
+                in_off,
+                out_buf.slice_mut(),
+                0,
+                d[0] as u32,
+                d[1] as u32,
+                d[2] as u32,
+                d[3] as u32,
+                dtype,
+            )
+        }
+    }
+
+    pub(super) fn upsample_nearest2x_nhwc_impl(
+        &self,
+        input: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.upsample_nearest2x_common(input, out, true)
+    }
+
+    pub(super) fn upsample_nearest2x_impl(
+        &self,
+        input: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.upsample_nearest2x_common(input, out, false)
     }
 
     pub(super) fn upsample_nearest2d_impl(
