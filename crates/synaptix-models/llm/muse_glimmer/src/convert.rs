@@ -72,7 +72,7 @@ enum Item {
 }
 
 struct Stream {
-    quant: SafetensorsLoader,
+    quant: Option<SafetensorsLoader>,
     bf16: Option<SafetensorsLoader>,
     draft: Option<SafetensorsLoader>,
     plan: Vec<StreamTensor>,
@@ -82,7 +82,7 @@ struct Stream {
 impl Stream {
     fn loader(&self, s: Src) -> Option<&SafetensorsLoader> {
         match s {
-            Src::Quant => Some(&self.quant),
+            Src::Quant => self.quant.as_ref(),
             Src::Bf16 => self.bf16.as_ref(),
             Src::Draft => self.draft.as_ref(),
         }
@@ -304,7 +304,9 @@ pub fn convert(srcs: &Sources, out: &Path, progress: Option<synaptix_bundle::Pro
             bf16_vision += 1;
         }
     }
-    // Драфтер DFlash-2.
+    // Драфтер DFlash-2 — отдельным компонентом `dflash` (как у 1.0).
+    let mut dplan = Vec::new();
+    let mut ditems = Vec::new();
     let mut draft_n = 0usize;
     let mut draft_cfg: Option<Vec<u8>> = None;
     if let (Some(l), Some(dir)) = (&draft, &srcs.draft) {
@@ -318,7 +320,7 @@ pub fn convert(srcs: &Sources, out: &Path, progress: Option<synaptix_bundle::Pro
         let is_dbase = |n: &str| dbases.binary_search_by(|b| b.as_str().cmp(n)).is_ok();
         let pfx = crate::dflash::DFLASH_PREFIX;
         for b in &dbases {
-            push_nvfp4(l, Src::Draft, std::slice::from_ref(b), 0, &format!("{pfx}.{b}.weight"), &mut plan, &mut items, &mut manifest, &mut globals)?;
+            push_nvfp4(l, Src::Draft, std::slice::from_ref(b), 0, &format!("{pfx}.{b}.weight"), &mut dplan, &mut ditems, &mut manifest, &mut globals)?;
             draft_n += 1;
         }
         for n in &dn {
@@ -329,8 +331,8 @@ pub fn convert(srcs: &Sources, out: &Path, progress: Option<synaptix_bundle::Pro
                 continue;
             }
             let (_, dt, shape) = l.raw_bytes(n).ok_or_else(|| format!("{n}: нет метаданных"))?;
-            plan.push(StreamTensor { name: format!("{pfx}.{n}"), dtype: StDtype::from_dtype(dt).ok_or_else(|| format!("{n}: тип {dt:?} не поддержан"))?, shape: shape.to_vec() });
-            items.push(Item::Copy { src: Src::Draft, name: n.clone() });
+            dplan.push(StreamTensor { name: format!("{pfx}.{n}"), dtype: StDtype::from_dtype(dt).ok_or_else(|| format!("{n}: тип {dt:?} не поддержан"))?, shape: shape.to_vec() });
+            ditems.push(Item::Copy { src: Src::Draft, name: n.clone() });
             draft_n += 1;
         }
         draft_cfg = Some(dc);
@@ -346,8 +348,13 @@ pub fn convert(srcs: &Sources, out: &Path, progress: Option<synaptix_bundle::Pro
         }
     }
     let config_json = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
-    let report = ConvertReport { tensors: plan.len(), nvfp4, bf16_vision, draft: draft_n };
-    let stream = Stream { quant, bf16, draft, plan, items };
+    let report = ConvertReport { tensors: plan.len() + dplan.len(), nvfp4, bf16_vision, draft: draft_n };
+    let has_draft = !dplan.is_empty();
+    let stream = Stream { quant: Some(quant), bf16, draft, plan, items };
+    let draft_stream = match (&srcs.draft, has_draft) {
+        (Some(dir), true) => Some(Stream { quant: None, bf16: None, draft: Some(open(dir)?), plan: dplan, items: ditems }),
+        _ => None,
+    };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("quant_manifest: {e}"))?;
     let globals_bytes = serde_json::to_vec_pretty(&globals).map_err(|e| format!("quant_globals: {e}"))?;
     let bundle_id = out.file_stem().and_then(|s| s.to_str()).unwrap_or("muse-glimmer-1.5").to_string();
@@ -355,7 +362,11 @@ pub fn convert(srcs: &Sources, out: &Path, progress: Option<synaptix_bundle::Pro
         .arch("muse_glimmer")
         .require_capability(CAP_QUANT_WEIGHTS)
         .require_capability(CAP_QUANT_GLOBALS)
-        .add_tensor_stream("main", Box::new(stream))
+        .add_tensor_stream("main", Box::new(stream));
+    if let Some(ds) = draft_stream {
+        b = b.add_tensor_stream(crate::dflash::DFLASH_COMPONENT, Box::new(ds));
+    }
+    let mut b = b
         .add_file_bytes(quant_layout::MANIFEST_NAME, manifest_bytes, FileTag::Inference)
         .and_then(|b| b.add_file_bytes(quant_layout::GLOBALS_NAME, globals_bytes, FileTag::Inference))
         .and_then(|b| b.add_file_bytes("config.json", config_json, FileTag::Inference))

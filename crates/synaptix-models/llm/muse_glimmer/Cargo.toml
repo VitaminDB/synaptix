@@ -22,5 +22,6 @@ serde              = { workspace = true }
 serde_json         = { workspace = true }
 
 [dev-dependencies]
+synaptix-nn = { workspace = true }
 synaptix-kernels-cpu = { workspace = true }
 synaptix-kernels-cuda = { workspace = true }

@@ -3104,6 +3104,12 @@ impl DecoderModel {
         Ok(logits)
     }
 
+    /// Сырые логиты головы — без масштаба и softcap (селектор DFlash-2
+    /// считает решётку по ним).
+    pub fn lm_head_raw(&self, x: &Tensor) -> Result<Tensor, ModelError> {
+        prof(self.device, "lm_head", || self.lm_head.forward(x))
+    }
+
     pub fn head_at(&self, hidden: &Tensor, idx: usize) -> Result<Tensor, ModelError> {
         let row = self.normed_at(hidden, idx)?;
         self.lm_head_forward(&row)

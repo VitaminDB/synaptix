@@ -976,11 +976,10 @@ impl MusePipeline {
             } else {
                 (ctx_taps.clone(), ctx_pos)
             };
-            let dlogits = no_grad(|| {
-                dflash.draft_logits(&self.model, &mut *dcache, &draft_ctx, draft_pos, anchor)
+            let mut draft = no_grad(|| {
+                dflash.draft_tokens(&self.model, &mut *dcache, &draft_ctx, draft_pos, anchor)
             })
             .map_err(|e| PipelineError::Forward(format!("dflash draft: {e}")))?;
-            let mut draft = argmax_rows(&dlogits)?;
             draft.truncate(draft_len.min(budget));
             stats.steps += 1;
             stats.drafted += draft.len();
@@ -1042,6 +1041,15 @@ impl MusePipeline {
         }
         let decode_ms = dec_t0.elapsed().as_millis();
         let new_tokens = out.len();
+        if std::env::var("SYN_DFLASH_DEBUG").is_ok() {
+            eprintln!(
+                "[dflash] шагов {}, предложено {}, принято {} ({:.1} ток/шаг)",
+                stats.steps,
+                stats.drafted,
+                stats.accepted,
+                (stats.accepted + stats.steps) as f32 / stats.steps.max(1) as f32
+            );
+        }
         Ok((
             out,
             GenerationStats { prompt_tokens: l, new_tokens, prefill_ms, decode_ms },
