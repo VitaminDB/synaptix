@@ -1102,6 +1102,8 @@ enum Commands {
         no_kv_cache: bool,
         #[arg(long, default_value = "auto", help = "Ideogram 4.6: улучшатель промпта (простой текст → JSON-описание): auto — если рядом его бандл | on | off")]
         magic_prompt: String,
+        #[arg(long, default_value_t = false, help = "Ideogram 4.6: не возвращать из исходника неизменённые пиксели правки")]
+        no_snapback: bool,
     },
     /// Карта глубины Depth Anything V2: картинка → PNG (ближе — светлее).
     Depth {
@@ -1744,7 +1746,7 @@ fn main() -> ExitCode {
         Commands::Imagine {
             model, prompt, output, negative, steps, cfg, height, width, seed, device, compute_dtype,
             quant, storage_dtype, image, resolution, init_image, strength, fit, memory, t5_len,
-            no_kv_cache, magic_prompt,
+            no_kv_cache, magic_prompt, no_snapback,
         } => imagine::run(imagine::ImagineArgs {
             model,
             prompt,
@@ -1768,6 +1770,7 @@ fn main() -> ExitCode {
             t5_len,
             no_kv_cache,
             magic_prompt,
+            no_snapback,
         }),
         Commands::Depth { model, image, output, device } => imagine::run_depth(&model, &image, &output, &device),
         Commands::Svg { model, image, output, max_tokens, temperature, top_p, seed, device } => {

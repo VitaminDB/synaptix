@@ -44,6 +44,8 @@ pub struct ImageRequest {
     pub quant: Option<String>,
     /// Ideogram: улучшатель промпта (`None` — по умолчанию включён).
     pub magic_prompt: Option<bool>,
+    /// Ideogram: возврат неизменённых пикселей правки (`None` — включён).
+    pub snapback: Option<bool>,
 }
 
 pub struct ImageOutput {
@@ -127,6 +129,7 @@ pub fn generate(model: &Path, device: Device, req: &ImageRequest, progress: &mut
     let _status = synaptix_core::gen_status::Scope::new("подготовка модели");
     let m = crate::image_stages::open(model, device, req.quant.as_deref())?
         .with_magic_prompt(req.magic_prompt.unwrap_or(true))
+        .with_snapback(req.snapback.unwrap_or(true))
         .with_magic_hints(req.width.zip(req.height), req.seed);
     let family = m.family;
     synaptix_core::gen_status::phase("кодирование текста");

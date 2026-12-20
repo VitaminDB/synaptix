@@ -297,6 +297,13 @@ pub fn param_schema(task: Task, arch: &str, id: &str, path: Option<&Path>) -> Ve
                             ParamKind::Bool,
                             Some(ParamValue::Bool(true)),
                         ),
+                        spec(
+                            "snapback",
+                            "Сохранять неизменённое",
+                            "У правки пиксели, которые модель не меняла, берутся из исходника бит в бит (мелкие правки вроде отдельных снежинок могут пропасть — тогда выключить)",
+                            ParamKind::Bool,
+                            Some(ParamValue::Bool(true)),
+                        ),
                         seed(),
                     ]
                 }

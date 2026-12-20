@@ -30,6 +30,8 @@ pub struct ImagineArgs {
     pub no_kv_cache: bool,
     /// Ideogram 4.6: улучшатель промпта — auto | on | off.
     pub magic_prompt: String,
+    /// Ideogram 4.6: не возвращать неизменённые пиксели из исходника.
+    pub no_snapback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +280,10 @@ fn run_ideogram(args: ImagineArgs) -> R<()> {
         let own = (args.width.unwrap_or(0), args.height.unwrap_or(0)) == (0, 0);
         if own || image_size(src) == (width, height) {
             let (w, h) = image_size(src);
-            image = snapback(&resize_bicubic(&image, w, h)?, src)?;
+            image = resize_bicubic(&image, w, h)?;
+            if !args.no_snapback {
+                image = snapback(&image, src)?;
+            }
         }
     }
     finish(&image, &args.output, "Ideogram 4.6", started)

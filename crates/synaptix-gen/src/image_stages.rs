@@ -40,6 +40,8 @@ pub struct ImageModel {
     /// Ideogram: улучшатель промпта (если его бандл рядом), размер выхода —
     /// для соотношения сторон в брифе, зерно сэмплинга улучшателя.
     magic_prompt: bool,
+    /// Ideogram: возвращать из исходника пиксели, которые правка не тронула.
+    snapback: bool,
     aspect: Option<(usize, usize)>,
     magic_seed: u64,
     inner: Inner,
@@ -167,8 +169,8 @@ pub enum Latent {
         steps: usize,
         label: String,
         /// Ideogram: исходник первого референса — выход приводится к его
-        /// размеру, и пиксели, которые правка не тронула, берутся из него.
-        restore: Option<Tensor>,
+        /// размеру и (флаг) пиксели, которые правка не тронула, берутся из него.
+        restore: Option<(Tensor, bool)>,
     },
 }
 
@@ -245,6 +247,7 @@ pub fn open(path: &Path, device: Device, quant: Option<&str>) -> R<ImageModel> {
         resolution: synaptix_image_qwen21::model::DEFAULT_RESOLUTION,
         fp8_attention,
         magic_prompt: true,
+        snapback: true,
         aspect: None,
         magic_seed: 0,
         inner,
@@ -273,6 +276,12 @@ impl ImageModel {
     /// лежит рядом с моделью).
     pub fn with_magic_prompt(mut self, on: bool) -> Self {
         self.magic_prompt = on;
+        self
+    }
+
+    /// Ideogram: возврат неизменённых пикселей из исходника (по умолчанию да).
+    pub fn with_snapback(mut self, on: bool) -> Self {
+        self.snapback = on;
         self
     }
 
@@ -443,7 +452,7 @@ impl ImageModel {
             _ => None,
         };
         let steps_or = |d: usize| o.steps.filter(|&s| s > 0).unwrap_or(d);
-        let mut restore: Option<Tensor> = None;
+        let mut restore: Option<(Tensor, bool)> = None;
         if let (Some(r), Inner::Sdxl(_) | Inner::Flux(_)) = (refs, &self.inner) {
             let _ = r;
             return Err(format!("{}: референсы не поддерживаются", self.name()));
@@ -593,7 +602,7 @@ impl ImageModel {
                 // Без своего размера выход правки — размера исходника.
                 let first = refs.and_then(|x| x.pics.rgb().ok()).and_then(|p| p.first().cloned());
                 if (rw, rh) == (0, 0) || first.as_ref().map(image_size) == Some((width, height)) {
-                    restore = first;
+                    restore = first.map(|src| (src, self.snapback));
                 }
                 let steps = steps_or(DEFAULT_STEPS);
                 let rt = r.map(|r| r.num_tokens()).unwrap_or(0);
@@ -624,10 +633,14 @@ impl ImageModel {
                 use synaptix_image_ideogram::snapback::{resize_bicubic, snapback};
                 let image = m.decode(latent).map_err(err)?;
                 match restore {
-                    Some(src) => {
+                    Some((src, snap)) => {
                         let (w, h) = image_size(src);
                         let image = resize_bicubic(&image, w, h).map_err(err)?;
-                        snapback(&image, src).map_err(err)
+                        if *snap {
+                            snapback(&image, src).map_err(err)
+                        } else {
+                            Ok(image)
+                        }
                     }
                     None => Ok(image),
                 }
