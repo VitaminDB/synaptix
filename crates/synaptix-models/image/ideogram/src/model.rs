@@ -23,7 +23,7 @@ use synaptix_tokenizer::{HfTokenizer, Tokenizer};
 
 use crate::config::{
     check_image_size, snap_reference_size, IdeogramConfig, ACTIVATION_LAYERS, DEFAULT_STEPS, IMAGE_POSITION_OFFSET,
-    MAX_REFERENCE_TOKENS, MAX_TEXT_TOKENS, OUT_PX, REF_PX, SCHEDULE_ALPHA, SCHEDULE_MU, SCHEDULE_STD,
+    MAX_REFERENCE_TOKENS, MAX_TEXT_TOKENS, MIN_IMAGE_SIDE, OUT_PX, REF_PX, SCHEDULE_ALPHA, SCHEDULE_MU, SCHEDULE_STD,
 };
 use crate::schedule::LogitNormalSchedule;
 use crate::transformer::{build_rope, IdeogramTransformer, Inputs, Placement, Pos};
@@ -401,10 +401,15 @@ impl IdeogramModel {
         Ok(t)
     }
 
-    /// Размер выхода по умолчанию: у правки — первый референс (по сетке),
-    /// иначе 1024×1024.
+    /// Размер выхода по умолчанию: у правки — пропорции первого референса,
+    /// но не больше 1024² по площади (фото с телефона в полный размер — минуты
+    /// денойза и нехватка памяти в VAE; к размеру исходника выход и так
+    /// приводится после декодера), иначе 1024×1024.
     pub fn default_size(refs: Option<&IdeogramReferences>) -> (usize, usize) {
-        refs.and_then(|r| r.first_size()).unwrap_or((1024, 1024))
+        const MAX_AREA: f64 = 1024.0 * 1024.0;
+        let Some((w, h)) = refs.and_then(|r| r.first_size()) else { return (1024, 1024) };
+        let k = (MAX_AREA / (w * h).max(1) as f64).sqrt().min(1.0);
+        (((w as f64 * k) as usize).max(MIN_IMAGE_SIDE), ((h as f64 * k) as usize).max(MIN_IMAGE_SIDE))
     }
 
     /// Денойз → латент `[1, gh, gw, 128]` (F32, CPU). `noise` — заданный шум
@@ -531,6 +536,16 @@ impl IdeogramModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_size_caps_area_keeps_aspect() {
+        let refs = |w: usize, h: usize| IdeogramReferences { tokens: Tensor::zeros((1, 512), DType::F32, Device::Cpu).unwrap(), grids: vec![(h / REF_PX, w / REF_PX)] };
+        let (w, h) = IdeogramModel::default_size(Some(&refs(4320, 3232)));
+        assert!(w * h <= 1024 * 1024 && w * h > 1000 * 1000, "{w}×{h}");
+        assert!((w as f64 / h as f64 - 4320.0 / 3232.0).abs() < 0.01);
+        assert_eq!(IdeogramModel::default_size(Some(&refs(640, 480))), (640, 480));
+        assert_eq!(IdeogramModel::default_size(None), (1024, 1024));
+    }
 
     #[test]
     fn reference_sizes_fit_token_budget() {
