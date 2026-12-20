@@ -24,7 +24,7 @@
 | `lfm3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `ling32` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ✅ | Переведена на `ZeroCopyMirror` + `MoeZeroCopyModel`, свои ядра `fused/ling32/` |
 | `llama` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
-| `mistral5` | Custom | ⏳ | ✅ (`ZeroCopyMirror`) | ⏳ | ⏳ | Mistral 5 Nano: свои ядра `models/mistral5/` (скан GDP последовательный и чанковый через общий GDN, широкий остаток, DSA), спекуляция MTP (по умолчанию выкл.), снимок GDP для префикса; слитых ядер декода и графов пока нет |
+| `mistral5` | Custom | ✅ | ✅ (`ZeroCopyMirror`) | ✅ | ⏳ | Mistral 5 Nano: слитые ядра `models/mistral5/` (`wide_write_read{,2}`, `gdp_scan_gate_norm`, `moe_reduce_norm`, `mqa_decode`, `cache_put_kv`), `dot32_mxfp4` + `relu2c`, LFU-CLOCK + перекрытие `zc_copy` (76 % скрыто), полный CUDA-граф шага (включая DSA), MXFP8 W8A16 `lm_head` F32-out по умолчанию, спекуляция MTP (авто при VRAM ≥ 72 ГБ), снимок GDP для префикса |
 | `muse_glimmer` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `qwen3` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` |
 | `qwen3_next_hybrid` | `DecoderModel` | ✅ | ✅ | ✅ | ⏳ | Общий `DecoderModel` (Gated DeltaNet + GQA) |

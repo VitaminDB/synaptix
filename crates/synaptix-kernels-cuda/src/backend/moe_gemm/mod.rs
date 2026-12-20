@@ -389,7 +389,6 @@ impl CudaBackend {
         if idx_lo.dtype() != DType::U32 {
             return Err(SynaptixError::Unsupported("quant_gemv_indexed: idx должен быть U32"));
         }
-        // Плотные BF16/F16-эксперты (таблица `ExpertTable::build_plain`).
         if matches!(dtype, DType::BF16 | DType::F16) {
             if out_lo.dtype() != dtype {
                 return Err(SynaptixError::Unsupported("plain_gemv_indexed: тип выхода ≠ тип весов"));
@@ -715,6 +714,56 @@ impl CudaBackend {
             inter as u32,
             k as u32,
             rows_per_pair,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn quant_gemv_indexed_relu2c_impl(
+        &self,
+        w_table: &Storage,
+        s_table: &Storage,
+        dtype: DType,
+        idx: (&Storage, &Layout),
+        x: (&Storage, DType),
+        out: (&mut Storage, &Layout),
+        n: usize,
+        k: usize,
+        experts: usize,
+        pairs: usize,
+        rows_per_pair: bool,
+        lim: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        use crate::ops::quant::blockq as bq;
+        if !matches!(dtype, DType::Ggml(synaptix_core::quant::ggml::GgmlType::Mxfp4)) {
+            return Err(SynaptixError::Unsupported("quant_gemv_indexed_relu2c: только MXFP4"));
+        }
+        let bf16 = match x.1 {
+            DType::F16 => false,
+            DType::BF16 => true,
+            _ => return Err(SynaptixError::Unsupported("quant_gemv_indexed_relu2c: x только F16/BF16")),
+        };
+        let (ctx, stream) = ctx_stream_of(w_table, "quant_gemv_indexed_relu2c")?;
+        let kernels = if bf16 {
+            bq::BlockqGemvKernels::for_context_bf16(&ctx)?
+        } else {
+            bq::BlockqGemvKernels::for_context(&ctx)?
+        };
+        bq::blockq_gemv_indexed_relu2c(
+            &kernels,
+            &stream,
+            dtype,
+            dptr(w_table, 0, "quant_gemv_indexed_relu2c: таблица")?,
+            dptr(s_table, 0, "quant_gemv_indexed_relu2c: масштабы")?,
+            dptr(idx.0, 0, "quant_gemv_indexed_relu2c: idx")?,
+            dptr(x.0, 0, "quant_gemv_indexed_relu2c: x")?,
+            dptr(out.0, 0, "quant_gemv_indexed_relu2c: out")?,
+            experts as u32,
+            pairs as u32,
+            n as u32,
+            k as u32,
+            rows_per_pair,
+            lim,
         )
     }
 

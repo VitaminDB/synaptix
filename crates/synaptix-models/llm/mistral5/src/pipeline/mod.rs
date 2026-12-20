@@ -1,10 +1,5 @@
-//! Генерация Mistral 5: токенизатор, сессия, префилл чанками, декод.
-//!
-//! Рекуррентное состояние GDP на произвольную позицию не откатить, поэтому
-//! префикс из кэша берётся целиком (новый промпт продолжает прогнанные
-//! токены) либо от точки возврата: на границе `resume_at` от движка (конец
-//! истории перед ответом) или за 16 токенов до конца промпта снимается снимок
-//! состояний GDP, а KV внимания откатывается укорочением по позиции.
+pub mod mtp;
+pub mod session;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,9 +16,11 @@ use synaptix_tokenizer::hf::HfTokenizer;
 use synaptix_tokenizer::Tokenizer;
 
 use crate::config::Mistral5Config;
-use crate::loader::{LoadError, Mistral5Weights};
 use crate::kern;
-use crate::model::{Mistral5Model, ModelCache};
+use crate::loader::{LoadError, Mistral5Weights};
+use crate::model::{Mistral5Model, Mistral5ModelOptions};
+
+pub use session::Mistral5Session;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
@@ -35,37 +32,20 @@ pub enum PipelineError {
     Model(#[from] ModelError),
 }
 
-/// Наибольший чанк префилла (`SYN_MISTRAL5_CHUNK` — свой).
 pub const PREFILL_CHUNK: usize = 4096;
-
-fn chunk_override() -> Option<usize> {
-    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("SYN_MISTRAL5_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&c| c >= 64))
-}
-
-/// Чанк префилла, который кончается не раньше позиции `end`. Каждый кусок
-/// заново прогоняет через карту все эксперты (кэш экспертов на префилле мал),
-/// поэтому крупный кусок — меньше проходов: на 14K токенов 4096 против 2048 —
-/// 1070 против 790 ток/с. Но оценки индексатора DSA — `[кусок, контекст]` F32,
-/// и на длинном контексте кусок меньше.
-fn prefill_chunk(end: usize) -> usize {
-    if let Some(c) = chunk_override() {
-        return c;
-    }
-    match end {
-        0..=32768 => PREFILL_CHUNK,
-        32769..=65536 => PREFILL_CHUNK / 2,
-        _ => PREFILL_CHUNK / 4,
-    }
-}
-/// Запас VRAM под KV и активации хода.
 const VRAM_RESERVE: usize = 3 << 30;
-/// Потолок кэша экспертов на префилле при zero-copy.
 const ZC_PREFILL_CACHE: usize = 5 << 29;
-/// Остаток кэша экспертов на декоде при zero-copy.
-const ZC_DECODE_CACHE: usize = 256 << 20;
-/// Запас VRAM при раздаче слотов zero-copy.
-const ZC_HEADROOM: usize = 1536 << 20;
+const ZC_DECODE_CACHE: usize = 64 << 20;
+const ZC_HEADROOM: usize = 1024 << 20;
+const MTP_AUTO_MIN_VRAM: usize = 72 << 30;
+
+#[derive(Clone, Debug, Default)]
+pub struct Mistral5LoadOptions {
+    pub max_seq: Option<usize>,
+    pub mtp_depth: Option<usize>,
+    pub prefill_chunk: Option<usize>,
+    pub model: Mistral5ModelOptions,
+}
 
 pub struct Mistral5Pipeline {
     zc: synaptix_llm_common::ZeroCopyMirror,
@@ -77,82 +57,13 @@ pub struct Mistral5Pipeline {
     max_seq: usize,
     vision: Option<crate::vision::Mistral5Vision>,
     has_vision_weights: bool,
-    /// Глубина драфта MTP (0 — без спекуляции).
-    mtp_depth: usize,
+    pub(crate) mtp_depth: usize,
+    prefill_chunk_opt: Option<usize>,
 }
 
 impl synaptix_llm_common::MoeZeroCopyModel for Mistral5Pipeline {
     fn zc_mirror(&self) -> &synaptix_llm_common::ZeroCopyMirror {
         &self.zc
-    }
-}
-
-pub struct Mistral5Session {
-    pub cache: ModelCache,
-    resume_at: Option<usize>,
-    parked: bool,
-    /// Картинки в прогнанных токенах: (начало блока, конец блока, отпечаток).
-    images: Vec<(usize, usize, u64)>,
-    /// Точка возврата: состояния GDP на `snap.len` токенах `cache.ids`.
-    snap: Option<crate::model::GdpSnapshot>,
-}
-
-impl Mistral5Session {
-    pub fn set_resume_at(&mut self, at: Option<usize>) {
-        self.resume_at = at;
-    }
-    pub fn resume_at(&self) -> Option<usize> {
-        self.resume_at
-    }
-    /// Забыть прогнанные токены: следующий ход считается с нуля.
-    pub fn invalidate(&mut self) {
-        self.cache.ids.clear();
-        self.images.clear();
-        self.snap = None;
-    }
-    pub fn is_parked(&self) -> bool {
-        self.parked
-    }
-    /// Увести состояние в RAM (освободить карту под вложенную генерацию).
-    pub fn park_to_host(&mut self) -> Result<usize, PipelineError> {
-        if self.parked {
-            return Ok(0);
-        }
-        let n = self.cache.device_bytes();
-        self.cache.move_to(Device::Cpu)?;
-        self.parked = true;
-        Ok(n)
-    }
-    /// Вернуть состояние на карту.
-    pub fn unpark_to(&mut self, device: Device) -> Result<usize, PipelineError> {
-        if !self.parked {
-            return Ok(0);
-        }
-        self.cache.move_to(device)?;
-        self.parked = false;
-        Ok(self.cache.device_bytes())
-    }
-    pub fn ctx_tokens(&self) -> usize {
-        self.cache.max_seq
-    }
-    pub fn cached_tokens(&self) -> usize {
-        self.cache.seq_len()
-    }
-    pub fn device_bytes(&self) -> usize {
-        if self.parked { 0 } else { self.cache.device_bytes() }
-    }
-    /// Сколько токенов `prompt_ids` можно взять из кэша: весь кэш, если
-    /// промпт его продолжает, иначе до точки возврата, если промпт совпадает
-    /// с кэшем до неё; иначе 0. Хотя бы один токен остаётся новым.
-    pub fn reusable(&self, prompt_ids: &[u32]) -> usize {
-        let ids = &self.cache.ids;
-        if !ids.is_empty() && ids.len() < prompt_ids.len() && prompt_ids[..ids.len()] == ids[..] {
-            return ids.len();
-        }
-        match &self.snap {
-            Some(sn) if sn.len > 0 && sn.len <= ids.len() && sn.len < prompt_ids.len() && prompt_ids[..sn.len] == ids[..sn.len] => sn.len,
-            _ => 0,
-        }
     }
 }
 
@@ -162,8 +73,25 @@ fn expert_cache(device: Device) -> Option<Arc<ExpertCache>> {
     Some(ExpertCache::new(device, bytes))
 }
 
+fn auto_mtp_depth(device: Device, config_depth: usize) -> usize {
+    if config_depth == 0 {
+        return 0;
+    }
+    let Device::Cuda(ord) = device else { return 0 };
+    let total = synaptix_core::device::cuda::mem_info(ord).map(|(_, total)| total).unwrap_or(0);
+    if total >= MTP_AUTO_MIN_VRAM {
+        config_depth
+    } else {
+        0
+    }
+}
+
 impl Mistral5Pipeline {
     pub fn load(path: impl AsRef<Path>, device: Device, max_seq: Option<usize>) -> Result<Self, PipelineError> {
+        Self::load_with_options(path, device, Mistral5LoadOptions { max_seq, ..Default::default() })
+    }
+
+    pub fn load_with_options(path: impl AsRef<Path>, device: Device, opts: Mistral5LoadOptions) -> Result<Self, PipelineError> {
         let path = path.as_ref().to_path_buf();
         let le = |e: LoadError| PipelineError::Load(e.to_string());
         let w = Mistral5Weights::open(&path).map_err(le)?;
@@ -182,15 +110,15 @@ impl Mistral5Pipeline {
         };
         let t0 = Instant::now();
         let guard = synaptix_core::device::cuda::WeightsAllocGuard::for_device(device);
-        let mut model = no_grad(|| Mistral5Model::build(&w, device, cache, source, chunk_override().unwrap_or(PREFILL_CHUNK)))?;
-        // MTP: `SYN_MISTRAL5_MTP=0` — выключить, `=N` — своя глубина драфта.
-        let mtp_depth = match std::env::var("SYN_MISTRAL5_MTP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        let chunk = opts.prefill_chunk.filter(|&c| c >= 64).unwrap_or(PREFILL_CHUNK);
+        let mut model = no_grad(|| Mistral5Model::build_with_options(&w, device, cache, source, chunk, opts.model))?;
+        let requested_mtp = match opts.mtp_depth {
             Some(d) => d.min(w.config.mtp_depth.max(1) * 2),
-            None => w.config.mtp_depth,
+            None => auto_mtp_depth(device, w.config.mtp_depth),
         };
-        let mtp_depth = if mtp_depth > 0 && Mistral5Model::mtp_present(&w) {
+        let mtp_depth = if requested_mtp > 0 && Mistral5Model::mtp_present(&w) {
             no_grad(|| model.load_mtp(&w))?;
-            mtp_depth
+            requested_mtp
         } else {
             0
         };
@@ -217,9 +145,32 @@ impl Mistral5Pipeline {
         if mtp_depth > 0 {
             eprintln!("[mistral5] спекуляция MTP: глубина драфта {mtp_depth}");
         }
-        let max_seq = max_seq.unwrap_or(32768).min(w.config.max_positions);
+        let max_seq = opts.max_seq.unwrap_or(32768).min(w.config.max_positions);
         let has_vision_weights = crate::vision::Mistral5Vision::present(&w);
-        Ok(Self { zc, model, tokenizer, chat_template: w.chat_template.clone(), config: w.config.clone(), path, max_seq, vision: None, has_vision_weights, mtp_depth })
+        Ok(Self {
+            zc,
+            model,
+            tokenizer,
+            chat_template: w.chat_template.clone(),
+            config: w.config.clone(),
+            path,
+            max_seq,
+            vision: None,
+            has_vision_weights,
+            mtp_depth,
+            prefill_chunk_opt: opts.prefill_chunk.filter(|&c| c >= 64),
+        })
+    }
+
+    fn prefill_chunk(&self, end: usize) -> usize {
+        if let Some(c) = self.prefill_chunk_opt {
+            return c;
+        }
+        match end {
+            0..=32768 => PREFILL_CHUNK,
+            32769..=65536 => PREFILL_CHUNK / 2,
+            _ => PREFILL_CHUNK / 4,
+        }
     }
 
     pub fn placement_probe(&self) -> Option<synaptix_llm_common::placement::PlacementProbe> {
@@ -230,7 +181,6 @@ impl Mistral5Pipeline {
         self.zc.progress()
     }
 
-    /// Раздать слоты zero-copy (на первом декоде): свободная VRAM за вычетом запаса.
     pub fn size_zc_pool(&self) {
         let Some(pool) = self.zc.pool() else { return };
         if pool.slots_per_layer() != 0 {
@@ -246,7 +196,7 @@ impl Mistral5Pipeline {
         let layers = self.model.n_moe().max(1);
         let fallback = (2 * c.moe.latent * c.moe.expert_hidden) * 17 / 32;
         let per_expert = self.zc.progress().map(|(_, total)| total / (layers * c.moe.experts).max(1)).filter(|&b| b > 0).unwrap_or(fallback);
-        let slots = (free.saturating_sub(ZC_HEADROOM + (768 << 20)) / layers / per_expert.max(1)).min(c.moe.experts);
+        let slots = (free.saturating_sub(ZC_HEADROOM) / layers / per_expert.max(1)).min(c.moe.experts);
         pool.set_slots_per_layer(slots);
         eprintln!("[mistral5] zero-copy: слотов {slots} на слой ({:.1} ГБ)", (slots * layers * per_expert) as f64 / (1u64 << 30) as f64);
     }
@@ -284,17 +234,14 @@ impl Mistral5Pipeline {
         }
     }
 
-    /// Есть ли башня зрения в бандле.
     pub fn has_vision_weights(&self) -> bool {
         self.has_vision_weights
     }
 
-    /// Башня зрения в памяти устройства.
     pub fn has_vision(&self) -> bool {
         self.vision.is_some()
     }
 
-    /// Догрузить башню зрения (`Ok(false)` — её нет в бандле).
     pub fn load_vision(&mut self) -> Result<bool, PipelineError> {
         if self.vision.is_some() {
             return Ok(true);
@@ -311,7 +258,6 @@ impl Mistral5Pipeline {
         Ok(true)
     }
 
-    /// Отпустить башню зрения.
     pub fn release_vision(&mut self) {
         if self.vision.take().is_some() {
             if let Device::Cuda(o) = self.model.device {
@@ -320,8 +266,6 @@ impl Mistral5Pipeline {
         }
     }
 
-    /// Признаки картинки `[rows·cols, H]` и её сетка `(rows, cols)`.
-    /// `max_tokens` — потолок длины блока в промпте (картинка уменьшается).
     pub fn encode_image(&self, path: &Path, max_tokens: Option<usize>) -> Result<(Tensor, (usize, usize)), PipelineError> {
         let v = self.vision.as_ref().ok_or_else(|| PipelineError::Load("башня зрения не загружена".into()))?;
         let p = crate::vision::prepare(path, v.config(), max_tokens)?;
@@ -329,8 +273,6 @@ impl Mistral5Pipeline {
         Ok((f, (p.rows, p.cols)))
     }
 
-    /// Блок картинки в тексте промпта: `([IMG]·cols + [IMG_BREAK])·rows`,
-    /// последний разрыв — `[IMG_END]`.
     pub fn image_block(&self, rows: usize, cols: usize) -> String {
         let row = format!("{}[IMG_BREAK]", "[IMG]".repeat(cols));
         let mut s = row.repeat(rows);
@@ -342,10 +284,9 @@ impl Mistral5Pipeline {
     }
 
     pub fn new_session(&self, ctx: usize) -> Result<Mistral5Session, PipelineError> {
-        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false, images: Vec::new(), snap: None })
+        Ok(Mistral5Session::new(self.model.make_cache(ctx.max(2))?))
     }
 
-    /// Увеличить ёмкость сессии (KV переносится, состояние GDP сохраняется).
     pub fn grow_session(&self, s: &mut Mistral5Session, ctx: usize) -> Result<(), PipelineError> {
         if ctx > s.cache.max_seq {
             self.model.grow_cache(&mut s.cache, ctx)?;
@@ -353,20 +294,10 @@ impl Mistral5Pipeline {
         Ok(())
     }
 
-    /// Префилл промпта (с продолжением кэша): логиты последней позиции `[1, V]`
-    /// F32 и сколько токенов взято из кэша.
     pub fn prefill(&self, s: &mut Mistral5Session, prompt_ids: &[u32], sink: &mut dyn StreamSink) -> Result<(Tensor, usize), PipelineError> {
         self.prefill_media(s, prompt_ids, None, sink).map(|(l, r, _)| (l, r))
     }
 
-    /// [`Self::prefill`] с картинками: `media` — признаки всех картинок `[n, H]`
-    /// F32 на хосте и номер строки признаков для каждой позиции `[IMG]`
-    /// промпта (`None` у остальных).
-    ///
-    /// С поднятым слоем MTP он прогоняется по тем же позициям (вход — токен
-    /// СЛЕДУЮЩЕЙ позиции и скрытое модели), кроме последней: её следующий
-    /// токен ещё не выбран. Третье значение — скрытое модели на последней
-    /// позиции (вход первого шага драфта).
     fn prefill_media(&self, s: &mut Mistral5Session, prompt_ids: &[u32], media: Option<(&[f32], &[Option<usize>])>, sink: &mut dyn StreamSink) -> Result<(Tensor, usize, Tensor), PipelineError> {
         if prompt_ids.is_empty() {
             return Err(PipelineError::Tokenize("пустой промпт".into()));
@@ -383,8 +314,6 @@ impl Mistral5Pipeline {
             s.cache.restore(sn)?;
             s.images.retain(|im| im.1 <= reuse);
         }
-        // Точка возврата этого хода: граница от движка либо за 16 токенов до
-        // конца промпта (шаблон может перерисовать хвост).
         let snap_at = s.resume_at.filter(|&a| a > 0 && a <= prompt_ids.len()).unwrap_or_else(|| prompt_ids.len().saturating_sub(16));
         if let Some(pool) = self.zc.pool().filter(|_| prompt_ids.len() - reuse > 1024) {
             pool.release_all();
@@ -401,7 +330,7 @@ impl Mistral5Pipeline {
                 s.snap = None;
                 return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
             }
-            let mut end = (at + prefill_chunk(prompt_ids.len())).min(prompt_ids.len());
+            let mut end = (at + self.prefill_chunk(prompt_ids.len())).min(prompt_ids.len());
             if snap_at > at && end > snap_at {
                 end = snap_at;
             }
@@ -415,7 +344,6 @@ impl Mistral5Pipeline {
                 if !mtp {
                     return Ok(h);
                 }
-                // MTP по позициям at..min(end, len−1): следующий токен известен.
                 let last = end.min(prompt_ids.len() - 1);
                 if last > at {
                     let rows = kern::contig(&h.narrow(0, 0, last - at).map_err(kern::fe)?)?;
@@ -445,38 +373,10 @@ impl Mistral5Pipeline {
         Ok((logits, reuse, hidden))
     }
 
-    /// Спекуляция MTP: слой поднят, и глубина драфта не 0.
-    fn mtp_active(&self) -> bool {
-        self.model.has_mtp() && self.mtp_depth > 0
-    }
-
-    /// Драфт глубины `mtp_depth`: первый шаг на позиции `p0` (вход — токен
-    /// `next` и скрытое `h`), следующие — от своего же скрытого.
-    fn draft(&self, s: &mut Mistral5Session, next: &[u32], h: &Tensor, p0: usize) -> Result<Vec<u32>, PipelineError> {
-        let mut out = Vec::with_capacity(self.mtp_depth);
-        let hm = no_grad(|| self.model.mtp_forward(next, h, p0, &mut s.cache))?;
-        let mut last = kern::contig(&hm.narrow(0, next.len() - 1, 1).map_err(kern::fe)?)?;
-        let mut pos = p0 + next.len();
-        for j in 0..self.mtp_depth {
-            let tok = argmax(&no_grad(|| self.model.logits(&last))?)?;
-            out.push(tok);
-            if j + 1 == self.mtp_depth || pos + 1 >= s.cache.max_seq {
-                break;
-            }
-            last = no_grad(|| self.model.mtp_forward(&[tok], &last, pos, &mut s.cache))?;
-            pos += 1;
-        }
-        Ok(out)
-    }
-
     pub fn generate_cached_streaming(&self, s: &mut Mistral5Session, prompt_ids: &[u32], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
         self.generate_inner(s, prompt_ids, None, cfg, sink)
     }
 
-    /// Ход с картинками в сессии. `images` — по порядку блоков картинок в
-    /// промпте ([`Self::image_block`]): признаки `[rows·cols, H]` от
-    /// [`Self::encode_image`] и отпечаток (по нему префикс из кэша берётся,
-    /// только пока картинки в нём те же).
     pub fn generate_cached_media_streaming(&self, s: &mut Mistral5Session, prompt_ids: &[u32], images: &[(&Tensor, u64)], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats, usize), PipelineError> {
         let v = self.config.vision.as_ref().ok_or_else(|| PipelineError::Tokenize("модель без зрения".into()))?;
         let blocks = image_blocks(prompt_ids, v.image_token_id, v.image_end_token_id);
@@ -485,7 +385,6 @@ impl Mistral5Pipeline {
         if found != counts {
             return Err(PipelineError::Tokenize(format!("в промпте блоки картинок на {found:?} токенов [IMG], признаков {counts:?}")));
         }
-        // Номер строки признаков на каждой позиции [IMG].
         let mut rows = vec![None; prompt_ids.len()];
         let mut k = 0;
         for (p, id) in prompt_ids.iter().enumerate() {
@@ -494,8 +393,6 @@ impl Mistral5Pipeline {
                 k += 1;
             }
         }
-        // Картинки в уже прогнанной части должны совпасть — иначе ход с нуля
-        // (состояние GDP назад не откатывается).
         let spans: Vec<(usize, usize, u64)> = blocks.iter().zip(images).map(|(b, (_, h))| (b.0, b.1, *h)).collect();
         let reuse = s.reusable(prompt_ids);
         if s.images.iter().filter(|im| im.0 < reuse).any(|im| !spans.contains(im)) {
@@ -531,7 +428,6 @@ impl Mistral5Pipeline {
         self.size_zc_pool();
         let t1 = Instant::now();
         let mut tok = sampler.sample(&logits)?;
-        // Грамматике нужен каждый токен по очереди — спекуляция только без неё.
         if self.mtp_active() && cfg.constraint.is_none() {
             self.decode_mtp(s, tok, &last_h, &mut sampler, &eos, cfg, sink, &mut out)?;
             let st = GenerationStats { prompt_tokens: prompt_ids.len(), new_tokens: out.len(), prefill_ms, decode_ms: t1.elapsed().as_millis() };
@@ -542,68 +438,11 @@ impl Mistral5Pipeline {
             if !sink.on_token(tok) || eos.contains(&tok) || out.len() >= cfg.max_new_tokens || s.cache.seq_len() + 1 >= s.cache.max_seq {
                 break;
             }
-            let h = no_grad(|| self.model.forward(&[tok], &mut s.cache, Some(1)))?;
-            let l = no_grad(|| self.model.logits(&h))?;
+            let l = no_grad(|| self.model.decode_step_logits(tok, &mut s.cache))?;
             tok = sampler.sample(&l)?;
         }
         let st = GenerationStats { prompt_tokens: prompt_ids.len(), new_tokens: out.len(), prefill_ms, decode_ms: t1.elapsed().as_millis() };
         Ok((out, st, reuse))
-    }
-
-    /// Декод со спекуляцией MTP. Круг: драфт `d₁…d_k`, проверка моделью
-    /// `[x, d₁…d_k]` одним прогоном, выбор сэмплером по строкам подряд, пока
-    /// он совпадает с драфтом (вывод — ровно выборка модели, как без
-    /// спекуляции), откат состояний GDP на принятую длину и прогон MTP по
-    /// принятым позициям со скрытыми модели.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_mtp(&self, s: &mut Mistral5Session, first: u32, last_h: &Tensor, sampler: &mut TokenSampler, eos: &std::collections::HashSet<u32>, cfg: &GenerationConfig, sink: &mut dyn StreamSink, out: &mut Vec<u32>) -> Result<(), PipelineError> {
-        let mut x = first;
-        out.push(x);
-        if !sink.on_token(x) || eos.contains(&x) || out.len() >= cfg.max_new_tokens {
-            return Ok(());
-        }
-        let mut n = s.cache.seq_len();
-        let mut drafts = self.draft(s, &[x], last_h, n - 1).map_err(|e| PipelineError::Tokenize(format!("драфт: {e}")))?;
-        let (mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
-        'gen: loop {
-            let room = s.cache.max_seq.saturating_sub(n + 1);
-            drafts.truncate(room.min(cfg.max_new_tokens - out.len()));
-            let mut feed = vec![x];
-            feed.extend_from_slice(&drafts);
-            let (hid, cap) = no_grad(|| self.model.forward_spec(&feed, &mut s.cache)).map_err(|e| PipelineError::Tokenize(format!("проверка: {e}")))?;
-            let lg = no_grad(|| self.model.logits(&hid))?;
-            let mut new = Vec::with_capacity(feed.len());
-            for j in 0..feed.len() {
-                let row = kern::contig(&lg.narrow(0, j, 1).map_err(kern::fe)?)?;
-                let y = sampler.sample(&row)?;
-                new.push(y);
-                if j >= drafts.len() || y != drafts[j] {
-                    break;
-                }
-            }
-            let keep = new.len();
-            rounds += 1;
-            drafted += drafts.len();
-            accepted += keep - 1;
-            self.model.spec_commit(&mut s.cache, cap, keep).map_err(|e| PipelineError::Tokenize(format!("откат: {e}")))?;
-            for &y in &new {
-                out.push(y);
-                if !sink.on_token(y) || eos.contains(&y) || out.len() >= cfg.max_new_tokens {
-                    break 'gen;
-                }
-            }
-            if n + keep + 1 >= s.cache.max_seq {
-                break;
-            }
-            let rows = kern::contig(&hid.narrow(0, 0, keep).map_err(kern::fe)?)?;
-            drafts = self.draft(s, &new, &rows, n)?;
-            n += keep;
-            x = *new.last().expect("хотя бы один токен");
-        }
-        if rounds > 0 && std::env::var_os("MISTRAL5_MTP_STATS").is_some() {
-            eprintln!("[mistral5] MTP: кругов {rounds}, принято {accepted} из {drafted} ({:.0} %), {:.2} ток/прогон", 100.0 * accepted as f64 / drafted.max(1) as f64, (accepted + rounds) as f64 / rounds as f64);
-        }
-        Ok(())
     }
 
     pub fn generate_streaming(&self, prompt_ids: &[u32], cfg: &GenerationConfig, sink: &mut dyn StreamSink) -> Result<(Vec<u32>, GenerationStats), PipelineError> {
@@ -613,14 +452,6 @@ impl Mistral5Pipeline {
     }
 }
 
-/// Номер наибольшего логита строки `[1, V]`.
-fn argmax(logits: &Tensor) -> Result<u32, PipelineError> {
-    let v = logits.flatten_all().and_then(|t| t.to_vec1::<f32>()).map_err(|e| PipelineError::Model(kern::fe(e)))?;
-    Ok(v.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32)
-}
-
-/// Блоки картинок в промпте: (начало, конец после `[IMG_END]`, число `[IMG]`).
-/// Блок начинается первым `[IMG]` после текста и кончается `[IMG_END]`.
 fn image_blocks(ids: &[u32], img: u32, end: u32) -> Vec<(usize, usize, usize)> {
     let mut out = Vec::new();
     let mut cur: Option<(usize, usize)> = None;
@@ -643,7 +474,6 @@ mod tests {
 
     #[test]
     fn blocks_follow_img_end() {
-        // текст, картинка 2×2, текст, картинка 1×1
         let ids = [5, 10, 10, 12, 10, 10, 13, 7, 10, 13, 8];
         assert_eq!(image_blocks(&ids, 10, 13), vec![(1, 7, 4), (8, 10, 1)]);
     }

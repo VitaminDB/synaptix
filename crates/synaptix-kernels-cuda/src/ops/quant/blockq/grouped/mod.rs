@@ -23,6 +23,9 @@ fn gg_instantiation(suf: &str) -> Option<String> {
     if suf == "ptq1_0" {
         return Some("GG_BLOB(gg, deq_ptq1_0, 28, 4)\n".into());
     }
+    if suf == "mxfp4" {
+        return Some("GG_BLOB(gg, deq_mxfp4, 17, 1)\n".into());
+    }
     let src = include_str!("../blockq_gemv.cu");
     for (from, to) in [("GEMV_BLOB(", "GG_BLOB("), ("GEMV_SYN(", "GG_SYN(")] {
         let head = format!("{from}gemv_{suf},");
@@ -328,6 +331,40 @@ pub fn blockq_gemv_indexed_swiglu(
     unsafe {
         bld.launch(LaunchConfig { grid_dim: (grid, pairs, 1), block_dim: (GEMV_THREADS, 1, 1), shared_mem_bytes: 0 })
             .map_err(|e| SynaptixError::Cuda(format!("launch blockq_gemv_indexed_swiglu {dtype:?}: {e:?}")))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn blockq_gemv_indexed_relu2c(
+    kernels: &BlockqGemvKernels,
+    stream: &Arc<CudaStream>,
+    dtype: DType,
+    w_table: u64,
+    s_table: u64,
+    idx: u64,
+    x: u64,
+    out: u64,
+    experts: u32,
+    pairs: u32,
+    n: u32,
+    k: u32,
+    rows_per_pair: bool,
+    lim: f32,
+) -> Result<()> {
+    let rb = gemv_row_bytes(dtype, k as usize)?;
+    if n == 0 || pairs == 0 {
+        return Ok(());
+    }
+    let f = kernels.func_by("indexed_relu2c", dtype)?;
+    let lpr = gemv_lpr(k);
+    let grid = n.div_ceil(GEMV_WARPS * (32 / lpr));
+    let rpp: i32 = rows_per_pair as i32;
+    let mut bld = stream.launch_builder(f);
+    bld.arg(&w_table).arg(&s_table).arg(&idx).arg(&x).arg(&out).arg(&n).arg(&k).arg(&rb).arg(&experts).arg(&rpp).arg(&lpr).arg(&lim);
+    unsafe {
+        bld.launch(LaunchConfig { grid_dim: (grid, pairs, 1), block_dim: (GEMV_THREADS, 1, 1), shared_mem_bytes: 0 })
+            .map_err(|e| SynaptixError::Cuda(format!("launch blockq_gemv_indexed_relu2c {dtype:?}: {e:?}")))?;
     }
     Ok(())
 }

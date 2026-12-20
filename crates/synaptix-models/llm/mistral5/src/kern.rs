@@ -1,5 +1,3 @@
-//! Обёртки над ядрами `mistral5.cu` (и общими `hy4_rms`): тензоры → адреса.
-
 use synaptix_core::backend::{registry, Ink2Launch};
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
@@ -31,7 +29,6 @@ pub fn zeros(shape: Vec<usize>, dt: DType, dev: Device) -> R<Tensor> {
     Tensor::zeros(shape, dt, dev).map_err(fe)
 }
 
-/// Код типа для ядер: 0 F32, 1 BF16, 2 F16.
 pub fn kind(dt: DType) -> R<u32> {
     match dt {
         DType::F32 => Ok(0),
@@ -50,7 +47,6 @@ pub fn to(t: &Tensor, dt: DType) -> R<Tensor> {
     if t.dtype() == dt { Ok(t) } else { contig(&t.to_dtype(dt).map_err(fe)?) }
 }
 
-/// RMS-норма строк `[T, H]` с весом F32 → `out_dt`.
 pub fn rms(x: &Tensor, w: Option<&Tensor>, eps: f32, out_dt: DType) -> R<Tensor> {
     let x = contig(x)?;
     let h = *x.dims().last().expect("ранг ≥ 1");
@@ -69,7 +65,6 @@ pub fn rms(x: &Tensor, w: Option<&Tensor>, eps: f32, out_dt: DType) -> R<Tensor>
     Ok(out)
 }
 
-/// Потоки `[T, S, H]` F32 из строк эмбеддинга `[T, H]` F32.
 pub fn wide_init(e: &Tensor, s: usize) -> R<Tensor> {
     let (t, h) = (e.dims()[0], e.dims()[1]);
     let x = empty(vec![t, s, h], DType::F32, e.device())?;
@@ -83,7 +78,6 @@ pub fn wide_init(e: &Tensor, s: usize) -> R<Tensor> {
     Ok(x)
 }
 
-/// Чтение потоков: `Σ f_s·x_s`, затем RMSNorm с весом (`norm = None` — без нормы).
 pub fn wide_read(x: &Tensor, factors: &Tensor, norm: Option<&Tensor>, eps: f32, out_dt: DType) -> R<Tensor> {
     let (t, s, h) = (x.dims()[0], x.dims()[1], x.dims()[2]);
     let out = empty(vec![t, h], out_dt, x.device())?;
@@ -104,7 +98,109 @@ pub fn wide_read(x: &Tensor, factors: &Tensor, norm: Option<&Tensor>, eps: f32, 
     Ok(out)
 }
 
-/// Запись в потоки на месте: `x_s = x_s·ret_s + (u + u2)·wr_s` (`coef` = `[wr; ret]`).
+#[allow(clippy::too_many_arguments)]
+pub fn wide_read2(
+    x: &Tensor,
+    fac1: &Tensor,
+    norm1: Option<&Tensor>,
+    fac2: &Tensor,
+    norm2: Option<&Tensor>,
+    eps: f32,
+    out_dt: DType,
+) -> R<(Tensor, Tensor)> {
+    let (t, s, h) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+    let out1 = empty(vec![t, h], out_dt, x.device())?;
+    let out2 = empty(vec![t, h], out_dt, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(x)?;
+    a.a[1] = addr(&out1)?;
+    a.a[2] = match norm1 { Some(w) => addr(w)?, None => 0 };
+    a.a[3] = addr(fac1)?;
+    a.a[4] = addr(&out2)?;
+    a.a[5] = match norm2 { Some(w) => addr(w)?, None => 0 };
+    a.a[6] = addr(fac2)?;
+    a.f[0] = eps;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = s as u32;
+    a.u[3] = kind(out_dt)?;
+    a.u[4] = kind(out_dt)?;
+    launch(x.device(), "mistral5_wide_read2", &a, (t as u32, 1, 1), 1024)?;
+    Ok((out1, out2))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wide_write_read_args(
+    x: &Tensor,
+    u: &Tensor,
+    u2: Option<&Tensor>,
+    coef: &Tensor,
+    fac1: &Tensor,
+    norm1: Option<&Tensor>,
+    eps: f32,
+    out_dt: DType,
+) -> R<(Ink2Launch, Tensor, usize)> {
+    let (t, s, h) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+    let u = contig(u)?;
+    let u2 = u2.map(contig).transpose()?;
+    let out1 = empty(vec![t, h], out_dt, x.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(x)?;
+    a.a[1] = addr(&u)?;
+    a.a[2] = match &u2 { Some(v) => addr(v)?, None => 0 };
+    a.a[3] = addr(coef)?;
+    a.a[4] = addr(&out1)?;
+    a.a[5] = match norm1 { Some(w) => addr(w)?, None => 0 };
+    a.a[6] = addr(fac1)?;
+    a.f[0] = eps;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = s as u32;
+    a.u[3] = kind(u.dtype())?;
+    a.u[4] = match &u2 { Some(v) => kind(v.dtype())?, None => 0 };
+    a.u[5] = kind(out_dt)?;
+    Ok((a, out1, t))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wide_write_read(
+    x: &Tensor,
+    u: &Tensor,
+    u2: Option<&Tensor>,
+    coef: &Tensor,
+    fac: &Tensor,
+    norm: Option<&Tensor>,
+    eps: f32,
+    out_dt: DType,
+) -> R<Tensor> {
+    let (a, out, t) = wide_write_read_args(x, u, u2, coef, fac, norm, eps, out_dt)?;
+    launch(x.device(), "mistral5_wide_write_read", &a, (t as u32, 1, 1), 1024)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wide_write_read2(
+    x: &Tensor,
+    u: &Tensor,
+    u2: Option<&Tensor>,
+    coef: &Tensor,
+    fac1: &Tensor,
+    norm1: Option<&Tensor>,
+    fac2: &Tensor,
+    norm2: Option<&Tensor>,
+    eps: f32,
+    out_dt: DType,
+) -> R<(Tensor, Tensor)> {
+    let (mut a, out1, t) = wide_write_read_args(x, u, u2, coef, fac1, norm1, eps, out_dt)?;
+    let out2 = empty(vec![t, x.dims()[2]], out_dt, x.device())?;
+    a.a[7] = addr(&out2)?;
+    a.a[8] = match norm2 { Some(w) => addr(w)?, None => 0 };
+    a.a[9] = addr(fac2)?;
+    a.u[6] = kind(out_dt)?;
+    launch(x.device(), "mistral5_wide_write_read2", &a, (t as u32, 1, 1), 1024)?;
+    Ok((out1, out2))
+}
+
 pub fn wide_write(x: &Tensor, u: &Tensor, u2: Option<&Tensor>, coef: &Tensor) -> R<()> {
     let (t, s, h) = (x.dims()[0], x.dims()[1], x.dims()[2]);
     let u = contig(u)?;
@@ -122,11 +218,9 @@ pub fn wide_write(x: &Tensor, u: &Tensor, u2: Option<&Tensor>, coef: &Tensor) ->
     launch(x.device(), "mistral5_wide_write", &a, (t as u32, h.div_ceil(256) as u32, 1), 256)
 }
 
-/// Причинная свёртка с состоянием и SiLU: `[T, C]` → `[T, C]` F32.
-/// `per_token` — куда писать окно свёртки после каждого токена `[T, K-1, C]`.
-pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize, per_token: Option<&Tensor>) -> R<Tensor> {
+pub fn conv_silu_strided(x: &Tensor, c: usize, w: &Tensor, state: &Tensor, k: usize, per_token: Option<&Tensor>) -> R<Tensor> {
     let x = contig(x)?;
-    let (t, c) = (x.dims()[0], x.dims()[1]);
+    let (t, stride) = (x.dims()[0], x.dims()[1]);
     let out = empty(vec![t, c], DType::F32, x.device())?;
     let mut a = Ink2Launch::default();
     a.a[0] = addr(&x)?;
@@ -140,17 +234,29 @@ pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize, per_token: Op
     a.u[1] = c as u32;
     a.u[2] = k as u32;
     a.u[3] = kind(x.dtype())?;
+    a.u[4] = stride as u32;
     launch(x.device(), "mistral5_conv_silu", &a, (c.div_ceil(128) as u32, 1, 1), 128)?;
     Ok(out)
 }
 
-/// Скан GDP: свёрнутые q|k|v `[T, C]`, логиты затухания и β `[T, H + H·NH]` →
-/// выход `[T, H, 64]` F32; состояние `[H, 128, 64]` обновляется. `per_token` —
-/// куда писать состояние после каждого токена `[T, H, 128, 64]` (откат спекуляции).
+pub fn conv_silu(x: &Tensor, w: &Tensor, state: &Tensor, k: usize, per_token: Option<&Tensor>) -> R<Tensor> {
+    conv_silu_strided(x, x.dims()[1], w, state, k, per_token)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &Tensor, heads: usize, nh: usize, per_token: Option<&Tensor>) -> R<Tensor> {
+pub fn gdp_scan_strided(
+    conv: &Tensor,
+    db: &Tensor,
+    db_off: usize,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    state: &Tensor,
+    heads: usize,
+    nh: usize,
+    per_token: Option<&Tensor>,
+) -> R<Tensor> {
     let t = conv.dims()[0];
-    let db = to(db, DType::F32)?;
+    let db = contig(db)?;
     let out = empty(vec![t, heads, 64], DType::F32, conv.device())?;
     let mut a = Ink2Launch::default();
     a.a[0] = addr(conv)?;
@@ -165,19 +271,71 @@ pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, st
     a.u[0] = t as u32;
     a.u[1] = heads as u32;
     a.u[2] = nh as u32;
+    a.u[4] = db.dims()[1] as u32;
+    a.u[5] = db_off as u32;
+    a.u[6] = kind(db.dtype())?;
     launch(conv.device(), "mistral5_gdp_scan", &a, (heads as u32, 1, 1), 64)?;
     Ok(out)
 }
 
-/// Чанковый скан GDP для длинного куска: `NH` отражений шага — подшаги общего
-/// Gated DeltaNet (`gated_delta_rule_prefill`, чанк 64), см. `mistral5_gdp_expand`.
-/// Вход и выход — как у [`gdp_scan`]; состояние `[H, 128, 64]` обновляется.
 #[allow(clippy::too_many_arguments)]
-pub fn gdp_scan_chunked(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &mut Tensor, heads: usize, nh: usize) -> R<Tensor> {
+pub fn gdp_scan(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &Tensor, heads: usize, nh: usize, per_token: Option<&Tensor>) -> R<Tensor> {
+    gdp_scan_strided(conv, db, 0, a_log, dt_bias, state, heads, nh, per_token)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_gate_norm(
+    conv: &Tensor,
+    qkvz: &Tensor,
+    z_off: usize,
+    db: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    state: &Tensor,
+    o_norm: &Tensor,
+    heads: usize,
+    nh: usize,
+    eps: f32,
+    out_dt: DType,
+) -> R<Tensor> {
+    let qkvz = contig(qkvz)?;
+    let db = contig(db)?;
+    let out = empty(vec![1, heads * 64], out_dt, conv.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(conv)?;
+    a.a[1] = addr(&qkvz)?;
+    a.a[2] = addr(a_log)?;
+    a.a[3] = addr(dt_bias)?;
+    a.a[4] = addr(state)?;
+    a.a[5] = addr(o_norm)?;
+    a.a[6] = addr(&out)?;
+    a.a[7] = addr(&db)?;
+    a.f[0] = eps;
+    a.u[1] = heads as u32;
+    a.u[2] = nh as u32;
+    a.u[3] = kind(qkvz.dtype())?;
+    a.u[4] = z_off as u32;
+    a.u[6] = kind(out_dt)?;
+    a.u[7] = kind(db.dtype())?;
+    launch(conv.device(), "mistral5_gdp_scan_gate_norm", &a, (heads as u32, 1, 1), 64)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_chunked_strided(
+    conv: &Tensor,
+    db: &Tensor,
+    db_off: usize,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    state: &mut Tensor,
+    heads: usize,
+    nh: usize,
+) -> R<Tensor> {
     const CS: usize = 64;
     let t = conv.dims()[0];
     let dev = conv.device();
-    let db = contig(&to(db, DType::F32)?)?;
+    let db = contig(db)?;
     let tp = (t * nh).div_ceil(CS) * CS;
     let q = empty(vec![heads, tp, 128], DType::F32, dev)?;
     let k = empty(vec![heads, tp, 128], DType::F32, dev)?;
@@ -198,6 +356,9 @@ pub fn gdp_scan_chunked(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Te
     a.u[1] = heads as u32;
     a.u[2] = nh as u32;
     a.u[3] = tp as u32;
+    a.u[4] = db.dims()[1] as u32;
+    a.u[5] = db_off as u32;
+    a.u[6] = kind(db.dtype())?;
     launch(dev, "mistral5_gdp_expand", &a, (tp as u32, heads as u32, 1), 128)?;
     let o = q.gated_delta_rule_prefill(&k, &v, &g, &beta, state, 1.0 / (128f32).sqrt(), CS).map_err(fe)?;
     let out = empty(vec![t, heads, 64], DType::F32, dev)?;
@@ -212,8 +373,13 @@ pub fn gdp_scan_chunked(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Te
     Ok(out)
 }
 
-/// `o·silu(z)` и RMS-норма по группам `g` с весом → `out_dt`.
-pub fn gate_norm(o: &Tensor, z: &Tensor, w: &Tensor, heads: usize, g: usize, eps: f32, out_dt: DType) -> R<Tensor> {
+#[allow(clippy::too_many_arguments)]
+pub fn gdp_scan_chunked(conv: &Tensor, db: &Tensor, a_log: &Tensor, dt_bias: &Tensor, state: &mut Tensor, heads: usize, nh: usize) -> R<Tensor> {
+    gdp_scan_chunked_strided(conv, db, 0, a_log, dt_bias, state, heads, nh)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gate_norm_strided(o: &Tensor, z: &Tensor, z_off: usize, w: &Tensor, heads: usize, g: usize, eps: f32, out_dt: DType) -> R<Tensor> {
     let t = o.dims()[0];
     let z = contig(z)?;
     let out = empty(vec![t, heads * g], out_dt, o.device())?;
@@ -228,11 +394,36 @@ pub fn gate_norm(o: &Tensor, z: &Tensor, w: &Tensor, heads: usize, g: usize, eps
     a.u[2] = g as u32;
     a.u[3] = kind(z.dtype())?;
     a.u[4] = kind(out_dt)?;
+    a.u[5] = z.dims()[1] as u32;
+    a.u[6] = z_off as u32;
     launch(o.device(), "mistral5_gate_norm", &a, (t as u32, heads as u32, 1), g.next_multiple_of(32) as u32)?;
     Ok(out)
 }
 
-/// Строки `[T, D]` в кэш `[CAP, D]` по позициям `pos` (I32 `[T]`).
+pub fn gate_norm(o: &Tensor, z: &Tensor, w: &Tensor, heads: usize, g: usize, eps: f32, out_dt: DType) -> R<Tensor> {
+    gate_norm_strided(o, z, 0, w, heads, g, eps, out_dt)
+}
+
+pub fn moe_reduce_norm(rows: &Tensor, w: &Tensor, lat_norm: &Tensor, t: usize, k: usize, eps: f32, out_dt: DType) -> R<Tensor> {
+    let rows = contig(rows)?;
+    let w = contig(w)?;
+    let h = *rows.dims().last().expect("ранг ≥ 1");
+    let out = empty(vec![t, h], out_dt, rows.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&rows)?;
+    a.a[1] = addr(&w)?;
+    a.a[2] = addr(lat_norm)?;
+    a.a[3] = addr(&out)?;
+    a.f[0] = eps;
+    a.u[0] = t as u32;
+    a.u[1] = h as u32;
+    a.u[2] = k as u32;
+    a.u[3] = kind(rows.dtype())?;
+    a.u[4] = kind(out_dt)?;
+    launch(rows.device(), "mistral5_moe_reduce_norm", &a, (t as u32, 1, 1), 256)?;
+    Ok(out)
+}
+
 pub fn cache_put(src: &Tensor, cache: &Tensor, pos: &Tensor) -> R<()> {
     let src = to(src, cache.dtype())?;
     let (t, d) = (src.dims()[0], src.numel() / src.dims()[0]);
@@ -246,7 +437,27 @@ pub fn cache_put(src: &Tensor, cache: &Tensor, pos: &Tensor) -> R<()> {
     launch(src.device(), "mistral5_cache_put", &a, (t as u32, 1, 1), 256)
 }
 
-/// `relu(L·tanh(x/L))²` → `out_dt`.
+pub fn cache_put_kv(k_src: &Tensor, k_cache: &Tensor, v_src: &Tensor, v_cache: &Tensor, pos: &Tensor, ik: Option<(&Tensor, &Tensor)>) -> R<()> {
+    let k_src = to(k_src, k_cache.dtype())?;
+    let v_src = to(v_src, v_cache.dtype())?;
+    let (t, d) = (k_src.dims()[0], k_src.numel() / k_src.dims()[0]);
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(&k_src)?;
+    a.a[1] = addr(k_cache)?;
+    a.a[2] = addr(&v_src)?;
+    a.a[3] = addr(v_cache)?;
+    a.a[4] = addr(pos)?;
+    a.u[0] = t as u32;
+    a.u[1] = d as u32;
+    if let Some((is, ic)) = ik {
+        let di = is.numel() / t;
+        a.a[5] = addr(is)?;
+        a.a[6] = addr(ic)?;
+        a.u[2] = di as u32;
+    }
+    launch(k_src.device(), "mistral5_cache_put_kv", &a, (t as u32, 1, 1), 256)
+}
+
 pub fn relu2c(x: &Tensor, lim: f32, out_dt: DType) -> R<Tensor> {
     let x = contig(x)?;
     let n = x.numel();
@@ -264,7 +475,6 @@ pub fn relu2c(x: &Tensor, lim: f32, out_dt: DType) -> R<Tensor> {
     Ok(out)
 }
 
-/// LayerNorm строк `[T, D]` с весом и смещением F32 → `out_dt`.
 pub fn layernorm(x: &Tensor, w: &Tensor, b: &Tensor, eps: f32, out_dt: DType) -> R<Tensor> {
     let x = contig(x)?;
     let d = *x.dims().last().expect("ранг ≥ 1");
@@ -284,28 +494,48 @@ pub fn layernorm(x: &Tensor, w: &Tensor, b: &Tensor, eps: f32, out_dt: DType) ->
     Ok(out)
 }
 
-/// Оценки индексатора `[T, S]` F32 (столбцы `s > pos` не пишутся).
-pub fn idx_score(q: &Tensor, w: &Tensor, kcache: &Tensor, pos: &Tensor, s: usize) -> R<Tensor> {
+pub fn idx_score_into(q: &Tensor, w: &Tensor, kcache: &Tensor, pos: &Tensor, out: &Tensor, s: usize) -> R<()> {
     let (t, nh, c) = (q.dims()[0], q.dims()[1], q.dims()[2]);
     if nh > 8 || c > 128 || c % 4 != 0 {
         return Err(fe(format!("индексатор: {nh} голов × {c} — ядро рассчитано на ≤ 8 × 128")));
     }
-    let out = zeros(vec![t, s], DType::F32, q.device())?;
     let mut a = Ink2Launch::default();
     a.a[0] = addr(q)?;
     a.a[1] = addr(w)?;
     a.a[2] = addr(kcache)?;
-    a.a[3] = addr(&out)?;
+    a.a[3] = addr(out)?;
     a.a[4] = addr(pos)?;
     a.u[0] = t as u32;
     a.u[1] = nh as u32;
     a.u[2] = c as u32;
     a.u[3] = s as u32;
-    launch(q.device(), "mistral5_idx_score", &a, (t as u32, s.div_ceil(256) as u32, 1), 256)?;
+    launch(q.device(), "mistral5_idx_score", &a, (t as u32, s.div_ceil(256) as u32, 1), 256)
+}
+
+pub fn idx_score(q: &Tensor, w: &Tensor, kcache: &Tensor, pos: &Tensor, s: usize) -> R<Tensor> {
+    let t = q.dims()[0];
+    let out = empty(vec![t, s], DType::F32, q.device())?;
+    idx_score_into(q, w, kcache, pos, &out, s)?;
     Ok(out)
 }
 
-/// Разреженное MQA: `q` `[T, NH, 256]` BF16 по позициям `idx` `[T, K]` U32.
+pub fn mqa_decode(q: &Tensor, k: &Tensor, v: &Tensor, pos: &Tensor, nh: usize, scale: f32) -> R<Tensor> {
+    if q.dtype() != DType::BF16 || k.dtype() != DType::BF16 {
+        return Err(fe("mqa_decode: ждём BF16"));
+    }
+    let out = empty(vec![1, nh * 256], DType::BF16, q.device())?;
+    let mut a = Ink2Launch::default();
+    a.a[0] = addr(q)?;
+    a.a[1] = addr(k)?;
+    a.a[2] = addr(v)?;
+    a.a[3] = addr(pos)?;
+    a.a[4] = addr(&out)?;
+    a.f[0] = scale;
+    a.u[1] = nh as u32;
+    launch(q.device(), "mistral5_mqa_decode", &a, (nh as u32, 1, 1), 256)?;
+    Ok(out)
+}
+
 pub fn sparse_attn(q: &Tensor, k: &Tensor, v: &Tensor, idx: &Tensor, scale: f32) -> R<Tensor> {
     let (t, nh, d) = (q.dims()[0], q.dims()[1], q.dims()[2]);
     if d != 256 || q.dtype() != DType::BF16 || k.dtype() != DType::BF16 {

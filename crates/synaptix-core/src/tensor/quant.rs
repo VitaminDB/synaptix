@@ -1189,6 +1189,50 @@ impl ExpertTable {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
+    pub fn gemv_indexed_dense_relu2c(&self, idx: &Tensor, x: &Tensor, rows_per_pair: bool, lim: f32) -> Result<Tensor> {
+        use crate::backend::registry;
+        use crate::stream::Stream;
+        use crate::tensor::layout::Layout;
+        use crate::tensor::shape::Shape;
+
+        let Some(dtype) = self.dense else {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_relu2c: таблица NVFP4"));
+        };
+        if idx.dtype() != DType::U32 {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_relu2c: idx должен быть U32"));
+        }
+        if !matches!(x.dtype(), DType::F16 | DType::BF16) || x.dims().last() != Some(&self.k) {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_relu2c: активация [r, K] F16/BF16"));
+        }
+        let pairs = idx.numel();
+        let x_rows = x.numel() / self.k;
+        if rows_per_pair && x_rows < pairs {
+            return Err(SynaptixError::Unsupported("gemv_indexed_dense_relu2c: строк активации меньше пар"));
+        }
+        let x_c = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+        let idx_c = if idx.is_contiguous() { idx.clone() } else { idx.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(vec![pairs, self.n]), x.dtype());
+        let backend = registry::backend_for(self.device)?;
+        let mut storage = backend.alloc_uninit(x.dtype().bytes_for_numel(pairs * self.n), self.device)?;
+        let stream = Stream::default_for(self.device)?;
+        backend.quant_gemv_indexed_relu2c(
+            &self.w_table.storage,
+            &self.s_table.storage,
+            dtype,
+            (&idx_c.storage, &idx_c.layout),
+            (&x_c.storage, x_c.dtype()),
+            (&mut storage, &out_layout),
+            self.n,
+            self.k,
+            self.count,
+            pairs,
+            rows_per_pair,
+            lim,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
     pub fn n(&self) -> usize {
         self.n
     }

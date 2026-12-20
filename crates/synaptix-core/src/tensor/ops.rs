@@ -556,9 +556,9 @@ pub(crate) fn run_quantize_nvfp4(w: &Tensor) -> Result<QuantWeight> {
 }
 
 pub(crate) fn run_quantize_mxfp8(w: &Tensor) -> Result<QuantWeight> {
-    if w.dtype() != DType::F16 {
+    if !matches!(w.dtype(), DType::F16 | DType::BF16) {
         return Err(SynaptixError::Unsupported(
-            "quantize_to_mxfp8: вес должен быть F16",
+            "quantize_to_mxfp8: вес должен быть F16 или BF16",
         ));
     }
     if w.rank() != 2 {
@@ -797,9 +797,74 @@ impl Tensor {
 
     pub fn to_dtype(&self, dtype: DType) -> Result<Self> { run_cast(self, dtype) }
 
-    /// `out = self @ weightᵀ`, `weight` в [out, in] layout (как `nn::Linear`).
-    /// CUDA decode (M=1) → GEMV-ядро напрямую; иначе общий `matmul(wᵀ)`.
     pub fn linear(&self, weight: &Tensor) -> Result<Self> { run_linear(self, weight) }
+
+    pub fn linear_f32(&self, weight: &Tensor) -> Result<Self> {
+        let xr = self.rank();
+        if xr >= 1 && weight.rank() == 2 && self.dtype() == DType::BF16 && weight.dtype() == DType::BF16 {
+            let n = weight.dims()[0];
+            let mut out_dims = self.dims()[..xr - 1].to_vec();
+            out_dims.push(n);
+            let mut out = Tensor::empty_uninit(out_dims, DType::F32, self.device())?;
+            match self.linear_f32_into(weight, &mut out) {
+                Ok(()) => return Ok(out),
+                Err(SynaptixError::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.linear(weight)?.to_dtype(DType::F32)
+    }
+
+    pub fn linear_f32_into(&self, weight: &Tensor, out: &mut Tensor) -> Result<()> {
+        if out.dtype() != DType::F32 || !out.is_contiguous() {
+            return Err(SynaptixError::Unsupported("linear_f32_into: out must be contiguous F32"));
+        }
+        let x_c = self.contiguous_view()?;
+        let w_c = weight.contiguous_view()?;
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let out_storage = Arc::get_mut(&mut out.storage)
+            .ok_or(SynaptixError::Unsupported("linear_f32_into: out storage shared"))?;
+        backend.linear(
+            (&x_c.storage, &x_c.layout),
+            (&w_c.storage, &w_c.layout),
+            (out_storage, &out.layout),
+            &stream,
+        )
+    }
+
+    pub fn linear_quant_f32(&self, w: &QuantWeight) -> Result<Self> {
+        let x_dims = self.dims();
+        if x_dims.len() >= 2 && self.dtype() == DType::BF16 && w.dtype() == DType::MXFP8 {
+            let mut out_dims = x_dims.to_vec();
+            let last = out_dims.len() - 1;
+            out_dims[last] = w.n();
+            let mut out = Tensor::empty_uninit(out_dims, DType::F32, self.device())?;
+            match self.linear_quant_f32_into(w, &mut out) {
+                Ok(()) => return Ok(out),
+                Err(SynaptixError::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.linear_quant(w)?.to_dtype(DType::F32)
+    }
+
+    pub fn linear_quant_f32_into(&self, w: &QuantWeight, out: &mut Tensor) -> Result<()> {
+        if out.dtype() != DType::F32 || !out.is_contiguous() {
+            return Err(SynaptixError::Unsupported("linear_quant_f32_into: out must be contiguous F32"));
+        }
+        let x_c = self.contiguous_view()?;
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let out_storage = Arc::get_mut(&mut out.storage)
+            .ok_or(SynaptixError::Unsupported("linear_quant_f32_into: out storage shared"))?;
+        backend.linear_quant(
+            (&x_c.storage, &x_c.layout),
+            w,
+            (out_storage, &out.layout),
+            &stream,
+        )
+    }
 
     pub fn linear_bias_residual(
         &self,

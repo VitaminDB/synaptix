@@ -151,3 +151,72 @@ fn ties_are_broken_by_index_and_output_is_sorted() {
         assert_eq!(got, want.as_slice(), "строка {r}: при равных оценках ждём наименьшие индексы");
     }
 }
+
+#[test]
+fn wide_topk_vocab_262k_and_dsa_32k() {
+    if !ready() {
+        return;
+    }
+    check(1, 262_144, 256, |_| 262_144);
+    check(1, 32_768, 2048, |_| 32_768);
+    check(1, 32_768, 2048, |_| 10_000);
+    check(1, 262_144, 256, |_| 100);
+}
+
+#[test]
+fn wide_topk_262k_mass_ties_branch_b() {
+    if !ready() {
+        return;
+    }
+    let device = Device::Cuda(0);
+    let (rows, cols, k) = (1usize, 262_144usize, 256usize);
+    let mut data = vec![0.0f32; cols];
+    for j in 0..80 {
+        data[(j * 997 + 17) % cols] = 1.0 + j as f32 * 0.05;
+    }
+    let valid_t = Tensor::from_vec(vec![cols as u32], vec![1], device).expect("valid");
+    let scores = Tensor::from_vec(data.clone(), vec![rows, cols], device).expect("scores");
+    let got = scores
+        .topk_wide(&valid_t, k)
+        .and_then(|t| t.to_device(Device::Cpu))
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1::<u32>())
+        .expect("top-k");
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "не по возрастанию");
+    let positive: Vec<u32> = (0..cols as u32).filter(|i| data[*i as usize] > 0.0).collect();
+    let mut want = positive.clone();
+    want.extend((0..cols as u32).filter(|i| data[*i as usize] == 0.0).take(k - positive.len()));
+    want.sort_unstable();
+    assert_eq!(got, want, "Branch B тай-брейки не совпали");
+}
+
+#[test]
+fn wide_topk_262k_latency() {
+    if !ready() {
+        return;
+    }
+    let device = Device::Cuda(0);
+    let cols = 262_144usize;
+    let mut s = 42u64;
+    let data: Vec<f32> = (0..cols)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u64 << 31) as f32) * 20.0 - 10.0
+        })
+        .collect();
+    let scores = Tensor::from_vec(data, vec![1, cols], device).expect("scores");
+    let valid_t = Tensor::from_vec(vec![cols as u32], vec![1], device).expect("valid");
+    for _ in 0..10 {
+        let _ = scores.topk_wide(&valid_t, 256).expect("warmup");
+    }
+    synaptix_core::device::cuda::synchronize(0).expect("sync");
+    let t0 = std::time::Instant::now();
+    let iters = 200;
+    for _ in 0..iters {
+        let _ = scores.topk_wide(&valid_t, 256).expect("run");
+    }
+    synaptix_core::device::cuda::synchronize(0).expect("sync");
+    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!("topk_wide (1, 262144, k=256): {us:.1} us");
+    assert!(us < 100.0, "ожидали < 100 us, получили {us:.1} us");
+}

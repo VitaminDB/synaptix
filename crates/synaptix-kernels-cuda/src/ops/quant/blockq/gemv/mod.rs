@@ -17,6 +17,7 @@ pub struct BlockqGemvKernels {
     grouped: HashMap<&'static str, CudaFunction>,
     indexed_acc: HashMap<&'static str, CudaFunction>,
     indexed_swiglu: HashMap<&'static str, CudaFunction>,
+    indexed_relu2c: HashMap<&'static str, CudaFunction>,
     q8_quant: CudaFunction,
     ptq1_dp4a: [CudaFunction; 8],
     ptq1_dp4a_m1_smem: CudaFunction,
@@ -87,6 +88,7 @@ impl BlockqGemvKernels {
         let mut grouped = HashMap::new();
         let mut indexed_acc = HashMap::new();
         let mut indexed_swiglu = HashMap::new();
+        let mut indexed_relu2c = HashMap::new();
         for suf in SUFFIXES.iter().chain(["nvfp4_syn", "mxfp8_syn"].iter()) {
             fns.insert(*suf, load_fn(&module, &format!("gemv_{suf}"))?);
             batched.insert(*suf, load_fn(&module, &format!("gemv_{suf}_batched"))?);
@@ -95,6 +97,7 @@ impl BlockqGemvKernels {
             indexed_acc.insert(*suf, load_fn(&module, &format!("gemv_{suf}_indexed_acc"))?);
         }
         indexed_swiglu.insert("iq3_s128", load_fn(&module, "gemv_iq3_s128_indexed_swiglu")?);
+        indexed_relu2c.insert("mxfp4", load_fn(&module, "gemv_mxfp4_indexed_relu2c")?);
         let q8_quant = load_fn(&module, "quantize_q8_1_syn")?;
         let ptq1_dp4a = [
             load_fn(&module, "gemv_ptq1_0_dp4a_m1")?,
@@ -122,6 +125,7 @@ impl BlockqGemvKernels {
             grouped,
             indexed_acc,
             indexed_swiglu,
+            indexed_relu2c,
             q8_quant,
             ptq1_dp4a,
             ptq1_dp4a_m1_smem,
@@ -147,6 +151,7 @@ impl BlockqGemvKernels {
         let m = match map {
             "grouped" => &self.grouped,
             "indexed_swiglu" => &self.indexed_swiglu,
+            "indexed_relu2c" => &self.indexed_relu2c,
             _ => &self.indexed_acc,
         };
         m.get(suf).ok_or(SynaptixError::Unsupported("blockq_gemv: нет ядра для формата"))

@@ -1462,6 +1462,73 @@ mod inner {
         }
     }
 
+    pub struct StreamSyncPair {
+        fork: cudarc::driver::sys::CUevent,
+        join: cudarc::driver::sys::CUevent,
+        ord: usize,
+    }
+
+    unsafe impl Send for StreamSyncPair {}
+    unsafe impl Sync for StreamSyncPair {}
+
+    impl StreamSyncPair {
+        pub fn new(ord: usize) -> Result<Self> {
+            let _ = get(ord)?;
+            let flags = cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING;
+            let fork = cudarc::driver::result::event::create(flags)
+                .map_err(|e| SynaptixError::Cuda(format!("StreamSyncPair fork: {e:?}")))?;
+            let join = match cudarc::driver::result::event::create(flags) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    unsafe { let _ = cudarc::driver::result::event::destroy(fork); }
+                    return Err(SynaptixError::Cuda(format!("StreamSyncPair join: {e:?}")));
+                }
+            };
+            Ok(Self { fork, join, ord })
+        }
+
+        pub fn fork_default_to_loader(&self) -> Result<()> {
+            let d = default_stream(self.ord)?;
+            let l = loader_stream(self.ord)?;
+            unsafe {
+                cudarc::driver::result::event::record(self.fork, d.cu_stream())
+                    .map_err(|e| SynaptixError::Cuda(format!("fork record: {e:?}")))?;
+                cudarc::driver::sys::cuStreamWaitEvent(l.cu_stream(), self.fork, 0)
+                    .result()
+                    .map_err(|e| SynaptixError::Cuda(format!("fork wait: {e:?}")))?;
+            }
+            Ok(())
+        }
+
+        pub fn join_loader_to_default(&self) -> Result<()> {
+            let d = default_stream(self.ord)?;
+            let l = loader_stream(self.ord)?;
+            unsafe {
+                cudarc::driver::result::event::record(self.join, l.cu_stream())
+                    .map_err(|e| SynaptixError::Cuda(format!("join record: {e:?}")))?;
+                cudarc::driver::sys::cuStreamWaitEvent(d.cu_stream(), self.join, 0)
+                    .result()
+                    .map_err(|e| SynaptixError::Cuda(format!("join wait: {e:?}")))?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for StreamSyncPair {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = cudarc::driver::result::event::destroy(self.fork);
+                let _ = cudarc::driver::result::event::destroy(self.join);
+            }
+        }
+    }
+
+    pub fn copy_htod_ordered(ordinal: usize, dst: u64, src: &[u8]) -> Result<()> {
+        let stream = default_stream(ordinal)?;
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, stream.cu_stream()) }
+            .map_err(|e| SynaptixError::Cuda(format!("copy_htod_ordered: {e:?}")))
+    }
+
     // ── Эксперты из закреплённой RAM (zero-copy) ─────────────────────────
 
     /// Адрес байтов `bytes` (срез mmap бандла) в pinned-зеркале — при единой

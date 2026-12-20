@@ -61,7 +61,9 @@ impl CudaBackend {
 
         let prefetch = (a._pad & 1) != 0;
         let bf16 = (a._pad & 2) != 0;
-        let stream = if prefetch {
+        let copy_only_loader = (a._pad & 8) != 0;
+        let prep_only = (a._pad & 16) != 0;
+        let stream = if prefetch || copy_only_loader {
             synaptix_core::device::cuda::loader_stream(ord)?
         } else {
             synaptix_core::device::cuda::default_stream(ord)?
@@ -91,29 +93,34 @@ impl CudaBackend {
             return Err(SynaptixError::Unsupported("moe_zc_lru: масштабы без адресов в RAM или скретча копии"));
         }
         let arg = Arg(*a);
-        if a.router_w != 0 {
-            if a.experts > 1024 || a.k == 0 || a.k > 64 || a.h % 4 != 0 || a.rows * a.k != a.pairs {
-                return Err(SynaptixError::Unsupported("moe_zc_lru: форма роутера"));
+        if !copy_only_loader {
+            if a.router_w != 0 {
+                if a.experts > 1024 || a.k == 0 || a.k > 64 || a.h % 4 != 0 || a.rows * a.k != a.pairs {
+                    return Err(SynaptixError::Unsupported("moe_zc_lru: форма роутера"));
+                }
+                let mut b = stream.launch_builder(if bf16 { &router_bf16 } else { &router });
+                b.arg(&arg);
+                unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.experts.div_ceil(4), a.rows, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }
+                    .map_err(|e| SynaptixError::Cuda(format!("launch zc_router: {e:?}")))?;
+                let mut b = stream.launch_builder(&topk);
+                b.arg(&arg);
+                unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
+                    .map_err(|e| SynaptixError::Cuda(format!("launch zc_topk: {e:?}")))?;
             }
-            let mut b = stream.launch_builder(if bf16 { &router_bf16 } else { &router });
-            b.arg(&arg);
-            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.experts.div_ceil(8), a.rows, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
-                .map_err(|e| SynaptixError::Cuda(format!("launch zc_router: {e:?}")))?;
-            let mut b = stream.launch_builder(&topk);
-            b.arg(&arg);
-            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
-                .map_err(|e| SynaptixError::Cuda(format!("launch zc_topk: {e:?}")))?;
-        }
 
-        let serial = prefetch || a.pairs > 32;
-        let mut b = stream.launch_builder(if serial { &lru } else { &lru_w });
-        b.arg(&arg);
-        unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }
-            .map_err(|e| SynaptixError::Cuda(format!("launch zc_lru: {e:?}")))?;
-        let mut b = stream.launch_builder(&copy);
-        b.arg(&arg);
-        unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.pairs, 16, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
-            .map_err(|e| SynaptixError::Cuda(format!("launch zc_copy: {e:?}")))?;
+            let serial = prefetch || a.pairs > 32;
+            let mut b = stream.launch_builder(if serial { &lru } else { &lru_w });
+            b.arg(&arg);
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }
+                .map_err(|e| SynaptixError::Cuda(format!("launch zc_lru: {e:?}")))?;
+        }
+        if !prep_only {
+            let copy_grid_y = if copy_only_loader { 4 } else { 16 };
+            let mut b = stream.launch_builder(&copy);
+            b.arg(&arg);
+            unsafe { b.launch(cudarc::driver::LaunchConfig { grid_dim: (a.pairs, copy_grid_y, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
+                .map_err(|e| SynaptixError::Cuda(format!("launch zc_copy: {e:?}")))?;
+        }
         Ok(())
     }
 

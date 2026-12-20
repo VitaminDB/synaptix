@@ -93,7 +93,7 @@ impl CudaBackend {
         _stream: &Stream,
     ) -> Result<()> {
         let (x_st, x_lo) = x;
-        let (out_st, _out_lo) = out;
+        let (out_st, out_lo) = out;
         if !x_lo.is_contiguous() {
             return Err(SynaptixError::NonContiguous);
         }
@@ -239,9 +239,38 @@ impl CudaBackend {
 
                 let mk = (m as usize) * k;
                 let mn = (m as usize) * nn;
+                let out_f32 = out_lo.dtype() == DType::F32;
 
-                if m as usize <= 4 && !bf16 && mxfp8_gemv_a16_on() {
-                    let gv = crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?;
+                if out_f32 {
+                    let gv = if bf16 {
+                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context_bf16(&ctx)?
+                    } else {
+                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?
+                    };
+                    for r in 0..(m as usize) {
+                        let x_off = x_lo.byte_offset() + r * k * 2;
+                        let o_off = out_lo.byte_offset() + r * nn * 4;
+                        let x_s = x_buf.slice().slice(x_off..x_off + k * 2);
+                        let x_view = unsafe { x_s.transmute::<f16>(k) }.ok_or_else(|| {
+                            SynaptixError::Cuda("linear_quant MXFP8 f32: transmute x".into())
+                        })?;
+                        let mut o_s = out_buf.slice_mut().slice_mut(o_off..o_off + nn * 4);
+                        let mut out_view = unsafe { o_s.transmute_mut::<f32>(nn) }.ok_or_else(|| {
+                            SynaptixError::Cuda("linear_quant MXFP8 f32: transmute out".into())
+                        })?;
+                        crate::ops::gemm::mxfp8::gemv::gemv_mxfp8_a16_f32out(
+                            &gv, &stream, w_packed, w_scales, &x_view, &mut out_view, nn as u32, k as u32,
+                        )?;
+                    }
+                    return Ok(());
+                }
+
+                if m as usize <= 4 && mxfp8_gemv_a16_on() {
+                    let gv = if bf16 {
+                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context_bf16(&ctx)?
+                    } else {
+                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?
+                    };
                     let x_view = unsafe { x_buf.slice().transmute::<f16>(mk) }.ok_or_else(|| {
                         SynaptixError::Cuda("linear_quant MXFP8: transmute x→f16".into())
                     })?;
@@ -254,41 +283,7 @@ impl CudaBackend {
                     )?;
                     return Ok(());
                 }
-                if m == 1 {
-                    let gv = if bf16 {
-                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context_bf16(&ctx)?
-                    } else {
-                        crate::ops::gemm::mxfp8::gemv::GemvMxfp8Kernels::for_context(&ctx)?
-                    };
-                    let x_view = unsafe { x_buf.slice().transmute::<f16>(mk) }.ok_or_else(|| {
-                        SynaptixError::Cuda("linear_quant MXFP8: transmute x→f16".into())
-                    })?;
-                    let mut x_fp8 = unsafe { stream.alloc::<u8>(mk) }.map_err(|e| {
-                        SynaptixError::Cuda(format!("linear_quant MXFP8: alloc x_fp8: {e:?}"))
-                    })?;
-                    let mut x_sc = unsafe { stream.alloc::<u8>(mk / 32) }.map_err(|e| {
-                        SynaptixError::Cuda(format!("linear_quant MXFP8: alloc x_sc: {e:?}"))
-                    })?;
-                    crate::ops::quant::mxfp8::mxfp8_quant_natural(
-                        &qk, &stream, &x_view, &mut x_fp8, &mut x_sc, 1, k as u32,
-                    )?;
-                    let mut out_view =
-                        unsafe { out_buf.slice_mut().transmute_mut::<f16>(mn) }.ok_or_else(|| {
-                            SynaptixError::Cuda("linear_quant MXFP8: transmute out→f16".into())
-                        })?;
-                    crate::ops::gemm::mxfp8::gemv::gemv_mxfp8(
-                        &gv,
-                        &stream,
-                        w_packed,
-                        w_scales,
-                        &x_fp8,
-                        &x_sc,
-                        &mut out_view,
-                        nn as u32,
-                        k as u32,
-                    )?;
-                } else {
-
+                {
                     let handled = crate::ops::gemm::dispatch::mxfp8_linear_tiled(
                         &qk,
                         &ctx,
@@ -305,7 +300,6 @@ impl CudaBackend {
                         ));
                     }
                     if !handled {
-
                         crate::ops::gemm::dispatch::mxfp8_linear_dequant_fallback(
                             &qk,
                             &ctx,
@@ -332,8 +326,9 @@ impl CudaBackend {
     ) -> Result<()> {
         let (x_st, x_lo) = x;
         let (w_st, w_lo) = w;
-        let (out_st, _out_lo) = out;
+        let (out_st, out_lo) = out;
         let dtype = x_lo.dtype();
+        let out_dt = out_lo.dtype();
         if w_lo.dtype() != dtype {
             return Err(SynaptixError::Unsupported(
                 "cuda linear: dtype mismatch x/w",
@@ -366,6 +361,29 @@ impl CudaBackend {
         let ord = x_buf.ordinal();
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
 
+        if out_dt == DType::F32 && dtype == DType::BF16 {
+            let kernels = crate::ops::gemm::mma_gemv::MmaGemvKernels::for_context(&ctx)?;
+            for r in 0..m {
+                crate::ops::gemm::mma_gemv::gemv_bf16_f32out_u8(
+                    &kernels,
+                    &stream,
+                    w_buf.slice(),
+                    w_lo.byte_offset(),
+                    x_buf.slice(),
+                    x_lo.byte_offset() + r * k * 2,
+                    out_buf.slice_mut(),
+                    out_lo.byte_offset() + r * n * 4,
+                    n as u32,
+                    k as u32,
+                )?;
+            }
+            return Ok(());
+        }
+
+        if out_dt != dtype {
+            return Err(SynaptixError::Unsupported("cuda linear: out dtype mismatch"));
+        }
+
         if m == 1 || m <= small_m_gemv_rows() {
             let kernels = crate::ops::gemm::mma_gemv::MmaGemvKernels::for_context(&ctx)?;
             let es = dtype.bytes_for_numel(1);
@@ -378,7 +396,7 @@ impl CudaBackend {
                     x_buf.slice(),
                     x_lo.byte_offset() + r * k * es,
                     out_buf.slice_mut(),
-                    r * n * es,
+                    out_lo.byte_offset() + r * n * es,
                     n as u32,
                     k as u32,
                     dtype,

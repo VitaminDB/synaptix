@@ -232,7 +232,148 @@ GEMV_BLOB(gemv_q5_1, deq_q5_1, 24, 1)
 GEMV_BLOB(gemv_q8_0, deq_q8_0, 34, 1)
 GEMV_BLOB(gemv_q1_0, deq_q1_0, 18, 4)
 GEMV_BLOB(gemv_q2_0, deq_q2_0, 18, 2)
-GEMV_BLOB(gemv_mxfp4, deq_mxfp4, 17, 1)
+__device__ __forceinline__ float fp4_nib_f(unsigned nib) {
+    unsigned mag = nib & 7u;
+    unsigned lut = (mag < 4u) ? 0x03020100u : 0x0C080604u;
+    float v = (float)((lut >> ((mag & 3u) * 8u)) & 0xFFu);
+    return (nib & 8u) ? -v : v;
+}
+
+__device__ __forceinline__ float dot4_mxfp4_pair(uint32_t q, act2_t lo0, act2_t lo1, act2_t hi0, act2_t hi1) {
+    float2 fl0 = act2_to_f2(lo0);
+    float2 fl1 = act2_to_f2(lo1);
+    float2 fh0 = act2_to_f2(hi0);
+    float2 fh1 = act2_to_f2(hi1);
+    float s = 0.f;
+    s = fmaf(fp4_nib_f(q & 0xFu), fl0.x, s);
+    s = fmaf(fp4_nib_f((q >> 4) & 0xFu), fh0.x, s);
+    s = fmaf(fp4_nib_f((q >> 8) & 0xFu), fl0.y, s);
+    s = fmaf(fp4_nib_f((q >> 12) & 0xFu), fh0.y, s);
+    s = fmaf(fp4_nib_f((q >> 16) & 0xFu), fl1.x, s);
+    s = fmaf(fp4_nib_f((q >> 20) & 0xFu), fh1.x, s);
+    s = fmaf(fp4_nib_f((q >> 24) & 0xFu), fl1.y, s);
+    s = fmaf(fp4_nib_f((q >> 28) & 0xFu), fh1.y, s);
+    return s;
+}
+
+__device__ __forceinline__ float dot32_mxfp4(const uint8_t *__restrict__ blk, const act_t *__restrict__ x) {
+    unsigned long long addr = (unsigned long long)blk;
+    unsigned off = (unsigned)(addr & 3ull);
+    const uint32_t *p = (const uint32_t *)(addr & ~3ull);
+    uint32_t r0 = __ldg(p);
+    uint32_t r1 = __ldg(p + 1);
+    uint32_t r2 = __ldg(p + 2);
+    uint32_t r3 = __ldg(p + 3);
+    uint32_t r4 = __ldg(p + 4);
+    uint8_t e8m0 = (uint8_t)(r0 >> (off * 8u));
+    uint32_t q0, q1, q2, q3;
+    if (off == 3u) {
+        q0 = r1; q1 = r2; q2 = r3; q3 = r4;
+    } else {
+        unsigned sh = (off + 1u) * 8u;
+        q0 = __funnelshift_r(r0, r1, sh);
+        q1 = __funnelshift_r(r1, r2, sh);
+        q2 = __funnelshift_r(r2, r3, sh);
+        q3 = __funnelshift_r(r3, r4, sh);
+    }
+    const uint4 *xp = reinterpret_cast<const uint4 *>(x);
+    uint4 xv0 = xp[0], xv1 = xp[1], xv2 = xp[2], xv3 = xp[3];
+    const act2_t *h0 = reinterpret_cast<const act2_t *>(&xv0);
+    const act2_t *h1 = reinterpret_cast<const act2_t *>(&xv1);
+    const act2_t *h2 = reinterpret_cast<const act2_t *>(&xv2);
+    const act2_t *h3 = reinterpret_cast<const act2_t *>(&xv3);
+    float sum = dot4_mxfp4_pair(q0, h0[0], h0[1], h2[0], h2[1])
+              + dot4_mxfp4_pair(q1, h0[2], h0[3], h2[2], h2[3])
+              + dot4_mxfp4_pair(q2, h1[0], h1[1], h3[0], h3[1])
+              + dot4_mxfp4_pair(q3, h1[2], h1[3], h3[2], h3[3]);
+    return e8m0_half(e8m0) * sum;
+}
+
+#define GEMV_MXFP4_BODY_EPI(WROW_EXPR, STORE)                                                      \
+    const unsigned sub = threadIdx.x & (lpr - 1);                                                  \
+    const unsigned subs = K / 32;                                                                  \
+    float acc[GEMV_MAX_M];                                                                         \
+    _Pragma("unroll") for (int m = 0; m < GEMV_MAX_M; ++m) acc[m] = 0.f;                           \
+    if (row_ok) {                                                                                  \
+        const uint8_t *wrow_ = (WROW_EXPR);                                                        \
+        for (unsigned s = sub; s < subs; s += lpr) {                                               \
+            const uint8_t *blk = wrow_ + (size_t)s * 17;                                           \
+            const act_t *xs = x + (size_t)s * 32;                                                  \
+            for (int m = 0; m < M; ++m) acc[m] += dot32_mxfp4(blk, xs + (size_t)m * x_stride);     \
+        }                                                                                          \
+    }                                                                                              \
+    _Pragma("unroll") for (int m = 0; m < GEMV_MAX_M; ++m) {                                       \
+        float v = acc[m];                                                                          \
+        for (unsigned o = lpr >> 1; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o, lpr); \
+        acc[m] = v;                                                                                \
+    }                                                                                              \
+    if (row_ok && sub == 0) {                                                                      \
+        for (int m = 0; m < M; ++m) STORE(m, acc[m]);                                              \
+    }
+
+extern "C" __global__ void gemv_mxfp4(const uint8_t *__restrict__ w, const uint8_t *__restrict__ sw,
+                                      const act_t *__restrict__ x, act_t *__restrict__ out,
+                                      unsigned N, unsigned K, int M, unsigned x_stride,
+                                      unsigned out_stride, unsigned row_bytes, unsigned lpr) {
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    (void)sw;
+    GEMV_MXFP4_BODY_EPI(w + (size_t)row * row_bytes,
+                        ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_mxfp4_batched(
+    const unsigned long long *__restrict__ w_ptrs, const unsigned long long *__restrict__ sw_ptrs,
+    const unsigned long long *__restrict__ x_ptrs, const unsigned long long *__restrict__ out_ptrs,
+    unsigned N, unsigned K, unsigned row_bytes, unsigned lpr) {
+    const unsigned e = blockIdx.y;
+    const uint8_t *w = (const uint8_t *)w_ptrs[e];
+    const act_t *x = (const act_t *)x_ptrs[e];
+    act_t *out = (act_t *)out_ptrs[e];
+    (void)sw_ptrs;
+    const int M = 1;
+    const unsigned x_stride = 0, out_stride = 0;
+    const unsigned row = GEMV_ROW;
+    const bool row_ok = row < N;
+    GEMV_MXFP4_BODY_EPI(w + (size_t)row * row_bytes,
+                        ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_mxfp4_indexed(GEMV_INDEXED_ARGS) {
+    GEMV_INDEXED_HEAD
+    (void)sw_table;
+    GEMV_MXFP4_BODY_EPI((const uint8_t *)w_table[e] + (size_t)row * row_bytes,
+                        ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_mxfp4_grouped(GEMV_GROUPED_ARGS) {
+    GEMV_GROUPED_HEAD
+    GEMV_MXFP4_BODY_EPI(w + (size_t)lrow * row_bytes,
+                        ([&](int m, float v) { out[(size_t)m * out_stride + row] = to_act(v); }))
+}
+
+extern "C" __global__ void gemv_mxfp4_indexed_acc(GEMV_INDEXED_ACC_ARGS) {
+    GEMV_INDEXED_ACC_HEAD
+    (void)sw_table;
+    GEMV_MXFP4_BODY_EPI((const uint8_t *)w_table[e] + (size_t)row * row_bytes,
+                        ([&](int, float v) { atomicAdd(accum + row, wp * v); }))
+}
+
+extern "C" __global__ void gemv_mxfp4_indexed_relu2c(GEMV_INDEXED_ARGS, float lim) {
+    GEMV_INDEXED_HEAD
+    (void)sw_table;
+    const float inv_lim = 1.0f / lim;
+    GEMV_MXFP4_BODY_EPI((const uint8_t *)w_table[e] + (size_t)row * row_bytes,
+                        ([&](int, float acc_v) {
+                            float v = act_to_f(to_act(acc_v));
+                            float r = 0.f;
+                            if (v > 0.f) {
+                                float c = act_to_f(to_act(lim * tanhf(v * inv_lim)));
+                                r = c * c;
+                            }
+                            out[row] = to_act(r);
+                        }))
+}
 GEMV_BLOB(gemv_nvfp4, deq_nvfp4, 36, 2)
 GEMV_BLOB(gemv_iq4_nl, deq_iq4_nl, 18, 1)
 GEMV_BLOB(gemv_q2_k, deq_q2_k, 84, 8)

@@ -179,7 +179,11 @@ impl CudaBackend {
         let ord = w_buf.ordinal();
         let ctx = synaptix_core::device::cuda::get(ord)?;
         let stream = synaptix_core::device::cuda::default_stream(ord)?;
-        let quant_k = crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?;
+        let quant_k = if w_lo.dtype() == DType::BF16 {
+            crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context_bf16(&ctx)?
+        } else {
+            crate::ops::quant::mxfp8::Mxfp8QuantKernels::for_context(&ctx)?
+        };
 
         let nk = n * k;
         let w_view = unsafe { w_buf.slice().transmute::<f16>(nk) }

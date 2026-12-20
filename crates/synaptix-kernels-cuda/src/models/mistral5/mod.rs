@@ -14,17 +14,24 @@ use crate::runtime::compile::{compile_module, load_fn};
 
 const NAMES: &[&str] = &[
     "mistral5_wide_read",
+    "mistral5_wide_read2",
     "mistral5_wide_write",
+    "mistral5_wide_write_read",
+    "mistral5_wide_write_read2",
     "mistral5_wide_init",
     "mistral5_conv_silu",
     "mistral5_gdp_scan",
+    "mistral5_gdp_scan_gate_norm",
     "mistral5_gdp_expand",
     "mistral5_gdp_gather",
     "mistral5_gate_norm",
+    "mistral5_moe_reduce_norm",
     "mistral5_cache_put",
+    "mistral5_cache_put_kv",
     "mistral5_relu2c",
     "mistral5_layernorm",
     "mistral5_idx_score",
+    "mistral5_mqa_decode",
     "mistral5_sparse_attn",
 ];
 

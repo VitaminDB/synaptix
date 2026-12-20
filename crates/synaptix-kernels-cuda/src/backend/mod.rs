@@ -1288,6 +1288,25 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.quant_gemv_indexed_swiglu_impl(w_table, s_table, dtype, idx, x, out, inter, k, experts, pairs, rows_per_pair, _stream)
     }
+
+    fn quant_gemv_indexed_relu2c(
+        &self,
+        w_table: &Storage,
+        s_table: &Storage,
+        dtype: DType,
+        idx: (&Storage, &Layout),
+        x: (&Storage, DType),
+        out: (&mut Storage, &Layout),
+        n: usize,
+        k: usize,
+        experts: usize,
+        pairs: usize,
+        rows_per_pair: bool,
+        lim: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.quant_gemv_indexed_relu2c_impl(w_table, s_table, dtype, idx, x, out, n, k, experts, pairs, rows_per_pair, lim, _stream)
+    }
     fn dec_attn_prep(
         &self,
         dtype: DType,

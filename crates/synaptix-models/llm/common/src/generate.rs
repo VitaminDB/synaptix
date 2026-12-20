@@ -122,29 +122,25 @@ impl StreamSink for NoopSink {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PrefilterMode {
+    TopK(usize),
+    MinP { temp: f32, log_min_p: f32 },
+}
+
 pub struct TokenSampler {
     pipeline: LogitPipeline,
     sampler: Box<dyn Sampler>,
     rng: Philox4x32,
     context: Vec<u32>,
     step: usize,
-    /// Сколько токенов хвоста контекста реально нужно процессорам штрафов:
-    /// `None` — штрафы выключены, `Some(0)` — весь контекст, `Some(n)` — окно.
-    ///
-    /// Нужно не для семантики, а чтобы не копировать весь контекст в
-    /// `ProcessorContext` на каждом шаге декода: на промпте агента в 30k
-    /// токенов это 120 КБ memcpy и 30k итераций штрафа на каждый токен.
     penalty_window: Option<usize>,
     constraint: Option<SharedConstraint>,
     eos: Vec<u32>,
-    /// Сколько лучших кандидатов достаточно для точного выбора (см.
-    /// [`TokenSampler::sample_prefiltered`]): `top_k` или 1 у жадного; `None`
-    /// — нужен весь словарь (`top_k = 0`, повышающие штрафы).
-    prefilter_k: Option<usize>,
+    prefilter: Option<PrefilterMode>,
+    valid_cache: Option<(synaptix_core::device::Device, usize, Tensor)>,
 }
 
-/// Сколько кандидатов отбирается на карте: с запасом против штрафов, которые
-/// сдвигают лучшие токены вниз.
 const PREFILTER_CANDIDATES: usize = 256;
 
 impl TokenSampler {
@@ -161,7 +157,8 @@ impl TokenSampler {
             penalty_window: penalties_on.then_some(cfg.repeat_last_n),
             constraint: cfg.constraint.clone(),
             eos: cfg.eos_token_ids.iter().copied().chain(cfg.eos_token_id).collect(),
-            prefilter_k: prefilter_k(cfg),
+            prefilter: prefilter_mode(cfg),
+            valid_cache: None,
         }
     }
 
@@ -229,23 +226,23 @@ impl TokenSampler {
         Ok(tok)
     }
 
-    /// Выбор по лучшим кандидатам, отобранным на карте: на хост едут 256
-    /// пар «id, логит» вместо всего словаря, и процессоры (штрафы,
-    /// temperature, top-k/p, min-p) идут по 256 значениям, а не по 248k —
-    /// на декоде это 1,3 мс хоста на токен. Результат тот же, что у полного
-    /// пути: штрафы логиты только понижают, поэтому если хотя бы `k`
-    /// кандидатов без штрафа выше 256-го, итоговые `k` лучших — внутри
-    /// набора; иначе `None`, и выбор идёт по всему словарю. Генератор
-    /// случайных чисел расходуется так же.
     fn sample_prefiltered(&mut self, logits: &Tensor) -> Result<Option<u32>, ModelError> {
-        let Some(k) = self.prefilter_k else { return Ok(None) };
+        let Some(mode) = self.prefilter else { return Ok(None) };
         if !logits.device().is_cuda() || logits.numel() <= PREFILTER_CANDIDATES {
             return Ok(None);
         }
         let e = |e: synaptix_core::error::SynaptixError| ModelError::Forward(e.to_string());
         let n = logits.numel();
+        let dev = logits.device();
         let row = logits.flatten_all().and_then(|t| t.to_dtype(DType::F32)).and_then(|t| t.reshape(vec![1, n])).map_err(e)?;
-        let valid = Tensor::from_vec(vec![n as u32], vec![1], logits.device()).map_err(e)?;
+        let valid = match &self.valid_cache {
+            Some((d, len, t)) if *d == dev && *len == n => t.clone(),
+            _ => {
+                let t = Tensor::from_vec(vec![n as u32], vec![1], dev).map_err(e)?;
+                self.valid_cache = Some((dev, n, t.clone()));
+                t
+            }
+        };
         let ids_dev = row.topk_wide(&valid, PREFILTER_CANDIDATES).and_then(|t| t.flatten_all()).map_err(e)?;
         let vals = row.index_select(1, &ids_dev).and_then(|t| t.flatten_all()).and_then(|t| t.to_vec1::<f32>()).map_err(e)?;
         let ids = ids_dev.to_vec1::<u32>().map_err(e)?;
@@ -261,9 +258,25 @@ impl TokenSampler {
                 counts[i] += 1;
             }
         }
-        let clean = vals.iter().zip(&counts).filter(|(v, c)| **c == 0 && v.is_finite() && **v > floor).count();
-        if clean < k {
-            return Ok(None);
+        match mode {
+            PrefilterMode::TopK(k) => {
+                let clean = vals.iter().zip(&counts).filter(|(v, c)| **c == 0 && v.is_finite() && **v > floor).count();
+                if clean < k {
+                    return Ok(None);
+                }
+            }
+            PrefilterMode::MinP { temp, log_min_p } => {
+                let max_clean = vals
+                    .iter()
+                    .zip(&counts)
+                    .filter(|(v, c)| **c == 0 && v.is_finite())
+                    .map(|(v, _)| *v)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let cutoff = max_clean + temp.max(1e-6) * log_min_p - 1e-4;
+                if !max_clean.is_finite() || !(floor < cutoff) {
+                    return Ok(None);
+                }
+            }
         }
         let mut compact = vals;
         let compact_ids: Vec<u32> = counts
@@ -793,17 +806,21 @@ fn build_logit_pipeline(cfg: &GenerationConfig) -> LogitPipeline {
     p
 }
 
-/// См. [`TokenSampler::sample_prefiltered`]: отбор кандидатов точен, пока
-/// процессоры только понижают логиты и смотрят на `top_k` лучших.
-fn prefilter_k(cfg: &GenerationConfig) -> Option<usize> {
+fn prefilter_mode(cfg: &GenerationConfig) -> Option<PrefilterMode> {
     let lowering = cfg.repetition_penalty >= 1.0 && cfg.presence_penalty >= 0.0 && cfg.frequency_penalty >= 0.0;
     if !lowering || cfg.constraint.is_some() {
         return None;
     }
     if cfg.temperature <= 0.0 {
-        return Some(1);
+        return Some(PrefilterMode::TopK(1));
     }
-    (cfg.top_k > 0 && cfg.top_k <= PREFILTER_CANDIDATES / 4).then_some(cfg.top_k)
+    if cfg.top_k > 0 && cfg.top_k <= PREFILTER_CANDIDATES / 4 {
+        return Some(PrefilterMode::TopK(cfg.top_k));
+    }
+    if cfg.top_k == 0 && cfg.min_p > 0.0 && cfg.min_p < 1.0 {
+        return Some(PrefilterMode::MinP { temp: cfg.temperature, log_min_p: cfg.min_p.ln() });
+    }
+    None
 }
 
 fn build_sampler(cfg: &GenerationConfig) -> Box<dyn Sampler> {

@@ -379,10 +379,24 @@ pub struct ZcLayer {
     /// Адреса блобов всех экспертов в закреплённой RAM (для асинхронной DMA-подкачки на префилле).
     host_blobs: Vec<ExpertBlobs>,
     ord: usize,
-    /// Скретч упреждающей подкачки (живёт со слоем: его читают ядра второго стрима).
     pf: Mutex<Option<PfScratch>>,
-    /// Незавершённая подкачка: событие второго стрима и вход, который она читает.
     pending: Mutex<Option<(LoaderDone, Tensor)>>,
+    dec: Mutex<Option<Arc<DecodeScratch>>>,
+}
+
+pub struct DecodeScratch {
+    pub idx: Tensor,
+    pub wts: Tensor,
+    pub logits: Tensor,
+    pub eff_gu: Tensor,
+    pub eff_dn: Tensor,
+    pub eff_s: Option<(Tensor, Tensor)>,
+    pub cp: Tensor,
+    pub gu_t: ExpertTable,
+    pub dn_t: ExpertTable,
+    pub iota: Tensor,
+    pub sync: synaptix_core::device::cuda::StreamSyncPair,
+    pub k: usize,
 }
 
 struct PfScratch {
@@ -571,6 +585,7 @@ impl ZcLayer {
             ord,
             pf: Mutex::new(None),
             pending: Mutex::new(None),
+            dec: Mutex::new(None),
         };
         Ok(Some(me))
     }
@@ -748,6 +763,107 @@ impl ZcLayer {
         let gu = gu.ok_or_else(|| zerr("таблица gate_up"))?;
         let dn = dn.ok_or_else(|| zerr("таблица down"))?;
         Ok((gu, dn, pool.iota(pairs)?))
+    }
+
+    pub fn has_decode_scratch(&self, k: usize) -> bool {
+        self.dec.lock().ok().and_then(|g| g.as_ref().map(|s| s.k == k)).unwrap_or(false)
+    }
+
+    pub fn ensure_decode_scratch(&self, pool: &ZcPool, k: usize) -> Result<Arc<DecodeScratch>, ModelError> {
+        let mut g = self.dec.lock().map_err(|_| zerr("скретч декода отравлен"))?;
+        if let Some(sc) = g.as_ref().filter(|s| s.k == k) {
+            return Ok(sc.clone());
+        }
+        if synaptix_core::device::cuda::graph_capturing() {
+            return Err(zerr("аллокация DecodeScratch под захватом CUDA-графа запрещена"));
+        }
+        let dev = pool.device;
+        let split = self.split_scales();
+        let idx = Tensor::zeros(vec![k], DType::U32, dev).map_err(zerr)?;
+        let wts = Tensor::zeros(vec![k], DType::F32, dev).map_err(zerr)?;
+        let logits = Tensor::zeros(vec![1, self.experts], DType::F32, dev).map_err(zerr)?;
+        let eff_gu = Tensor::zeros(vec![k], DType::I64, dev).map_err(zerr)?;
+        let eff_dn = Tensor::zeros(vec![k], DType::I64, dev).map_err(zerr)?;
+        let eff_s = if split {
+            Some((
+                Tensor::zeros(vec![k], DType::I64, dev).map_err(zerr)?,
+                Tensor::zeros(vec![k], DType::I64, dev).map_err(zerr)?,
+            ))
+        } else {
+            None
+        };
+        let cp = Tensor::zeros(vec![if split { 5 } else { 3 }, k], DType::I64, dev).map_err(zerr)?;
+        let (gu_t, dn_t) = match &eff_s {
+            Some((gs, ds)) if self.shuffled => (
+                ExpertTable::from_tensors_nvfp4(self.gu_shape.0, self.gu_shape.1, eff_gu.clone(), gs.clone()),
+                ExpertTable::from_tensors_nvfp4(self.dn_shape.0, self.dn_shape.1, eff_dn.clone(), ds.clone()),
+            ),
+            Some((gs, ds)) => (
+                ExpertTable::from_tensors_dense(self.gu_shape.0, self.gu_shape.1, self.dtype, eff_gu.clone(), gs.clone()),
+                ExpertTable::from_tensors_dense(self.dn_shape.0, self.dn_shape.1, self.dtype, eff_dn.clone(), ds.clone()),
+            ),
+            None => (
+                ExpertTable::from_tensor_dense(self.gu_shape.0, self.gu_shape.1, self.dtype, eff_gu.clone()),
+                ExpertTable::from_tensor_dense(self.dn_shape.0, self.dn_shape.1, self.dtype, eff_dn.clone()),
+            ),
+        };
+        let gu_t = gu_t.ok_or_else(|| zerr("таблица gate_up"))?;
+        let dn_t = dn_t.ok_or_else(|| zerr("таблица down"))?;
+        let iota = pool.iota(k)?;
+        let sync = synaptix_core::device::cuda::StreamSyncPair::new(self.ord).map_err(zerr)?;
+        let sc = Arc::new(DecodeScratch { idx, wts, logits, eff_gu, eff_dn, eff_s, cp, gu_t, dn_t, iota, sync, k });
+        *g = Some(sc.clone());
+        Ok(sc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_routed_sigmoid_async(
+        &self,
+        pool: &ZcPool,
+        k: usize,
+        router: &Tensor,
+        x: &Tensor,
+        select_bias: Option<&Tensor>,
+        routed_scale: f32,
+    ) -> Result<Arc<DecodeScratch>, ModelError> {
+        self.resolve_pending()?;
+        let sc = self.ensure_decode_scratch(pool, k)?;
+        let dev = pool.device;
+        let cpa = addr(&sc.cp)?;
+        let row = 8 * k as u64;
+        let mut a = self.launch_base()?;
+        a.idx = addr(&sc.idx)?;
+        a.eff_gu = addr(&sc.eff_gu)?;
+        a.eff_dn = addr(&sc.eff_dn)?;
+        a.cp_src_gu = cpa;
+        a.cp_src_dn = cpa + row;
+        a.cp_dst = cpa + 2 * row;
+        a.pairs = k as u32;
+        if let Some((gs, ds)) = &sc.eff_s {
+            a.eff_gu_s = addr(gs)?;
+            a.eff_dn_s = addr(ds)?;
+            a.cp_src_gu_s = cpa + 3 * row;
+            a.cp_src_dn_s = cpa + 4 * row;
+        }
+        a.router_w = addr(router)?;
+        a.x = addr(x)?;
+        a.logits = addr(&sc.logits)?;
+        a.wts = addr(&sc.wts)?;
+        a.rows = 1;
+        a.k = k as u32;
+        a.h = x.dims()[1] as u32;
+        a._pad = 4 | 16 | if x.dtype() == DType::BF16 { 2 } else { 0 };
+        a.select_bias = match select_bias {
+            Some(b) => addr(b)?,
+            None => 0,
+        };
+        a.routed_scale = routed_scale;
+        synaptix_core::tensor::ops::moe_zc_lru(dev, &a).map_err(zerr)?;
+        sc.sync.fork_default_to_loader().map_err(zerr)?;
+        a._pad = 8;
+        a.router_w = 0;
+        synaptix_core::tensor::ops::moe_zc_lru(dev, &a).map_err(zerr)?;
+        Ok(sc)
     }
 
     /// Дождаться (на карте, не на хосте) упреждающей подкачки этого слоя:

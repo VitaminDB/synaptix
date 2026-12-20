@@ -241,6 +241,36 @@ impl QLinear {
         crate::model::lora::apply(self, x, y).map_err(|e| ModelError::Forward(format!("LoRA: {e}")))
     }
 
+    pub fn forward_f32(&self, x: &Tensor) -> Result<Tensor, ModelError> {
+        if self.has_lora() {
+            return self.forward(x)?.to_dtype(DType::F32).map_err(|e| ModelError::Forward(e.to_string()));
+        }
+        match self {
+            QLinear::Dense(l) if l.bias().is_none() => {
+                x.linear_f32(&l.weight()).map_err(|e| ModelError::Forward(e.to_string()))
+            }
+            QLinear::Quant(w) => {
+                x.linear_quant_f32(w).map_err(|e| ModelError::Forward(e.to_string()))
+            }
+            _ => self.forward(x)?.to_dtype(DType::F32).map_err(|e| ModelError::Forward(e.to_string())),
+        }
+    }
+
+    pub fn forward_f32_into(&self, x: &Tensor, out: &mut Tensor) -> Result<(), ModelError> {
+        if self.has_lora() {
+            return Err(ModelError::Forward("forward_f32_into: LoRA unsupported".into()));
+        }
+        match self {
+            QLinear::Dense(l) if l.bias().is_none() => {
+                x.linear_f32_into(&l.weight(), out).map_err(|e| ModelError::Forward(e.to_string()))
+            }
+            QLinear::Quant(w) => {
+                x.linear_quant_f32_into(w, out).map_err(|e| ModelError::Forward(e.to_string()))
+            }
+            _ => Err(ModelError::Forward("forward_f32_into: unsupported QLinear variant".into())),
+        }
+    }
+
     /// Есть ли у проекции включённый адаптер LoRA.
     pub fn has_lora(&self) -> bool {
         crate::model::lora::has(self)

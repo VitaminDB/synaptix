@@ -1034,6 +1034,11 @@ impl ExpertTables<'_> {
     }
 }
 
+pub struct ZcAsyncHandle {
+    pub scratch: Arc<crate::moe_zc::DecodeScratch>,
+    _router_in: Tensor,
+}
+
 pub struct MoeFfn {
     cfg: MoeConfig,
     /// Путь блока в источнике весов — ключи калибровки (`calib::record`).
@@ -2247,17 +2252,25 @@ impl MoeFfn {
             };
             dn_t.gemv_indexed(&iota, &ph, &sh, true).map_err(ferr)?
         } else {
-            let hh = if matches!(self.cfg.activation, Activation::Silu) {
-                match gu_t.gemv_indexed_dense_swiglu(&iota, &x_rows, t > 1) {
+            let hh = match self.cfg.activation {
+                Activation::Silu => match gu_t.gemv_indexed_dense_swiglu(&iota, &x_rows, t > 1) {
                     Ok(h) => h,
                     Err(_) => {
                         let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
                         self.swiglu(&gu)?
                     }
+                },
+                Activation::Relu2Clamp(lim) => match gu_t.gemv_indexed_dense_relu2c(&iota, &x_rows, t > 1, lim as f32) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
+                        self.swiglu(&gu)?
+                    }
+                },
+                _ => {
+                    let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
+                    self.swiglu(&gu)?
                 }
-            } else {
-                let gu = gu_t.gemv_indexed_dense(&iota, &x_rows, t > 1).map_err(ferr)?;
-                self.swiglu(&gu)?
             };
             let hh = if hh.is_contiguous() { hh } else { hh.contiguous().map_err(ferr)? };
             // down — строками по парам и детерминированная взвешенная сумма по
@@ -2285,6 +2298,136 @@ impl MoeFfn {
             }
             None => mixed,
         }))
+    }
+
+    pub fn zc_decode_ready(&self) -> bool {
+        let Ok(guard) = self.zc.layer.lock() else { return false };
+        let Some(layer) = guard.as_ref() else { return false };
+        if !layer.has_decode_scratch(self.cfg.num_experts_per_tok) {
+            return false;
+        }
+        if self.cfg.ext.select_bias.is_some() && self.zc_select_bias.get().is_none() {
+            return false;
+        }
+        true
+    }
+
+    pub fn zc_stage_async_start(&self, router_in: &Tensor) -> Result<Option<ZcAsyncHandle>, ModelError> {
+        let (Some(pool), ExpertStore::Lazy { source, count }) = (&self.zc_pool, &self.experts) else {
+            return Ok(None);
+        };
+        if !self.cfg.ext.sigmoid_scoring
+            || self.cfg.per_expert_scale.is_some()
+            || router_in.dims()[0] != 1
+            || !matches!(router_in.dtype(), DType::F16 | DType::BF16)
+            || !router_in.is_contiguous()
+            || self.router.dtype() != DType::F32
+            || !self.router.is_contiguous()
+            || self.cfg.num_experts > 1024
+            || self.cfg.num_experts_per_tok > 64
+            || router_in.dims()[1] % 4 != 0
+        {
+            return Ok(None);
+        }
+        let mut guard = self.zc.layer.lock().map_err(|_| ModelError::Forward("zero-copy: состояние отравлено".into()))?;
+        if guard.is_none() {
+            if synaptix_core::device::cuda::graph_capturing() {
+                return Err(ModelError::Forward("MoE zero-copy: сборка слоя под захватом CUDA-графа запрещена".into()));
+            }
+            if pool.slots_per_layer().min(*count) < pool.min_slots().min(*count) {
+                return Ok(None);
+            }
+            let probe = source.fetch(self.layer_id, 0, Device::Cpu)?;
+            let (Some(gq), Some(dq)) = (probe.0.quant_weight(), probe.1.quant_weight()) else { return Ok(None) };
+            let dtype = gq.dtype();
+            if !crate::moe_zc::zc_format(dtype) || dq.dtype() != dtype {
+                return Ok(None);
+            }
+            let seed = self.zc.seed.lock().ok().map(|s| s.clone()).filter(|s| s.len() == *count);
+            let built = crate::moe_zc::ZcLayer::build(
+                source.as_ref(),
+                self.layer_id,
+                *count,
+                dtype,
+                (gq.n(), gq.k()),
+                (dq.n(), dq.k()),
+                pool,
+                seed.as_deref(),
+            )?;
+            match built {
+                Some(l) => self.zc.store_layer(&mut guard, l),
+                None => return Ok(None),
+            }
+        }
+        let layer = guard.as_ref().expect("собран выше");
+        let ferr = |e: SynError| ModelError::Forward(format!("MoE zero-copy: {e}"));
+        let bias_t: Option<Tensor> = match &self.cfg.ext.select_bias {
+            Some(b) => Some(match self.zc_select_bias.get() {
+                Some(t) => t.clone(),
+                None => {
+                    if synaptix_core::device::cuda::graph_capturing() {
+                        return Err(ModelError::Forward("MoE zero-copy: кэш select_bias под захватом CUDA-графа запрещён".into()));
+                    }
+                    let t = Tensor::from_vec(b.clone(), vec![b.len()], self.device).map_err(ferr)?;
+                    let _ = self.zc_select_bias.set(t.clone());
+                    t
+                }
+            }),
+            None => None,
+        };
+        let scale = if self.cfg.ext.routed_scale > 0.0 { self.cfg.ext.routed_scale } else { 1.0 };
+        let scratch = layer.stage_routed_sigmoid_async(
+            pool,
+            self.cfg.num_experts_per_tok,
+            &self.router,
+            router_in,
+            bias_t.as_ref(),
+            scale,
+        )?;
+        Ok(Some(ZcAsyncHandle { scratch, _router_in: router_in.clone() }))
+    }
+
+    pub fn zc_finish_rows(&self, x: &Tensor, handle: ZcAsyncHandle) -> Result<(Tensor, Tensor), ModelError> {
+        let ferr = |e: SynError| ModelError::Forward(format!("MoE zero-copy: {e}"));
+        handle.scratch.sync.join_loader_to_default().map_err(ferr)?;
+        let xa = if matches!(x.dtype(), DType::F16 | DType::BF16) { x.clone() } else { to_f16(x)? };
+        let xa = if xa.is_contiguous() { xa } else { xa.contiguous().map_err(ferr)? };
+        let sc = &handle.scratch;
+        let rows = if !sc.gu_t.is_dense() && !sc.dn_t.is_dense() {
+            let x_f16 = if xa.dtype() == DType::F16 { xa } else { to_f16(&xa)? };
+            let (px, sx) = x_f16.nvfp4_quantize_act().map_err(ferr)?;
+            let gu = sc.gu_t.gemv_indexed(&sc.iota, &px, &sx, false).map_err(ferr)?;
+            let hh = self.swiglu(&gu)?;
+            let hh = if hh.dtype() == DType::F16 { hh } else { to_f16(&hh)? };
+            let (ph, sh) = hh.nvfp4_quantize_act().map_err(ferr)?;
+            sc.dn_t.gemv_indexed(&sc.iota, &ph, &sh, true).map_err(ferr)?
+        } else {
+            let hh = match self.cfg.activation {
+                Activation::Relu2Clamp(lim) => match sc.gu_t.gemv_indexed_dense_relu2c(&sc.iota, &xa, false, lim as f32) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let gu = sc.gu_t.gemv_indexed_dense(&sc.iota, &xa, false).map_err(ferr)?;
+                        self.swiglu(&gu)?
+                    }
+                },
+                Activation::Silu => match sc.gu_t.gemv_indexed_dense_swiglu(&sc.iota, &xa, false) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let gu = sc.gu_t.gemv_indexed_dense(&sc.iota, &xa, false).map_err(ferr)?;
+                        self.swiglu(&gu)?
+                    }
+                },
+                _ => {
+                    let gu = sc.gu_t.gemv_indexed_dense(&sc.iota, &xa, false).map_err(ferr)?;
+                    self.swiglu(&gu)?
+                }
+            };
+            let hh = if hh.is_contiguous() { hh } else { hh.contiguous().map_err(ferr)? };
+            sc.dn_t.gemv_indexed_dense(&sc.iota, &hh, true).map_err(ferr)?
+        };
+        let wts = sc.wts.clone();
+        drop(handle);
+        Ok((rows, wts))
     }
 
     /// Top-`k` экспертов, которых роутер ЭТОГО слоя выбрал бы для `x: [1, H]`
