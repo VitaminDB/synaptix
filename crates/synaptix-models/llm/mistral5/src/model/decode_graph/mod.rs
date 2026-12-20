@@ -33,6 +33,9 @@ pub(crate) struct DecodeGraphState {
 
 pub(crate) struct DecodeGraphCell(Mutex<Option<DecodeGraphState>>);
 
+unsafe impl Send for DecodeGraphCell {}
+unsafe impl Sync for DecodeGraphCell {}
+
 impl DecodeGraphCell {
     pub(crate) fn new() -> Self {
         Self(Mutex::new(None))
