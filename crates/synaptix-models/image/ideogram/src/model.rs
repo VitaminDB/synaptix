@@ -26,7 +26,7 @@ use crate::config::{
     MAX_REFERENCE_TOKENS, MAX_TEXT_TOKENS, OUT_PX, REF_PX, SCHEDULE_ALPHA, SCHEDULE_MU, SCHEDULE_STD,
 };
 use crate::schedule::LogitNormalSchedule;
-use crate::transformer::{build_rope, IdeogramTransformer, Inputs, Pos};
+use crate::transformer::{build_rope, IdeogramTransformer, Inputs, Placement, Pos};
 use crate::{vae, IdeogramError, Result};
 
 /// Закодированный промпт: склейка 13 слоёв энкодера `[Lt, 53248]` (BF16,
@@ -158,6 +158,7 @@ pub struct IdeogramModel {
     te_config: TextEncoderConfig,
     vae_config: Flux2VaeConfig,
     tokenizer: HfTokenizer,
+    memory: Placement,
 }
 
 impl IdeogramModel {
@@ -192,7 +193,18 @@ impl IdeogramModel {
         let tokenizer = HfTokenizer::from_bytes(&rd("tokenizer/tokenizer.json")?)
             .map_err(|e| IdeogramError::Tokenizer(e.to_string()))?;
         let compute = if device.is_cuda() { compute } else { DType::F32 };
-        Ok(Self { source, device, compute, quant, config, te_config, vae_config, tokenizer })
+        Ok(Self { source, device, compute, quant, config, te_config, vae_config, tokenizer, memory: Placement::Auto })
+    }
+
+    /// Где держать блоки DiT (по умолчанию — по свободной VRAM).
+    pub fn with_memory(mut self, mode: Placement) -> Self {
+        self.memory = mode;
+        self
+    }
+
+    /// Токенов в проходе DiT: текст + референсы + латент.
+    pub fn tokens_for(width: usize, height: usize, ref_tokens: usize, text_tokens: usize) -> usize {
+        text_tokens + ref_tokens + (snap_side(width) / OUT_PX) * (snap_side(height) / OUT_PX)
     }
 
     pub fn config(&self) -> &IdeogramConfig {
@@ -235,6 +247,7 @@ impl IdeogramModel {
     /// Промпт → условие. `edit` — будут ли референсы (меняет шаблон).
     pub fn encode_prompt(&self, prompt: &str, edit: bool) -> Result<IdeogramConditioning> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
+        crate::caption::check_prompt(prompt).map_err(IdeogramError::Config)?;
         let dev = self.device;
         memory::release_pools(dev);
         let ids = self.tokenize(prompt, edit)?;
@@ -297,18 +310,20 @@ impl IdeogramModel {
         Ok(r)
     }
 
-    /// Загрузить DiT.
-    pub fn load_transformer(&self) -> Result<IdeogramTransformer> {
+    /// Загрузить DiT под проход в `tokens` токенов (см. [`Self::tokens_for`]).
+    pub fn load_transformer(&self, tokens: usize) -> Result<IdeogramTransformer> {
         memory::release_pools(self.device);
         let w = self.source.weights(TRANSFORMER).map_err(|e| IdeogramError::Load(e.to_string()))?;
         let t0 = std::time::Instant::now();
-        let t = IdeogramTransformer::load(&w, &self.config, self.device, self.compute, self.quant)?;
+        let t = IdeogramTransformer::load(&w, &self.config, self.device, self.compute, self.quant, self.memory, tokens)?;
+        let (on, host) = t.residency();
         eprintln!(
-            "[ideogram] DiT {:?}/{:?} загружен за {:.1} с",
+            "[ideogram] DiT {:?}/{:?} загружен за {:.1} с: блоков на карте {on}, на хосте {host}",
             t.quant(),
             t.compute_dtype(),
             t0.elapsed().as_secs_f64()
         );
+        synaptix_core::gen_status::blocks(on, on + host);
         synaptix_core::gen_status::phase("денойз");
         memory::release_pools(self.device);
         Ok(t)

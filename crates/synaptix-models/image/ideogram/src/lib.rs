@@ -13,6 +13,7 @@
 //! Источник (каталог diffusers или `.syn`), энкодер текста и VAE —
 //! общие с [`synaptix_image_flux2`].
 
+pub mod caption;
 pub mod config;
 pub mod latent_norm;
 pub mod model;

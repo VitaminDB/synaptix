@@ -241,6 +241,21 @@ impl TextEncoder {
                 Layer::load(&self.weights, &self.cfg, idx, dev, dt, self.quant)
             }
         };
+        // Квантованные слои квантуются ядрами: из потока префетча они не ждали
+        // бы копию на loader-стриме — такие слои грузятся по одному здесь же.
+        if self.quant.is_some() {
+            for idx in first..n {
+                let cur = load(idx, false)?;
+                body(idx, &cur)?;
+                if let Device::Cuda(ord) = dev {
+                    if let Ok(cs) = synaptix_core::device::cuda::default_stream(ord) {
+                        let _ = cs.synchronize();
+                    }
+                }
+                drop(cur);
+            }
+            return Ok(());
+        }
         let mut staged = Some(load(first, false));
         for idx in first..n {
             let cur = staged.take().expect("staged")?;

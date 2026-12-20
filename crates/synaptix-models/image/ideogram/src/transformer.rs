@@ -10,7 +10,8 @@
 //!   то же для SwiGLU-MLP. Модуляция — из одной строки времени, без shift.
 //! - Выход: LayerNorm без affine · (1 + scale) → линейный слой на 128.
 //!
-//! Блоки резидентны на карте: MXFP8 весит ~9,6 ГБ.
+//! Блоки, не влезшие в VRAM (MXFP8 весит ~9,6 ГБ), лежат пиннованной копией
+//! на хосте и приезжают на карту по одному, следующий — параллельно счёту.
 
 use synaptix_core::{
     device::Device,
@@ -18,7 +19,9 @@ use synaptix_core::{
     error::{Result, SynaptixError},
     tensor::Tensor,
 };
+use synaptix_image_flux2::memory::{self, Slot, Streamable};
 use synaptix_image_flux2::source::Weights;
+pub use synaptix_image_flux2::transformer::Placement;
 use synaptix_nn::module::Module;
 use synaptix_nn::quant_linear::QuantLinear;
 use synaptix_ops::norm::{layer_norm, rms_norm};
@@ -155,6 +158,46 @@ struct Block {
     w3: QuantLinear,
 }
 
+impl Streamable for Block {
+    fn to_device(&self, dev: Device) -> Result<Self> {
+        let l = |x: &QuantLinear| x.to_device(dev);
+        let t = |x: &Tensor| x.to_device(dev);
+        Ok(Self {
+            modulation: l(&self.modulation)?,
+            to_q: l(&self.to_q)?,
+            to_k: l(&self.to_k)?,
+            to_v: l(&self.to_v)?,
+            to_out: l(&self.to_out)?,
+            norm_q: t(&self.norm_q)?,
+            norm_k: t(&self.norm_k)?,
+            attn_norm1: t(&self.attn_norm1)?,
+            attn_norm2: t(&self.attn_norm2)?,
+            ffn_norm1: t(&self.ffn_norm1)?,
+            ffn_norm2: t(&self.ffn_norm2)?,
+            w1: l(&self.w1)?,
+            w2: l(&self.w2)?,
+            w3: l(&self.w3)?,
+        })
+    }
+}
+
+/// Пиковые активации прохода в `tokens` токенов (BF16): остаток, норма,
+/// q/k/v, выход внимания, gate/up MLP и их произведение — с запасом.
+pub fn activation_bytes(cfg: &IdeogramConfig, tokens: usize) -> usize {
+    let (d, m) = (cfg.hidden(), cfg.intermediate);
+    tokens * 2 * (8 * d + 3 * m) + (512 << 20)
+}
+
+/// Байты весов блока в формате `quant`.
+fn block_bytes(cfg: &IdeogramConfig, quant: DType) -> usize {
+    let p = cfg.block_params();
+    match quant {
+        DType::NVFP4 => p / 2 + p / 16,
+        DType::MXFP8 => p + p / 32,
+        _ => 2 * p,
+    }
+}
+
 impl Block {
     fn load(w: &Weights, idx: usize, dev: Device, compute: DType, quant: DType) -> Result<Self> {
         let p = format!("layers.{idx}");
@@ -253,15 +296,25 @@ pub struct IdeogramTransformer {
     /// Строки индикаторов `[1, D]`: выход 0/1, референс 0/1.
     img_ind: [Tensor; 2],
     ref_ind: [Tensor; 2],
-    blocks: Vec<Block>,
+    blocks: Vec<Slot<Block>>,
     final_mod: QuantLinear,
     final_linear: QuantLinear,
 }
 
 impl IdeogramTransformer {
-    /// Загрузить DiT целиком на устройство. `quant` — формат матриц блоков
-    /// (MXFP8/NVFP4 или плотный); квантованный файл задаёт формат сам.
-    pub fn load(w: &Weights, cfg: &IdeogramConfig, device: Device, compute: DType, quant: DType) -> Result<Self> {
+    /// Загрузить DiT. `quant` — формат матриц блоков (MXFP8/NVFP4 или
+    /// плотный); квантованный файл задаёт формат сам. `tokens` — длина
+    /// самого крупного прохода: от неё запас VRAM под активации; блоки сверх
+    /// запаса (`Placement::Auto`) уходят пиннованной копией на хост.
+    pub fn load(
+        w: &Weights,
+        cfg: &IdeogramConfig,
+        device: Device,
+        compute: DType,
+        quant: DType,
+        placement: Placement,
+        tokens: usize,
+    ) -> Result<Self> {
         let cuda = device.is_cuda();
         let quant = if cuda { w.stored_quant().unwrap_or(quant) } else { compute };
         let _g = synaptix_core::device::cuda::WeightsAllocGuard::for_device(device);
@@ -273,9 +326,29 @@ impl IdeogramTransformer {
             let t = w.get(n, device, compute)?;
             Ok([t.narrow(0, 0, 1)?.contiguous()?, t.narrow(0, 1, 1)?.contiguous()?])
         };
+        let blk = block_bytes(cfg, quant);
+        let reserve = activation_bytes(cfg, tokens) + 2 * blk + memory::DESKTOP_MARGIN;
+        let mut first_host = match placement {
+            Placement::Stream if cuda => Some(0),
+            _ => None,
+        };
         let mut blocks = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
-            blocks.push(Block::load(w, i, device, compute, quant)?);
+            if cuda && first_host.is_none() && placement == Placement::Auto && memory::free_vram(device) < reserve + blk {
+                memory::release_pools(device);
+                if memory::free_vram(device) < reserve + blk {
+                    first_host = Some(i);
+                    eprintln!(
+                        "[ideogram] VRAM: блоки {i}..{} ({:.1} ГБ) — с хоста (свободно {:.1} ГБ, запас {:.1} ГБ)",
+                        cfg.num_layers,
+                        ((cfg.num_layers - i) * blk) as f64 / 1e9,
+                        memory::free_vram(device) as f64 / 1e9,
+                        reserve as f64 / 1e9
+                    );
+                }
+            }
+            let host = first_host.is_some_and(|f| i >= f);
+            blocks.push(Slot::place(device, host, || Block::load(w, i, device, compute, quant))?);
         }
         Ok(Self {
             cfg: cfg.clone(),
@@ -311,6 +384,12 @@ impl IdeogramTransformer {
 
     pub fn quant(&self) -> DType {
         self.quant
+    }
+
+    /// Блоков на карте / на хосте.
+    pub fn residency(&self) -> (usize, usize) {
+        let dev = self.blocks.iter().filter(|s| matches!(s, Slot::Device(_))).count();
+        (dev, self.blocks.len() - dev)
     }
 
     /// Строка времени после `adaln_proj` и SiLU: `[1, adaln_dim]`.
@@ -359,9 +438,10 @@ impl IdeogramTransformer {
         }
 
         let ctx = Ctx { cfg: &self.cfg, adaln: &adaln, zero: &zero, cos: inp.cos, sin: inp.sin };
-        for b in &self.blocks {
+        memory::for_each_streamed(&self.blocks, self.device, |_, b| {
             x = b.forward(&ctx, &x)?;
-        }
+            Ok(())
+        })?;
         let x = x.narrow(0, total - lo, lo)?.contiguous()?;
         let scale = self.final_mod.forward(&adaln.silu()?)?;
         let n = scale_rows(&layer_norm(&x, None, None, 1e-6)?.to_dtype(dt)?, &scale, &zero)?;

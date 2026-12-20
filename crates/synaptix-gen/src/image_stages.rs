@@ -553,7 +553,8 @@ impl ImageModel {
                     restore = first;
                 }
                 let steps = steps_or(DEFAULT_STEPS);
-                let t = m.load_transformer().map_err(err)?;
+                let rt = r.map(|r| r.num_tokens()).unwrap_or(0);
+                let t = m.load_transformer(IdeogramModel::tokens_for(width, height, rt, c.num_tokens())).map_err(err)?;
                 let p = SampleParams { width, height, steps, seed: o.seed };
                 let lat = m.sample(&t, c, r, None, &p, &mut |i, n| progress(i, n)).map_err(err)?;
                 drop(t);

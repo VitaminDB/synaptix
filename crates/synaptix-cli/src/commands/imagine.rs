@@ -214,7 +214,12 @@ fn run_ideogram(args: ImagineArgs) -> R<()> {
     let dev = device::resolve(&args.device);
     let quant = parse_quant(&args)?;
     let started = std::time::Instant::now();
-    let m = IdeogramModel::open(&args.model, dev, DType::BF16, quant)?;
+    let mode = match memory_label(&args.memory)? {
+        "resident" => synaptix_image_ideogram::transformer::Placement::Resident,
+        "stream" => synaptix_image_ideogram::transformer::Placement::Stream,
+        _ => synaptix_image_ideogram::transformer::Placement::Auto,
+    };
+    let m = IdeogramModel::open(&args.model, dev, DType::BF16, quant)?.with_memory(mode);
     let sources: Vec<Tensor> = args.image.iter().map(|p| load_rgb(p)).collect::<R<_>>()?;
     let mut references = Vec::with_capacity(sources.len());
     for img in &sources {
@@ -233,7 +238,8 @@ fn run_ideogram(args: ImagineArgs) -> R<()> {
         args.seed,
         references.len(),
     );
-    let t = m.load_transformer()?;
+    let ref_tokens = refs.as_ref().map(|r| r.num_tokens()).unwrap_or(0);
+    let t = m.load_transformer(IdeogramModel::tokens_for(width, height, ref_tokens, cond.num_tokens()))?;
     let p = SampleParams { width, height, steps, seed: args.seed };
     let bar = progress_bar(steps);
     let lat = m.sample(&t, &cond, refs.as_ref(), None, &p, &mut |i, _| {

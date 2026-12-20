@@ -169,7 +169,8 @@ fn main() -> R<()> {
             };
             let cond = IdeogramConditioning { features: inp["text"].to_dtype(DType::BF16)?, edit: refs.is_some() };
             let steps: usize = a.get(4).map(|s| s.parse()).transpose()?.unwrap_or(12);
-            let t = m.load_transformer()?;
+            let rt = refs.as_ref().map(|r| r.num_tokens()).unwrap_or(0);
+            let t = m.load_transformer(IdeogramModel::tokens_for(w, h, rt, cond.num_tokens()))?;
             // первый шаг отдельно — скорость v0
             let p1 = SampleParams { width: w, height: h, steps: 12, seed: 0 };
             let noise = &inp["noise"];
