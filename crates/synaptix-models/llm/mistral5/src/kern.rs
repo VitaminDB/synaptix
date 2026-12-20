@@ -79,7 +79,7 @@ pub fn wide_init(e: &Tensor, s: usize) -> R<Tensor> {
     a.u[0] = t as u32;
     a.u[1] = h as u32;
     a.u[2] = s as u32;
-    launch(e.device(), "mistral5_wide_init", &a, (t as u32, 1, 1), 256)?;
+    launch(e.device(), "mistral5_wide_init", &a, (t as u32, h.div_ceil(256) as u32, 1), 256)?;
     Ok(x)
 }
 
@@ -97,7 +97,10 @@ pub fn wide_read(x: &Tensor, factors: &Tensor, norm: Option<&Tensor>, eps: f32, 
     a.u[1] = h as u32;
     a.u[2] = s as u32;
     a.u[3] = kind(out_dt)?;
-    launch(x.device(), "mistral5_wide_read", &a, (t as u32, 1, 1), 256)?;
+    if h > 4 * 1024 {
+        return Err(fe(format!("wide_read: H = {h} > 4096")));
+    }
+    launch(x.device(), "mistral5_wide_read", &a, (t as u32, 1, 1), 1024)?;
     Ok(out)
 }
 
@@ -116,7 +119,7 @@ pub fn wide_write(x: &Tensor, u: &Tensor, u2: Option<&Tensor>, coef: &Tensor) ->
     a.u[2] = s as u32;
     a.u[3] = kind(u.dtype())?;
     a.u[4] = match &u2 { Some(v) => kind(v.dtype())?, None => 0 };
-    launch(x.device(), "mistral5_wide_write", &a, (t as u32, 1, 1), 256)
+    launch(x.device(), "mistral5_wide_write", &a, (t as u32, h.div_ceil(256) as u32, 1), 256)
 }
 
 /// Причинная свёртка с состоянием и SiLU: `[T, C]` → `[T, C]` F32.

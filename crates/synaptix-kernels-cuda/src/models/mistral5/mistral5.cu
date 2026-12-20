@@ -5,35 +5,43 @@
 // Потоки x [T, S, H] F32. Чтение: mix = Σ_s f_s·x_s, затем RMSNorm с весом.
 // a0 x, a1 out (kind u3), a2 norm_w F32 [H] (0 — без нормы), a3 factors F32 [S]
 // f0 eps; u0 T, u1 H, u2 S, u3 kind выхода.
-extern "C" __global__ void mistral5_wide_read(Hy4Args args) {
+// Блок — токен, 1024 нити; смесь потоков держится в регистрах (до 4 значений
+// на нить, H ≤ 4096), так что каждый поток читается один раз.
+#define WIDE_MAXV 4
+extern "C" __global__ void __launch_bounds__(1024) mistral5_wide_read(Hy4Args args) {
     __shared__ float red[32];
     const unsigned t = blockIdx.x, H = args.u[1], S = args.u[2];
     const float* x = (const float*)args.a[0] + (size_t)t * S * H;
     const float* fac = (const float*)args.a[3];
     const float* nw = (const float*)args.a[2];
+    float m[WIDE_MAXV];
     float ss = 0.0f;
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
-        float m = 0.0f;
-        for (unsigned s = 0; s < S; ++s) m += fac[s] * x[(size_t)s * H + i];
-        ss += m * m;
+#pragma unroll
+    for (unsigned k = 0; k < WIDE_MAXV; ++k) {
+        const unsigned i = threadIdx.x + k * blockDim.x;
+        float v = 0.0f;
+        if (i < H)
+            for (unsigned s = 0; s < S; ++s) v += fac[s] * x[(size_t)s * H + i];
+        m[k] = v;
+        ss += v * v;
     }
     const float inv = nw ? rsqrtf(block_sum(ss, red) / (float)H + args.f[0]) : 1.0f;
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
-        float m = 0.0f;
-        for (unsigned s = 0; s < S; ++s) m += fac[s] * x[(size_t)s * H + i];
-        const float y = nw ? m * inv * nw[i] : m;
-        st_any(args.a[1], (size_t)t * H + i, args.u[3], y);
+#pragma unroll
+    for (unsigned k = 0; k < WIDE_MAXV; ++k) {
+        const unsigned i = threadIdx.x + k * blockDim.x;
+        if (i < H) st_any(args.a[1], (size_t)t * H + i, args.u[3], nw ? m[k] * inv * nw[i] : m[k]);
     }
 }
 
 // Запись: x_s = x_s·ret_s + (u + u2)·wr_s на месте.
 // a0 x, a1 u (kind u3), a2 u2 (kind u4, 0 — нет), a3 coef F32 [2S] (wr, ret).
 // u0 T, u1 H, u2 S.
+// Сетка (T, ⌈H/256⌉): по элементу на нить.
 extern "C" __global__ void mistral5_wide_write(Hy4Args args) {
     const unsigned t = blockIdx.x, H = args.u[1], S = args.u[2];
     float* x = (float*)args.a[0] + (size_t)t * S * H;
     const float* c = (const float*)args.a[3];
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+    for (unsigned i = blockIdx.y * blockDim.x + threadIdx.x; i < H; i += gridDim.y * blockDim.x) {
         float u = ld_any(args.a[1], (size_t)t * H + i, args.u[3]);
         if (args.a[2]) u += ld_any(args.a[2], (size_t)t * H + i, args.u[4]);
         for (unsigned s = 0; s < S; ++s) {
@@ -48,7 +56,7 @@ extern "C" __global__ void mistral5_wide_init(Hy4Args args) {
     const unsigned t = blockIdx.x, H = args.u[1], S = args.u[2];
     const float* e = (const float*)args.a[0] + (size_t)t * H;
     float* x = (float*)args.a[1] + (size_t)t * S * H;
-    for (unsigned i = threadIdx.x; i < H; i += blockDim.x) {
+    for (unsigned i = blockIdx.y * blockDim.x + threadIdx.x; i < H; i += gridDim.y * blockDim.x) {
         const float v = e[i];
         for (unsigned s = 0; s < S; ++s) x[(size_t)s * H + i] = v;
     }
