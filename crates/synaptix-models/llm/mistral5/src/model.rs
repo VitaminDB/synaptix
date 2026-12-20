@@ -145,6 +145,13 @@ pub struct Media<'a> {
     pub inject: &'a [(usize, usize)],
 }
 
+/// Снимок рекуррентного состояния кэша ([`ModelCache::snapshot`]).
+pub struct GdpSnapshot {
+    /// Длина `ids` в момент снимка.
+    pub len: usize,
+    layers: Vec<(usize, Tensor, Tensor)>,
+}
+
 pub struct ModelCache {
     pub layers: Vec<LayerState>,
     pub ids: Vec<u32>,
@@ -173,6 +180,36 @@ impl ModelCache {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Снимок рекуррентного состояния (свёртки и состояния GDP) на текущей
+    /// длине — копией в RAM. KV и ключи индексатора не копируются: они
+    /// дописываются по позиции, и откат к снимку — это просто укорочение `ids`.
+    pub fn snapshot(&self) -> R<GdpSnapshot> {
+        let mut layers = Vec::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            if let LayerState::Gdp { conv, ssm } = l {
+                layers.push((i, conv.to_device(Device::Cpu).map_err(fe)?, ssm.to_device(Device::Cpu).map_err(fe)?));
+            }
+        }
+        Ok(GdpSnapshot { len: self.ids.len(), layers })
+    }
+
+    /// Вернуть состояние к снимку `s` (снятому с этого же кэша) и укоротить `ids`.
+    pub fn restore(&mut self, s: &GdpSnapshot) -> R<()> {
+        if s.len > self.ids.len() {
+            return Err(fe(format!("снимок на {} токенов длиннее кэша ({})", s.len, self.ids.len())));
+        }
+        for (i, conv, ssm) in &s.layers {
+            let Some(LayerState::Gdp { conv: c, ssm: m }) = self.layers.get_mut(*i) else {
+                return Err(fe(format!("снимок: слой {i} не GDP")));
+            };
+            let dev = c.device();
+            *c = conv.to_device(dev).map_err(fe)?;
+            *m = ssm.to_device(dev).map_err(fe)?;
+        }
+        self.ids.truncate(s.len);
         Ok(())
     }
 

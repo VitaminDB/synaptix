@@ -1,8 +1,10 @@
 //! Генерация Mistral 5: токенизатор, сессия, префилл чанками, декод.
 //!
-//! Рекуррентное состояние GDP назад не откатывается: префикс из кэша берётся,
-//! только если новый промпт продолжает уже прогнанные токены; иначе ход
-//! считается с нуля.
+//! Рекуррентное состояние GDP на произвольную позицию не откатить, поэтому
+//! префикс из кэша берётся целиком (новый промпт продолжает прогнанные
+//! токены) либо от точки возврата: на границе `resume_at` от движка (конец
+//! истории перед ответом) или за 16 токенов до конца промпта снимается снимок
+//! состояний GDP, а KV внимания откатывается укорочением по позиции.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,6 +69,8 @@ pub struct Mistral5Session {
     parked: bool,
     /// Картинки в прогнанных токенах: (начало блока, конец блока, отпечаток).
     images: Vec<(usize, usize, u64)>,
+    /// Точка возврата: состояния GDP на `snap.len` токенах `cache.ids`.
+    snap: Option<crate::model::GdpSnapshot>,
 }
 
 impl Mistral5Session {
@@ -80,6 +84,7 @@ impl Mistral5Session {
     pub fn invalidate(&mut self) {
         self.cache.ids.clear();
         self.images.clear();
+        self.snap = None;
     }
     pub fn is_parked(&self) -> bool {
         self.parked
@@ -113,10 +118,17 @@ impl Mistral5Session {
         if self.parked { 0 } else { self.cache.device_bytes() }
     }
     /// Сколько токенов `prompt_ids` можно взять из кэша: весь кэш, если
-    /// промпт его продолжает (и остаётся хотя бы один новый токен), иначе 0.
+    /// промпт его продолжает, иначе до точки возврата, если промпт совпадает
+    /// с кэшем до неё; иначе 0. Хотя бы один токен остаётся новым.
     pub fn reusable(&self, prompt_ids: &[u32]) -> usize {
         let ids = &self.cache.ids;
-        if ids.len() < prompt_ids.len() && prompt_ids[..ids.len()] == ids[..] { ids.len() } else { 0 }
+        if !ids.is_empty() && ids.len() < prompt_ids.len() && prompt_ids[..ids.len()] == ids[..] {
+            return ids.len();
+        }
+        match &self.snap {
+            Some(sn) if sn.len > 0 && sn.len <= ids.len() && sn.len < prompt_ids.len() && prompt_ids[..sn.len] == ids[..sn.len] => sn.len,
+            _ => 0,
+        }
     }
 }
 
@@ -292,7 +304,7 @@ impl Mistral5Pipeline {
     }
 
     pub fn new_session(&self, ctx: usize) -> Result<Mistral5Session, PipelineError> {
-        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false, images: Vec::new() })
+        Ok(Mistral5Session { cache: self.model.make_cache(ctx.max(2))?, resume_at: None, parked: false, images: Vec::new(), snap: None })
     }
 
     /// Увеличить ёмкость сессии (KV переносится, состояние GDP сохраняется).
@@ -317,10 +329,20 @@ impl Mistral5Pipeline {
             return Err(PipelineError::Tokenize("пустой промпт".into()));
         }
         let reuse = s.reusable(prompt_ids);
-        if reuse == 0 && s.cache.seq_len() > 0 {
-            self.model.reset_cache(&mut s.cache)?;
+        if reuse == 0 {
+            if s.cache.seq_len() > 0 {
+                self.model.reset_cache(&mut s.cache)?;
+            }
             s.images.clear();
+            s.snap = None;
+        } else if reuse < s.cache.seq_len() {
+            let sn = s.snap.as_ref().expect("reusable: префикс короче кэша — только по снимку");
+            s.cache.restore(sn)?;
+            s.images.retain(|im| im.1 <= reuse);
         }
+        // Точка возврата этого хода: граница от движка либо за 16 токенов до
+        // конца промпта (шаблон может перерисовать хвост).
+        let snap_at = s.resume_at.filter(|&a| a > 0 && a <= prompt_ids.len()).unwrap_or_else(|| prompt_ids.len().saturating_sub(16));
         if let Some(pool) = self.zc.pool().filter(|_| prompt_ids.len() - reuse > 1024) {
             pool.release_all();
             if let Some(cache) = self.model.expert_cache() {
@@ -333,9 +355,13 @@ impl Mistral5Pipeline {
             if sink.interrupted() {
                 self.model.reset_cache(&mut s.cache)?;
                 s.images.clear();
+                s.snap = None;
                 return Err(PipelineError::Model(ModelError::Forward(INTERRUPTED.into())));
             }
-            let end = (at + PREFILL_CHUNK).min(prompt_ids.len());
+            let mut end = (at + PREFILL_CHUNK).min(prompt_ids.len());
+            if snap_at > at && end > snap_at {
+                end = snap_at;
+            }
             let inject: Vec<(usize, usize)> = media
                 .map(|(_, rows)| (at..end).filter_map(|p| rows[p].map(|r| (p - at, r))).collect())
                 .unwrap_or_default();
@@ -346,6 +372,7 @@ impl Mistral5Pipeline {
                 Err(e) => {
                     self.model.reset_cache(&mut s.cache)?;
                     s.images.clear();
+                    s.snap = None;
                     return Err(e.into());
                 }
             };
@@ -353,6 +380,9 @@ impl Mistral5Pipeline {
                 hidden = Some(h);
             }
             at = end;
+            if at == snap_at && snap_at > 0 {
+                s.snap = Some(s.cache.snapshot()?);
+            }
         }
         let logits = no_grad(|| self.model.logits(hidden.as_ref().expect("последний чанк")))?;
         Ok((logits, reuse))
@@ -386,8 +416,8 @@ impl Mistral5Pipeline {
         // Картинки в уже прогнанной части должны совпасть — иначе ход с нуля
         // (состояние GDP назад не откатывается).
         let spans: Vec<(usize, usize, u64)> = blocks.iter().zip(images).map(|(b, (_, h))| (b.0, b.1, *h)).collect();
-        let cached = s.cache.ids.len();
-        if s.images.iter().filter(|im| im.0 < cached).any(|im| !spans.contains(im)) {
+        let reuse = s.reusable(prompt_ids);
+        if s.images.iter().filter(|im| im.0 < reuse).any(|im| !spans.contains(im)) {
             s.invalidate();
         }
         let mut feats = Vec::with_capacity(k * self.config.hidden);
