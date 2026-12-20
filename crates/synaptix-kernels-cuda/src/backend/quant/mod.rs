@@ -644,6 +644,57 @@ impl CudaBackend {
         crate::ops::quant::mxfp8::nvfp4_prescale_quant(&qk, &stream, &xv, p_sl, sc_sl, so.slice_mut(), m as u32, k as u32, target)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn silu_mul_nvfp4_prescale_quant_impl(
+        &self,
+        gate: (&Storage, &Layout),
+        up: (&Storage, &Layout),
+        packed_out: &mut Storage,
+        scales_out: &mut Storage,
+        scale_out: &mut Storage,
+        m: usize,
+        k: usize,
+        target: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        require_quant_native(gate.0, DType::NVFP4, "silu_mul_nvfp4_prescale_quant: карта без FP4 MMA")?;
+        if !gate.1.is_contiguous() || !up.1.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        let g_buf = gate.0.as_cuda().ok_or(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: non-cuda"))?;
+        let u_buf = up.0.as_cuda().ok_or(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: non-cuda"))?;
+        let ord = g_buf.ordinal();
+        let ctx = synaptix_core::device::cuda::get(ord)?;
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let qk = match gate.1.dtype() {
+            DType::BF16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context_bf16(&ctx)?,
+            DType::F16 => crate::ops::quant::mxfp8::Nvfp4QuantKernels::for_context(&ctx)?,
+            _ => return Err(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: dtype")),
+        };
+        let n = m * k;
+        let goff = gate.1.byte_offset();
+        let uoff = up.1.byte_offset();
+        let gv = unsafe { g_buf.slice().slice(goff..goff + n * 2).transmute::<half::f16>(n) }
+            .ok_or_else(|| SynaptixError::Cuda("silu_mul_nvfp4_prescale_quant: transmute gate".into()))?;
+        let uv = unsafe { u_buf.slice().slice(uoff..uoff + n * 2).transmute::<half::f16>(n) }
+            .ok_or_else(|| SynaptixError::Cuda("silu_mul_nvfp4_prescale_quant: transmute up".into()))?;
+        let p = packed_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: packed"))?;
+        let sc = scales_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: scales"))?;
+        let so = scale_out.as_cuda_mut().ok_or(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: scale"))?;
+        crate::ops::quant::mxfp8::silu_mul_nvfp4_prescale_quant(
+            &qk,
+            &stream,
+            &gv,
+            &uv,
+            p.slice_mut(),
+            sc.slice_mut(),
+            so.slice_mut(),
+            m as u32,
+            k as u32,
+            target,
+        )
+    }
+
     pub(super) fn rms_mod_quant_mxfp8_impl(
         &self,
         x: (&Storage, &Layout),

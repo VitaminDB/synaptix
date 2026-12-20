@@ -479,6 +479,20 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.nvfp4_prescale_quant_impl(x, packed_out, scales_out, scale_out, m, k, target, _stream)
     }
+    fn silu_mul_nvfp4_prescale_quant(
+        &self,
+        gate: (&Storage, &Layout),
+        up: (&Storage, &Layout),
+        packed_out: &mut Storage,
+        scales_out: &mut Storage,
+        scale_out: &mut Storage,
+        m: usize,
+        k: usize,
+        target: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.silu_mul_nvfp4_prescale_quant_impl(gate, up, packed_out, scales_out, scale_out, m, k, target, _stream)
+    }
     fn layer_norm_plain(&self, x: (&Storage, &Layout), out: &mut Storage, rows: usize, n: usize, eps: f32, _stream: &Stream) -> Result<()> {
         self.layer_norm_plain_impl(x, out, rows, n, eps, _stream)
     }

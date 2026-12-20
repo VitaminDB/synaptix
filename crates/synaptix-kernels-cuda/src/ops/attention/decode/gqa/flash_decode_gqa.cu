@@ -249,7 +249,7 @@ __device__ __forceinline__ void fdg_merge_impl(
     T* __restrict__ out, unsigned char* __restrict__ mx_packed, unsigned char* __restrict__ mx_scales,
     int S)
 {
-    __shared__ float s_w[64];
+    __shared__ float s_w[128];
     __shared__ float s_l;
     const int head = blockIdx.x;
     if (threadIdx.x == 0) {

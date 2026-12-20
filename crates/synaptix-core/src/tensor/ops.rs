@@ -1399,6 +1399,40 @@ impl Tensor {
         ))
     }
 
+    pub fn silu_mul_nvfp4_prescale_quant(&self, up: &Tensor, target: f32) -> Result<(Tensor, Tensor, Tensor)> {
+        let dt = self.dtype();
+        let k = *self.dims().last().ok_or(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: scalar"))?;
+        if !matches!(dt, DType::F16 | DType::BF16) || up.dtype() != dt || self.dims() != up.dims() || k == 0 || k % 16 != 0 {
+            return Err(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: dtype/shape"));
+        }
+        let m = self.layout.numel() / k;
+        let packed_bytes = m * k / 2;
+        let scales_bytes = (k.div_ceil(64) * 4) * (m.div_ceil(128) * 128);
+        let g = self.contiguous_view()?;
+        let u = up.contiguous_view()?;
+        let backend = registry::backend_for(self.device())?;
+        let mut packed_st = backend.alloc_uninit(packed_bytes, self.device())?;
+        let mut scales_st = backend.alloc_uninit(scales_bytes, self.device())?;
+        let mut scale_st = backend.alloc_uninit(m.max(1) * 4, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.silu_mul_nvfp4_prescale_quant(
+            (&g.storage, &g.layout),
+            (&u.storage, &u.layout),
+            &mut packed_st,
+            &mut scales_st,
+            &mut scale_st,
+            m,
+            k,
+            target,
+            &stream,
+        )?;
+        Ok((
+            Tensor::from_parts(Arc::new(packed_st), Layout::contiguous(Shape::new(vec![packed_bytes]), DType::U8)),
+            Tensor::from_parts(Arc::new(scales_st), Layout::contiguous(Shape::new(vec![scales_bytes]), DType::U8)),
+            Tensor::from_parts(Arc::new(scale_st), Layout::contiguous(Shape::new(vec![m]), DType::F32)),
+        ))
+    }
+
     /// LayerNorm без γ/β по последней оси одним ядром (F16|BF16) — бит-в-бит
     /// с разложенной F32-цепочкой `synaptix_ops::norm::layer_norm(x, None, None)`.
     pub fn layer_norm_plain(&self, eps: f32) -> Result<Tensor> {

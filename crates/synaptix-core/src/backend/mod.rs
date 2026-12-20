@@ -765,6 +765,22 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("nvfp4_prescale_quant не поддержан этим backend"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn silu_mul_nvfp4_prescale_quant(
+        &self,
+        _gate: (&Storage, &Layout),
+        _up: (&Storage, &Layout),
+        _packed_out: &mut Storage,
+        _scales_out: &mut Storage,
+        _scale_out: &mut Storage,
+        _m: usize,
+        _k: usize,
+        _target: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant не поддержан этим backend"))
+    }
+
     /// LayerNorm без γ/β по последней оси (F16|BF16), бит-в-бит с разложенной
     /// F32-цепочкой.
     fn layer_norm_plain(&self, _x: (&Storage, &Layout), _out: &mut Storage, _rows: usize, _n: usize, _eps: f32, _stream: &Stream) -> Result<()> {

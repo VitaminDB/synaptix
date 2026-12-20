@@ -1145,7 +1145,7 @@ impl CudaBackend {
         if !kk.supports(d as u32, nrep as u32, 2) {
             return Err(SynaptixError::Unsupported("cuda flash nvfp4 dev: nrep not supported"));
         }
-        let splits = 32usize;
+        let splits = 64usize;
         let s_part = synaptix_core::tensor::decode_fused::dec_flash_gqa_partials(nrep, splits);
         let dev = q_st.device();
         let pm = self.alloc_uninit(nh * s_part * 4, dev)?;

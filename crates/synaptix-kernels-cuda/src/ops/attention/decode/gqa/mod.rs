@@ -7,7 +7,7 @@ use synaptix_core::error::{Result, SynaptixError};
 
 use crate::runtime::compile::{compile_module, load_fn};
 
-pub const FDG_SPLIT_MAX: u32 = 32;
+pub const FDG_SPLIT_MAX: u32 = 64;
 
 pub struct FlashDecodeGqaKernels {
     _module: Arc<CudaModule>,

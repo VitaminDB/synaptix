@@ -33,10 +33,38 @@ __device__ __forceinline__ float fm4_e4m3(unsigned char b) {
   return __half2float(__ushort_as_half(hb)) * 256.0f;
 }
 
-__device__ __forceinline__ float fm4_e2m1(unsigned int nib) {
-  unsigned int m = nib & 7u;
-  unsigned int v = (m == 0u) ? 0u : ((m + 0xFCu - (m == 1u)) << 22);
-  return __uint_as_float(v | ((nib & 8u) << 28));
+template <typename T>
+__device__ __forceinline__ void fm4_dequant4(unsigned int u16, float sc, unsigned int& out0, unsigned int& out1);
+
+template <>
+__device__ __forceinline__ void fm4_dequant4<__nv_bfloat16>(
+    unsigned int u16, float sc, unsigned int& out0, unsigned int& out1) {
+  unsigned int sel = u16 & 0x7777u;
+  unsigned int hi4 = __byte_perm(0x3F3F3F00u, 0x40404040u, sel);
+  unsigned int lo4 = __byte_perm(0xC0800000u, 0xC0804000u, sel);
+  unsigned int p0 = __byte_perm(lo4, hi4, 0x5140u) | ((u16 & 0x8u) << 12) | ((u16 & 0x80u) << 24);
+  unsigned int p1 = __byte_perm(lo4, hi4, 0x7362u) | ((u16 & 0x800u) << 4) | ((u16 & 0x8000u) << 16);
+  unsigned int sc_u = (__float_as_uint(sc) >> 16) & 0xFFFFu;
+  sc_u |= sc_u << 16;
+  __nv_bfloat162 sc2 = *reinterpret_cast<const __nv_bfloat162*>(&sc_u);
+  __nv_bfloat162 r0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&p0), sc2);
+  __nv_bfloat162 r1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&p1), sc2);
+  out0 = *reinterpret_cast<const unsigned int*>(&r0);
+  out1 = *reinterpret_cast<const unsigned int*>(&r1);
+}
+
+template <>
+__device__ __forceinline__ void fm4_dequant4<__half>(
+    unsigned int u16, float sc, unsigned int& out0, unsigned int& out1) {
+  unsigned int sel = u16 & 0x7777u;
+  unsigned int hi4 = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+  unsigned int p0 = __byte_perm(0u, hi4, 0x5040u) | ((u16 & 0x8u) << 12) | ((u16 & 0x80u) << 24);
+  unsigned int p1 = __byte_perm(0u, hi4, 0x7060u) | ((u16 & 0x800u) << 4) | ((u16 & 0x8000u) << 16);
+  __half2 sc2 = __float2half2_rn(sc);
+  __half2 r0 = __hmul2(*reinterpret_cast<const __half2*>(&p0), sc2);
+  __half2 r1 = __hmul2(*reinterpret_cast<const __half2*>(&p1), sc2);
+  out0 = *reinterpret_cast<const unsigned int*>(&r0);
+  out1 = *reinterpret_cast<const unsigned int*>(&r1);
 }
 
 template <typename T>
@@ -136,21 +164,22 @@ __device__ __forceinline__ void flash_nvfp4_splitq_impl(
   constexpr int SC_CH = BN * NB / 4;
   constexpr int FILL_PASSES = (BN * NB) / THREADS;
 
-  unsigned int q_tile = blockIdx.x;
-  unsigned int bh = blockIdx.y;
-  unsigned int b = bh / NH;
-  unsigned int h = bh % NH;
+  int n_rep = NH / NKV;
+  unsigned int g = blockIdx.x;
+  unsigned int q_tile = blockIdx.y;
+  unsigned int b_kv = blockIdx.z;
+  unsigned int b = b_kv / NKV;
+  unsigned int kv_h = b_kv % NKV;
+  unsigned int h = kv_h * (unsigned int)n_rep + g;
   unsigned int tid = threadIdx.x;
   int warp_id = (int)(tid >> 5);
   int lane = (int)(tid & 31);
 
-  if ((int)b >= B) return;
+  if ((int)b >= B || (int)g >= n_rep) return;
   unsigned int q_base = q_tile * BM;
   if ((int)q_base >= Tq) return;
   int q_count = (int)((Tq - (int)q_base) < BM ? (Tq - (int)q_base) : BM);
 
-  int n_rep = NH / NKV;
-  unsigned int kv_h = h / n_rep;
   int q_pos_base = (Tkv >= Tq) ? (Tkv - Tq) : 0;
 
   long kv_stride = (t_stride > 0) ? (long)t_stride : (long)Tkv;
@@ -240,17 +269,11 @@ __device__ __forceinline__ void flash_nvfp4_splitq_impl(
         unsigned char* dst = kvsel ? vf : kf;
         uint2 w = *reinterpret_cast<const uint2*>(src + r * HD_HALF + cidx * 8);
         float sc = fm4_e4m3(ssc[r * NB + cidx]);
-        unsigned int u0 = w.x;
-        unsigned int u1 = w.y;
         unsigned int pk[8];
-        pk[0] = fm4_pack2(fm4_e2m1(u0 & 0xFu) * sc, fm4_e2m1((u0 >> 4) & 0xFu) * sc, T{});
-        pk[1] = fm4_pack2(fm4_e2m1((u0 >> 8) & 0xFu) * sc, fm4_e2m1((u0 >> 12) & 0xFu) * sc, T{});
-        pk[2] = fm4_pack2(fm4_e2m1((u0 >> 16) & 0xFu) * sc, fm4_e2m1((u0 >> 20) & 0xFu) * sc, T{});
-        pk[3] = fm4_pack2(fm4_e2m1((u0 >> 24) & 0xFu) * sc, fm4_e2m1((u0 >> 28) & 0xFu) * sc, T{});
-        pk[4] = fm4_pack2(fm4_e2m1(u1 & 0xFu) * sc, fm4_e2m1((u1 >> 4) & 0xFu) * sc, T{});
-        pk[5] = fm4_pack2(fm4_e2m1((u1 >> 8) & 0xFu) * sc, fm4_e2m1((u1 >> 12) & 0xFu) * sc, T{});
-        pk[6] = fm4_pack2(fm4_e2m1((u1 >> 16) & 0xFu) * sc, fm4_e2m1((u1 >> 20) & 0xFu) * sc, T{});
-        pk[7] = fm4_pack2(fm4_e2m1((u1 >> 24) & 0xFu) * sc, fm4_e2m1((u1 >> 28) & 0xFu) * sc, T{});
+        fm4_dequant4<T>(w.x & 0xFFFFu, sc, pk[0], pk[1]);
+        fm4_dequant4<T>(w.x >> 16, sc, pk[2], pk[3]);
+        fm4_dequant4<T>(w.y & 0xFFFFu, sc, pk[4], pk[5]);
+        fm4_dequant4<T>(w.y >> 16, sc, pk[6], pk[7]);
         *reinterpret_cast<uint4*>(dst + fm4_sw<HD>(r, cidx * 2)) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
         *reinterpret_cast<uint4*>(dst + fm4_sw<HD>(r, cidx * 2 + 1)) = make_uint4(pk[4], pk[5], pk[6], pk[7]);
       }

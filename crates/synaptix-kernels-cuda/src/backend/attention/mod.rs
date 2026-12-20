@@ -873,7 +873,7 @@ impl CudaBackend {
         if t_q == 1 && b == 1 && causal && t_kv > 256 && nh / nkv == 16 {
             let kk = crate::ops::attention::decode::gqa::FlashDecodeGqaKernels::for_context(&ctx)?;
             if kk.supports(d as u32, 16, 2) {
-                let splits = (t_kv.div_ceil(2048)).clamp(8, 32);
+                let splits = (t_kv.div_ceil(2048)).clamp(8, 64);
                 let s_part = synaptix_core::tensor::decode_fused::dec_flash_gqa_partials(16, splits);
                 let dev = q_st.device();
                 let mut tc = self.alloc_uninit(4, dev)?;
@@ -913,6 +913,48 @@ impl CudaBackend {
                     0,
                 );
             }
+        }
+        if t_q <= 16 {
+            let kk = crate::ops::attention::decode::nvfp4_gqa::FlashNvfp4GqaKernels::for_context(&ctx)?;
+            let (bm, m_tiles, split_k) = kk.plan_split_k(b as u32, nh as u32, nkv as u32, t_q as u32, t_kv as u32);
+            let dev = q_st.device();
+            let (_pm_hold, _pl_hold, _pa_hold, pm_ptr, pl_ptr, pa_ptr) = if split_k > 1 {
+                let n_part = b * nh * t_q * (split_k as usize);
+                let pm = self.alloc_uninit(n_part * 4, dev)?;
+                let pl = self.alloc_uninit(n_part * 4, dev)?;
+                let pa = self.alloc_uninit(n_part * d * 4, dev)?;
+                let pmp = dptr(&pm, 0, "flash_nvfp4_gqa: pm")?;
+                let plp = dptr(&pl, 0, "flash_nvfp4_gqa: pl")?;
+                let pap = dptr(&pa, 0, "flash_nvfp4_gqa: pa")?;
+                (Some(pm), Some(pl), Some(pa), pmp, plp, pap)
+            } else {
+                (None, None, None, 0u64, 0u64, 0u64)
+            };
+            return crate::ops::attention::decode::nvfp4_gqa::flash_nvfp4_gqa_splitkv(
+                &kk,
+                &stream,
+                q_dtype,
+                dptr(q_st, q_lo.byte_offset(), "flash_nvfp4_gqa: q")?,
+                dptr(k_st, k_lo.byte_offset(), "flash_nvfp4_gqa: k")?,
+                dptr(v_st, v_lo.byte_offset(), "flash_nvfp4_gqa: v")?,
+                dptr(ks_st, ks_lo.byte_offset(), "flash_nvfp4_gqa: ks")?,
+                dptr(vs_st, vs_lo.byte_offset(), "flash_nvfp4_gqa: vs")?,
+                dptr(out_st, 0, "flash_nvfp4_gqa: out")?,
+                pm_ptr,
+                pl_ptr,
+                pa_ptr,
+                b as u32,
+                nh as u32,
+                nkv as u32,
+                t_q as u32,
+                t_kv as u32,
+                scale,
+                causal,
+                t_stride,
+                bm,
+                m_tiles,
+                split_k,
+            );
         }
         let q_buf = q_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: q non-cuda"))?;
         let k_buf = k_st.as_cuda().ok_or(SynaptixError::Unsupported("cuda flash nvfp4: k non-cuda"))?;

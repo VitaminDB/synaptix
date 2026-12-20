@@ -14,14 +14,11 @@ __device__ __forceinline__ float e4m3_to_f32(unsigned char byte) {
     return __half2float(__ushort_as_half(hb)) * 256.0f;
 }
 
-__device__ __forceinline__ unsigned int e2m1_to_bf16_u16(unsigned int nib) {
-    unsigned int m = nib & 7u;
-    unsigned int v = (m == 0u) ? 0u : ((m + 0xFCu - (m == 1u)) << 6);
-    return v | ((nib & 8u) << 12);
-}
-
 __device__ __forceinline__ unsigned int e2m1x2_to_bf16x2(unsigned int b) {
-    return e2m1_to_bf16_u16(b & 0xFu) | (e2m1_to_bf16_u16((b >> 4) & 0xFu) << 16);
+    unsigned int sel = b & 0x77u;
+    unsigned int hi = __byte_perm(0x3F3F3F00u, 0x40404040u, sel);
+    unsigned int lo = __byte_perm(0xC0800000u, 0xC0804000u, sel);
+    return __byte_perm(lo, hi, 0x5140u) | ((b & 0x8u) << 12) | ((b & 0x80u) << 24);
 }
 
 __device__ __forceinline__ float e2m1_to_f32(unsigned int nib) {

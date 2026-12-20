@@ -267,3 +267,111 @@ fn nvfp4_kv_dec_prep_and_gqa_match_cpu_ref() {
         );
     }
 }
+
+#[test]
+fn nvfp4_gqa_splitkv_matches_cpu_ref() {
+    let dev = init();
+    let hd = 128usize;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    let cases: &[(usize, usize, usize, usize, bool, DType)] = &[
+        (32, 2, 1, 1, true, DType::BF16),
+        (32, 2, 2, 8, true, DType::BF16),
+        (32, 2, 4, 64, true, DType::BF16),
+        (32, 2, 7, 65, true, DType::BF16),
+        (32, 2, 8, 513, true, DType::BF16),
+        (32, 2, 8, 4096, true, DType::BF16),
+        (32, 2, 12, 513, true, DType::BF16),
+        (32, 2, 16, 4096, true, DType::BF16),
+        (32, 2, 8, 4096, false, DType::BF16),
+        (16, 4, 8, 513, true, DType::BF16),
+        (16, 4, 4, 4096, false, DType::F16),
+        (32, 2, 8, 4096, true, DType::F16),
+        (32, 2, 16, 513, false, DType::F16),
+    ];
+
+    for (ci, &(nh, nkv, t_q, t_kv, causal, dt)) in cases.iter().enumerate() {
+        let cap = t_kv + 16;
+        let q_cpu = Tensor::from_vec(pseudo(nh * t_q * hd, 1000 + ci as u64), vec![1, nh, t_q, hd], Device::Cpu)
+            .unwrap()
+            .to_dtype(dt)
+            .unwrap();
+        let kn_cpu = Tensor::from_vec(pseudo(nkv * t_kv * hd, 2000 + ci as u64), vec![1, nkv, t_kv, hd], Device::Cpu)
+            .unwrap()
+            .to_dtype(dt)
+            .unwrap();
+        let vn_cpu = Tensor::from_vec(pseudo(nkv * t_kv * hd, 3000 + ci as u64), vec![1, nkv, t_kv, hd], Device::Cpu)
+            .unwrap()
+            .to_dtype(dt)
+            .unwrap();
+
+        let mut k_cpu = Tensor::zeros(vec![1, nkv, cap, hd / 2], DType::U8, Device::Cpu).unwrap();
+        let mut v_cpu = Tensor::zeros(vec![1, nkv, cap, hd / 2], DType::U8, Device::Cpu).unwrap();
+        let mut ks_cpu = Tensor::zeros(vec![1, nkv, cap, hd / 16], DType::U8, Device::Cpu).unwrap();
+        let mut vs_cpu = Tensor::zeros(vec![1, nkv, cap, hd / 16], DType::U8, Device::Cpu).unwrap();
+        k_cpu.kv_append_quant_nvfp4_inplace(&mut ks_cpu, &kn_cpu, 0).unwrap();
+        v_cpu.kv_append_quant_nvfp4_inplace(&mut vs_cpu, &vn_cpu, 0).unwrap();
+
+        let k_gpu = k_cpu.to_device(dev).unwrap();
+        let v_gpu = v_cpu.to_device(dev).unwrap();
+        let ks_gpu = ks_cpu.to_device(dev).unwrap();
+        let vs_gpu = vs_cpu.to_device(dev).unwrap();
+        let q_gpu = q_cpu.to_device(dev).unwrap();
+
+        let out_cpu = q_cpu
+            .flash_attention_nvfp4kv(
+                &k_cpu.narrow(2, 0, t_kv).unwrap(),
+                &v_cpu.narrow(2, 0, t_kv).unwrap(),
+                &ks_cpu.narrow(2, 0, t_kv).unwrap(),
+                &vs_cpu.narrow(2, 0, t_kv).unwrap(),
+                scale,
+                causal,
+            )
+            .unwrap();
+        let out_gpu = q_gpu
+            .flash_attention_nvfp4kv(
+                &k_gpu.narrow(2, 0, t_kv).unwrap(),
+                &v_gpu.narrow(2, 0, t_kv).unwrap(),
+                &ks_gpu.narrow(2, 0, t_kv).unwrap(),
+                &vs_gpu.narrow(2, 0, t_kv).unwrap(),
+                scale,
+                causal,
+            )
+            .unwrap();
+
+        let (max_abs, cos) = compare(&to_f32_vec(&out_gpu), &to_f32_vec(&out_cpu));
+        assert!(
+            max_abs < 2e-2 && cos > 0.9999,
+            "case {ci} (nh={nh} nkv={nkv} tq={t_q} tkv={t_kv} causal={causal} dt={dt:?}): max_abs={max_abs} cos={cos}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn nvfp4_gqa_splitkv_bench_300k() {
+    let dev = init();
+    let (nh, nkv, t_q, t_kv, hd) = (32usize, 2usize, 8usize, 300_000usize, 128usize);
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let q = Tensor::zeros(vec![1, nh, t_q, hd], DType::BF16, dev).unwrap();
+    let k = Tensor::zeros(vec![1, nkv, t_kv, hd / 2], DType::U8, dev).unwrap();
+    let v = Tensor::zeros(vec![1, nkv, t_kv, hd / 2], DType::U8, dev).unwrap();
+    let ks = Tensor::zeros(vec![1, nkv, t_kv, hd / 16], DType::U8, dev).unwrap();
+    let vs = Tensor::zeros(vec![1, nkv, t_kv, hd / 16], DType::U8, dev).unwrap();
+
+    for _ in 0..10 {
+        let _ = q.flash_attention_nvfp4kv(&k, &v, &ks, &vs, scale, true).unwrap();
+    }
+    synaptix_core::device::cuda::synchronize_all(0).unwrap();
+    let t0 = std::time::Instant::now();
+    let iters = 50;
+    for _ in 0..iters {
+        let _ = q.flash_attention_nvfp4kv(&k, &v, &ks, &vs, scale, true).unwrap();
+    }
+    synaptix_core::device::cuda::synchronize_all(0).unwrap();
+    let ms_per_layer = t0.elapsed().as_secs_f64() * 1e3 / (iters as f64);
+    eprintln!(
+        "nvfp4_gqa_splitkv 300K (nh={nh} nkv={nkv} tq={t_q} tkv={t_kv}): {ms_per_layer:.3} ms/layer, 13-layer = {:.2} ms",
+        ms_per_layer * 13.0
+    );
+}

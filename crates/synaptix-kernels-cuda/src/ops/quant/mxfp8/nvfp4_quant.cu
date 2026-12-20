@@ -386,11 +386,13 @@ __global__ void quantize_nvfp4_rowscale(
     }
 }
 
-__global__ void silu_mul_quantize_nvfp4_rowscale(
-    const syn_in_t* __restrict__ x,
+__device__ __forceinline__ void silu_mul_quantize_nvfp4_rowscale_impl(
+    const syn_in_t* __restrict__ g_row,
+    const syn_in_t* __restrict__ u_row,
     unsigned char* __restrict__ packed,
     unsigned char* __restrict__ scales_e4m3,
     float* __restrict__ scale_out,
+    unsigned int row,
     unsigned int outer_dim,
     unsigned int inner_dim,
     unsigned int sf_inner_dim,
@@ -398,7 +400,6 @@ __global__ void silu_mul_quantize_nvfp4_rowscale(
     unsigned int act
 ) {
     __shared__ float smax[32];
-    unsigned int row = blockIdx.x;
     unsigned int tid = threadIdx.x;
     unsigned int groups_per_row = inner_dim >> 4;
 
@@ -409,9 +410,8 @@ __global__ void silu_mul_quantize_nvfp4_rowscale(
         return;
     }
 
-    size_t row_base = (size_t)row * ((size_t)inner_dim * 2u);
-    const uint4* g_u4 = reinterpret_cast<const uint4*>(x + row_base);
-    const uint4* u_u4 = reinterpret_cast<const uint4*>(x + row_base + inner_dim);
+    const uint4* g_u4 = reinterpret_cast<const uint4*>(g_row);
+    const uint4* u_u4 = reinterpret_cast<const uint4*>(u_row);
     unsigned int n8 = inner_dim >> 3;
     float local_max = 0.0f;
     for (unsigned int i = tid; i < n8; i += blockDim.x) {
@@ -462,8 +462,8 @@ __global__ void silu_mul_quantize_nvfp4_rowscale(
 
     float inv = smax[0];
     for (unsigned int block_col = tid; block_col < groups_per_row; block_col += blockDim.x) {
-        const uint4* src_g = reinterpret_cast<const uint4*>(x + row_base + (size_t)block_col * 16u);
-        const uint4* src_u = reinterpret_cast<const uint4*>(x + row_base + inner_dim + (size_t)block_col * 16u);
+        const uint4* src_g = reinterpret_cast<const uint4*>(g_row + (size_t)block_col * 16u);
+        const uint4* src_u = reinterpret_cast<const uint4*>(u_row + (size_t)block_col * 16u);
         uint4 g0 = src_g[0], g1 = src_g[1];
         uint4 u0 = src_u[0], u1 = src_u[1];
         syn_in2_t hg[8], hu[8];
@@ -514,6 +514,45 @@ __global__ void silu_mul_quantize_nvfp4_rowscale(
         *reinterpret_cast<unsigned long long*>(
             packed + ((size_t)row * inner_dim + (size_t)block_col * 16u) / 2) = out8;
     }
+}
+
+__global__ void silu_mul_quantize_nvfp4_rowscale(
+    const syn_in_t* __restrict__ x,
+    unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ scales_e4m3,
+    float* __restrict__ scale_out,
+    unsigned int outer_dim,
+    unsigned int inner_dim,
+    unsigned int sf_inner_dim,
+    float target,
+    unsigned int act
+) {
+    unsigned int row = blockIdx.x;
+    size_t row_base = (size_t)row * ((size_t)inner_dim * 2u);
+    silu_mul_quantize_nvfp4_rowscale_impl(
+        x + row_base, x + row_base + inner_dim,
+        packed, scales_e4m3, scale_out,
+        row, outer_dim, inner_dim, sf_inner_dim, target, act);
+}
+
+__global__ void silu_mul_quantize_nvfp4_rowscale_split(
+    const syn_in_t* __restrict__ gate,
+    const syn_in_t* __restrict__ up,
+    unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ scales_e4m3,
+    float* __restrict__ scale_out,
+    unsigned int outer_dim,
+    unsigned int inner_dim,
+    unsigned int sf_inner_dim,
+    float target,
+    unsigned int act
+) {
+    unsigned int row = blockIdx.x;
+    size_t row_base = (size_t)row * (size_t)inner_dim;
+    silu_mul_quantize_nvfp4_rowscale_impl(
+        gate + row_base, up + row_base,
+        packed, scales_e4m3, scale_out,
+        row, outer_dim, inner_dim, sf_inner_dim, target, act);
 }
 
 __global__ void silu_mul_quantize_nvfp4_fast(

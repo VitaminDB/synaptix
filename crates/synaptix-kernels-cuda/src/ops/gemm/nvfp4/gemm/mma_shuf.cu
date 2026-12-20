@@ -208,6 +208,7 @@ __device__ __forceinline__ void mma_gemm_shuf_n8_impl(
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
     unsigned int num_chunks = K >> 6;
 
+    #pragma unroll 4
     for (unsigned int chunk = 0; chunk < num_chunks; chunk++) {
         unsigned int chunk_base = block_base + chunk * 512u;
         unsigned int k_chunk_b  = chunk << 5;
@@ -261,6 +262,20 @@ __device__ __forceinline__ void mma_gemm_shuf_n8_impl(
         if (v0) __stcs(out + (size_t)batch_col0 * N + m_row_bot, SYN_TO_OUT(d2 * sc0));
         if (v1) __stcs(out + (size_t)batch_col1 * N + m_row_bot, SYN_TO_OUT(d3 * sc1));
     }
+}
+
+extern "C" __global__ void nvfp4_mma_gemm_shuf_n8_f16_w2(
+    const unsigned char* __restrict__ packed_w,
+    const unsigned char* __restrict__ scales_w,
+    const unsigned char* __restrict__ packed_x,
+    const unsigned char* __restrict__ scales_x,
+    syn_out_t*           __restrict__ out,
+    unsigned int N, unsigned int K,
+    unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x,
+    unsigned int M_valid, float global_scale, unsigned long long row_scale_ptr)
+{
+    mma_gemm_shuf_n8_impl<2>(packed_w, scales_w, packed_x, scales_x, out,
+                             N, K, sf_inner_dim_w, sf_inner_dim_x, M_valid, global_scale, row_scale_ptr);
 }
 
 extern "C" __global__ void nvfp4_mma_gemm_shuf_n8_f16_w4(
@@ -350,6 +365,7 @@ __device__ __forceinline__ void mma_gemm_shuf_n16_impl(
     float d10 = 0.f, d11 = 0.f, d12 = 0.f, d13 = 0.f;
     unsigned int num_chunks = K >> 6;
 
+    #pragma unroll 4
     for (unsigned int chunk = 0; chunk < num_chunks; chunk++) {
         unsigned int chunk_base = block_base + chunk * 512u;
         unsigned int k_chunk_b  = chunk << 5;
@@ -407,6 +423,20 @@ __device__ __forceinline__ void mma_gemm_shuf_n16_impl(
         if (v2) __stcs(out + (size_t)c2 * N + m_row_bot, SYN_TO_OUT(d12 * sc2));
         if (v3) __stcs(out + (size_t)c3 * N + m_row_bot, SYN_TO_OUT(d13 * sc3));
     }
+}
+
+extern "C" __global__ void nvfp4_mma_gemm_shuf_n16_f16_w2(
+    const unsigned char* __restrict__ packed_w,
+    const unsigned char* __restrict__ scales_w,
+    const unsigned char* __restrict__ packed_x,
+    const unsigned char* __restrict__ scales_x,
+    syn_out_t*           __restrict__ out,
+    unsigned int N, unsigned int K,
+    unsigned int sf_inner_dim_w, unsigned int sf_inner_dim_x,
+    unsigned int M_valid, float global_scale, unsigned long long row_scale_ptr)
+{
+    mma_gemm_shuf_n16_impl<2>(packed_w, scales_w, packed_x, scales_x, out,
+                              N, K, sf_inner_dim_w, sf_inner_dim_x, M_valid, global_scale, row_scale_ptr);
 }
 
 extern "C" __global__ void nvfp4_mma_gemm_shuf_n16_f16_w4(

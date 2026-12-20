@@ -33,6 +33,7 @@ pub struct Nvfp4QuantKernels {
     quantize_f16_to_nvfp4_fast: CudaFunction,
     silu_mul_quantize_nvfp4_fast: CudaFunction,
     silu_mul_quantize_nvfp4_rowscale: CudaFunction,
+    silu_mul_quantize_nvfp4_rowscale_split: CudaFunction,
     nvfp4_dequant_f16: CudaFunction,
     quantize_nvfp4_rowscale: CudaFunction,
 }
@@ -76,6 +77,7 @@ impl Nvfp4QuantKernels {
             quantize_f16_to_nvfp4_fast: load_fn(&module, "quantize_f16_to_nvfp4_fast")?,
             silu_mul_quantize_nvfp4_fast: load_fn(&module, "silu_mul_quantize_nvfp4_fast")?,
             silu_mul_quantize_nvfp4_rowscale: load_fn(&module, "silu_mul_quantize_nvfp4_rowscale")?,
+            silu_mul_quantize_nvfp4_rowscale_split: load_fn(&module, "silu_mul_quantize_nvfp4_rowscale_split")?,
             nvfp4_dequant_f16: load_fn(&module, "nvfp4_dequant_f16")?,
             quantize_nvfp4_rowscale: load_fn(&module, "quantize_nvfp4_rowscale")?,
             _module: module,
@@ -185,6 +187,53 @@ pub fn silu_mul_quantize_nvfp4_rowscale_u8(
         .arg(&act);
     unsafe { b.launch(cfg) }
         .map_err(|e| SynaptixError::Cuda(format!("launch silu_mul_quantize_nvfp4_rowscale: {e:?}")))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn silu_mul_nvfp4_prescale_quant(
+    kernels: &Nvfp4QuantKernels,
+    stream: &Arc<CudaStream>,
+    gate: &CudaView<'_, f16>,
+    up: &CudaView<'_, f16>,
+    packed: &mut CudaSlice<u8>,
+    scales_e4m3: &mut CudaSlice<u8>,
+    scale_out: &mut CudaSlice<u8>,
+    outer_dim: u32,
+    inner_dim: u32,
+    target: f32,
+) -> Result<()> {
+    if inner_dim % 16 != 0 {
+        return Err(SynaptixError::Unsupported("silu_mul_nvfp4_prescale_quant: K%16"));
+    }
+    if outer_dim == 0 {
+        return Ok(());
+    }
+    let sf_inner_dim = inner_dim.div_ceil(64) * 4;
+    let (grid_x, block_x) = if outer_dim == 1 {
+        (1, 1024)
+    } else {
+        (outer_dim.div_ceil(128) * 128, 256)
+    };
+    let act = 0u32;
+    let cfg = LaunchConfig {
+        grid_dim: (grid_x, 1, 1),
+        block_dim: (block_x, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = stream.launch_builder(&kernels.silu_mul_quantize_nvfp4_rowscale_split);
+    b.arg(gate)
+        .arg(up)
+        .arg(&mut *packed)
+        .arg(&mut *scales_e4m3)
+        .arg(&mut *scale_out)
+        .arg(&outer_dim)
+        .arg(&inner_dim)
+        .arg(&sf_inner_dim)
+        .arg(&target)
+        .arg(&act);
+    unsafe { b.launch(cfg) }
+        .map_err(|e| SynaptixError::Cuda(format!("launch silu_mul_quantize_nvfp4_rowscale_split: {e:?}")))?;
     Ok(())
 }
 

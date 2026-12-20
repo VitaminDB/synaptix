@@ -4751,6 +4751,22 @@ impl Mlp {
             let up = proj_shared_hdmd(&self.up_proj, h, &act, hdmd.as_ref(), dev, "mlp_up")?;
             (gate, up)
         };
+        if self.activation == Activation::Silu
+            && !calib
+            && gate.dtype() == DType::BF16
+            && self.down_proj.quant_weight().is_some_and(|w| w.dtype() == DType::NVFP4 && w.has_global() && !w.is_a16())
+            && !self.down_proj.has_lora()
+        {
+            if let Ok((p, s, rs)) = prof(dev, "mlp_act_quant", || gate.silu_mul_nvfp4_prescale_quant(&up, 2688.0)) {
+                let lead = &gate.dims()[..gate.rank() - 1];
+                let y = prof(dev, "mlp_down", || {
+                    self.down_proj.forward_prequant_scaled(&p, &s, Some(&rs), m, gate.dtype())
+                })?;
+                let mut shape = lead.to_vec();
+                shape.push(y.dims()[y.rank() - 1]);
+                return y.reshape(shape).coerr();
+            }
+        }
         let gated = prof(dev, "mlp_act", || match self.activation {
             Activation::Silu => match gate.silu_and_mul(&up) {
                 Ok(g) => Ok(g),

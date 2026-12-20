@@ -89,8 +89,9 @@ pub fn flash_nvfp4_splitq_u8(
         _ => return Err(SynaptixError::Unsupported("flash_nvfp4_splitq: dtype")),
     };
     let smem = smem_bytes(d);
+    let n_rep = nh / nkv;
     let cfg = LaunchConfig {
-        grid_dim: (t_q.div_ceil(BM), b * nh, 1),
+        grid_dim: (n_rep, t_q.div_ceil(BM), b * nkv),
         block_dim: (THREADS, 1, 1),
         shared_mem_bytes: smem,
     };

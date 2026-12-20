@@ -15,10 +15,13 @@ pub struct Nvfp4MmaGemmShufKernels {
     _module: Arc<CudaModule>,
     w4: CudaFunction,
     w8: CudaFunction,
+    n8_w2: CudaFunction,
     n8_w4: CudaFunction,
     n8_w8: CudaFunction,
+    n16_w2: CudaFunction,
     n16_w4: CudaFunction,
     n16_w8: CudaFunction,
+    num_sms: u32,
 
     d_2x2: CudaFunction,
     d_4x2: CudaFunction,
@@ -39,6 +42,8 @@ static CACHE: OnceLock<Mutex<Vec<(usize, Arc<Nvfp4MmaGemmShufKernels>)>>> = Once
 static CACHE_BF16: OnceLock<Mutex<Vec<(usize, Arc<Nvfp4MmaGemmShufKernels>)>>> = OnceLock::new();
 
 const SMEM_OPT_IN_BYTES: i32 = 99 * 1024;
+const W2_M_TILE: u32 = 32;
+const W2_THREADS: u32 = 64;
 const W4_M_TILE: u32 = 64;
 const W4_THREADS: u32 = 128;
 const W8_M_TILE: u32 = 128;
@@ -77,10 +82,13 @@ impl Nvfp4MmaGemmShufKernels {
         let module = compile_module_req(ctx, src, name, opts, crate::runtime::caps::Feature::Fp4Mma)?;
         let w4 = load_fn(&module, "nvfp4_mma_gemm_shuf_f16_w4")?;
         let w8 = load_fn(&module, "nvfp4_mma_gemm_shuf_f16_w8")?;
+        let n8_w2 = load_fn(&module, "nvfp4_mma_gemm_shuf_n8_f16_w2")?;
         let n8_w4 = load_fn(&module, "nvfp4_mma_gemm_shuf_n8_f16_w4")?;
         let n8_w8 = load_fn(&module, "nvfp4_mma_gemm_shuf_n8_f16_w8")?;
+        let n16_w2 = load_fn(&module, "nvfp4_mma_gemm_shuf_n16_f16_w2")?;
         let n16_w4 = load_fn(&module, "nvfp4_mma_gemm_shuf_n16_f16_w4")?;
         let n16_w8 = load_fn(&module, "nvfp4_mma_gemm_shuf_n16_f16_w8")?;
+        let num_sms = crate::ops::gemm::nvfp4::query_sm_count(ctx)?;
         let d_2x2 = load_fn(&module, "nvfp4_mma_gemm_shuf_2d_f16_2x2")?;
         let d_4x2 = load_fn(&module, "nvfp4_mma_gemm_shuf_2d_f16_4x2")?;
         let d_4x4 = load_fn(&module, "nvfp4_mma_gemm_shuf_2d_f16_4x4")?;
@@ -96,8 +104,10 @@ impl Nvfp4MmaGemmShufKernels {
         for f in [
             &w4,
             &w8,
+            &n8_w2,
             &n8_w4,
             &n8_w8,
+            &n16_w2,
             &n16_w4,
             &n16_w8,
             &d_2x2,
@@ -123,10 +133,13 @@ impl Nvfp4MmaGemmShufKernels {
         let new = Arc::new(Self {
             w4,
             w8,
+            n8_w2,
             n8_w4,
             n8_w8,
+            n16_w2,
             n16_w4,
             n16_w8,
+            num_sms,
             d_2x2,
             d_4x2,
             d_4x4,
@@ -298,8 +311,13 @@ pub fn nvfp4_mma_gemm_shuf_n8_f16_view(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn nvfp4_mma_gemm_shuf_n8_f16_view_scaled(
-    kernels: &Nvfp4MmaGemmShufKernels,
+fn launch_mma_gemm_shuf_nm_f16_view_scaled(
+    k_w2: &CudaFunction,
+    k_w4: &CudaFunction,
+    k_w8: &CudaFunction,
+    num_sms: u32,
+    n_tile: u32,
+    tag: &str,
     stream: &Arc<CudaStream>,
     packed_w_shuf: &CudaSlice<u8>,
     scales_w: &CudaSlice<u8>,
@@ -314,25 +332,30 @@ pub fn nvfp4_mma_gemm_shuf_n8_f16_view_scaled(
 ) -> Result<()> {
     if k % 64 != 0 {
         return Err(SynaptixError::Cuda(format!(
-            "nvfp4_mma_gemm_shuf_n8_f16: K={k} must be multiple of 64"
+            "nvfp4_mma_gemm_shuf_{tag}_f16: K={k} must be multiple of 64"
         )));
     }
     if m_valid == 0 {
         return Ok(());
     }
-    let (kfn, threads, m_tile) = if n % W8_M_TILE == 0 {
-        (&kernels.n8_w8, W8_THREADS, W8_M_TILE)
+    let m_tiles = m_valid.div_ceil(n_tile);
+    let (kfn, threads, m_tile) = if n % W2_M_TILE == 0 && (n / W8_M_TILE) * m_tiles < num_sms * 2 {
+        (k_w2, W2_THREADS, W2_M_TILE)
+    } else if n % W8_M_TILE == 0 {
+        (k_w8, W8_THREADS, W8_M_TILE)
     } else if n % W4_M_TILE == 0 {
-        (&kernels.n8_w4, W4_THREADS, W4_M_TILE)
+        (k_w4, W4_THREADS, W4_M_TILE)
+    } else if n % W2_M_TILE == 0 {
+        (k_w2, W2_THREADS, W2_M_TILE)
     } else {
         return Err(SynaptixError::Cuda(format!(
-            "nvfp4_mma_gemm_shuf_n8_f16: N={n} must be multiple of 64"
+            "nvfp4_mma_gemm_shuf_{tag}_f16: N={n} must be multiple of 32"
         )));
     };
     let sf_inner_w = sf_inner_dim(k);
     let sf_inner_x = sf_inner_dim(k);
     let cfg = LaunchConfig {
-        grid_dim: (n / m_tile, m_valid.div_ceil(8), 1),
+        grid_dim: (n / m_tile, m_tiles, 1),
         block_dim: (threads, 1, 1),
         shared_mem_bytes: 0,
     };
@@ -351,9 +374,45 @@ pub fn nvfp4_mma_gemm_shuf_n8_f16_view_scaled(
         .arg(&row_scale_ptr);
     unsafe {
         b.launch(cfg)
-            .map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_mma_gemm_shuf_n8: {e:?}")))?;
+            .map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_mma_gemm_shuf_{tag}: {e:?}")))?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_mma_gemm_shuf_n8_f16_view_scaled(
+    kernels: &Nvfp4MmaGemmShufKernels,
+    stream: &Arc<CudaStream>,
+    packed_w_shuf: &CudaSlice<u8>,
+    scales_w: &CudaSlice<u8>,
+    packed_x: &CudaSlice<u8>,
+    scales_x: &CudaSlice<u8>,
+    out: &mut CudaViewMut<f16>,
+    n: u32,
+    k: u32,
+    m_valid: u32,
+    global_scale: f32,
+    row_scale_ptr: u64,
+) -> Result<()> {
+    launch_mma_gemm_shuf_nm_f16_view_scaled(
+        &kernels.n8_w2,
+        &kernels.n8_w4,
+        &kernels.n8_w8,
+        kernels.num_sms,
+        8,
+        "n8",
+        stream,
+        packed_w_shuf,
+        scales_w,
+        packed_x,
+        scales_x,
+        out,
+        n,
+        k,
+        m_valid,
+        global_scale,
+        row_scale_ptr,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,48 +430,25 @@ pub fn nvfp4_mma_gemm_shuf_n16_f16_view_scaled(
     global_scale: f32,
     row_scale_ptr: u64,
 ) -> Result<()> {
-    if k % 64 != 0 {
-        return Err(SynaptixError::Cuda(format!(
-            "nvfp4_mma_gemm_shuf_n16_f16: K={k} must be multiple of 64"
-        )));
-    }
-    if m_valid == 0 {
-        return Ok(());
-    }
-    let (kfn, threads, m_tile) = if n % W8_M_TILE == 0 {
-        (&kernels.n16_w8, W8_THREADS, W8_M_TILE)
-    } else if n % W4_M_TILE == 0 {
-        (&kernels.n16_w4, W4_THREADS, W4_M_TILE)
-    } else {
-        return Err(SynaptixError::Cuda(format!(
-            "nvfp4_mma_gemm_shuf_n16_f16: N={n} must be multiple of 64"
-        )));
-    };
-    let sf_inner_w = sf_inner_dim(k);
-    let sf_inner_x = sf_inner_dim(k);
-    let cfg = LaunchConfig {
-        grid_dim: (n / m_tile, m_valid.div_ceil(16), 1),
-        block_dim: (threads, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let mut b = stream.launch_builder(kfn);
-    b.arg(packed_w_shuf)
-        .arg(scales_w)
-        .arg(packed_x)
-        .arg(scales_x)
-        .arg(&mut *out)
-        .arg(&n)
-        .arg(&k)
-        .arg(&sf_inner_w)
-        .arg(&sf_inner_x)
-        .arg(&m_valid)
-        .arg(&global_scale)
-        .arg(&row_scale_ptr);
-    unsafe {
-        b.launch(cfg)
-            .map_err(|e| SynaptixError::Cuda(format!("launch nvfp4_mma_gemm_shuf_n16: {e:?}")))?;
-    }
-    Ok(())
+    launch_mma_gemm_shuf_nm_f16_view_scaled(
+        &kernels.n16_w2,
+        &kernels.n16_w4,
+        &kernels.n16_w8,
+        kernels.num_sms,
+        16,
+        "n16",
+        stream,
+        packed_w_shuf,
+        scales_w,
+        packed_x,
+        scales_x,
+        out,
+        n,
+        k,
+        m_valid,
+        global_scale,
+        row_scale_ptr,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
