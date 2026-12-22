@@ -88,11 +88,14 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                 ..Default::default()
             };
             let mut mesh = model.generate_mesh(&img, &params)?;
-            mesh.save_obj(&args.out_dir.join(format!("{}.obj", args.stem)))?;
+            let obj_path = args.out_dir.join(format!("{}.obj", args.stem));
             if let Some(paint_path) = &args.paint_model {
                 let paint = HunyuanPaintModel::open(paint_path, dev, DType::BF16)?;
                 let pbr = paint.paint_mesh(&mut mesh, &img, &HunyuanPaintParams::default())?;
                 pbr.save_dir(&args.out_dir, &args.stem)?;
+                mesh.save_obj_with_mtl(&obj_path, &args.stem)?;
+            } else {
+                mesh.save_obj(&obj_path)?;
             }
             eprintln!(
                 "synaptix mesh3d [Direct3D-V3]: {} verts, {} tris -> {}",
@@ -110,7 +113,8 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                 ..Default::default()
             };
             let res = model.generate(&img, &params)?;
-            res.mesh.save_obj(&args.out_dir.join(format!("{}.obj", args.stem)))?;
+            res.mesh
+                .save_obj_with_mtl(&args.out_dir.join(format!("{}.obj", args.stem)), &args.stem)?;
             res.pbr.save_dir(&args.out_dir, &args.stem)?;
             eprintln!(
                 "synaptix mesh3d [TRELLIS.2]: {} verts, {} tris -> {}",

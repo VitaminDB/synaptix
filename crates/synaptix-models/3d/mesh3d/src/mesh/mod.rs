@@ -357,16 +357,41 @@ impl Mesh3dData {
     }
 
     pub fn save_obj(&self, path: &Path) -> Result<()> {
+        self.write_obj_internal(path, None)
+    }
+
+    pub fn save_obj_with_mtl(&self, path: &Path, stem: &str) -> Result<()> {
+        use std::io::Write;
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mtl_path = path.with_extension("mtl");
+        let mut mf = std::io::BufWriter::new(std::fs::File::create(&mtl_path)?);
+        writeln!(mf, "newmtl {stem}_mat")?;
+        writeln!(mf, "Kd 1.0 1.0 1.0")?;
+        writeln!(mf, "map_Kd {stem}_albedo.png")?;
+        writeln!(mf, "map_Bump -bm 1.0 {stem}_normal.png")?;
+        writeln!(mf, "map_Pr {stem}_roughness.png")?;
+        writeln!(mf, "map_Pm {stem}_metallic.png")?;
+        self.write_obj_internal(path, Some(stem))
+    }
+
+    fn write_obj_internal(&self, path: &Path, mtl_stem: Option<&str>) -> Result<()> {
         use std::io::Write;
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
         let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        if let Some(stem) = mtl_stem {
+            writeln!(f, "mtllib {stem}.mtl")?;
+            writeln!(f, "o {stem}")?;
+            writeln!(f, "usemtl {stem}_mat")?;
+        }
         for p in &self.positions {
             writeln!(f, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2])?;
         }
         for uv in &self.uvs {
-            writeln!(f, "vt {:.6} {:.6}", uv[0], uv[1])?;
+            writeln!(f, "vt {:.6} {:.6}", uv[0], 1.0 - uv[1])?;
         }
         for n in &self.normals {
             writeln!(f, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2])?;
