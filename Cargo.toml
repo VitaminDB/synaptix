@@ -74,6 +74,7 @@ members = [
     "crates/synaptix-models/music/sheetsage2",
     "crates/synaptix-models/video/ltx23",
     "crates/synaptix-models/video/minimax_h3",
+    "crates/synaptix-models/3d/mesh3d",
     "crates/synaptix-models/image/sdxl",
     "crates/synaptix-models/image/depth_anything",
     "crates/synaptix-models/image/flux",
@@ -245,6 +246,7 @@ synaptix-video-kandinsky-vsr = { path = "crates/synaptix-models/video/kandinsky_
 synaptix-llm-common   = { path = "crates/synaptix-models/llm/common" }
 synaptix-llm-train    = { path = "crates/synaptix-models/llm/train" }
 synaptix-asr-whisper  = { path = "crates/synaptix-models/asr/whisper" }
+synaptix-3d           = { path = "crates/synaptix-models/3d/mesh3d" }
 synaptix-image-sdxl   = { path = "crates/synaptix-models/image/sdxl" }
 synaptix-depth-anything = { path = "crates/synaptix-models/image/depth_anything" }
 synaptix-image-flux   = { path = "crates/synaptix-models/image/flux" }

@@ -11,6 +11,7 @@ pub mod h3;
 pub mod imagine;
 pub mod inspect;
 pub mod llm_facade;
+pub mod mesh3d;
 pub mod music;
 pub mod package_model;
 pub mod podcast;

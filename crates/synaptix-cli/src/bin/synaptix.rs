@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use synaptix_cli::commands::{
-    bench, chat, convert, device, diff, h3, imagine, inspect, music, podcast, quantize, run as run_cmd, sheet, song,
+    bench, chat, convert, device, diff, h3, imagine, inspect, mesh3d, music, podcast, quantize, run as run_cmd, sheet, song,
     speak, speak_batch,
     train, transcribe, video,
 };
@@ -1442,6 +1442,47 @@ enum Commands {
         #[arg(long, default_value_t = false, help = "Отключить CodecOPSD прунинг референсов и condition LoRA")]
         no_codecopsd: bool,
     },
+    Pack3d {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        raw_dir: PathBuf,
+        #[arg(long)]
+        dinov3_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    Mesh3d {
+        model: PathBuf,
+        image: PathBuf,
+        #[arg(short, long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "asset")]
+        stem: String,
+        #[arg(long, default_value = "trellis2")]
+        branch: String,
+        #[arg(long)]
+        paint_model: Option<PathBuf>,
+        #[arg(long, default_value_t = 512)]
+        resolution: usize,
+        #[arg(long, default_value_t = 12)]
+        steps: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value = "cuda")]
+        device: String,
+    },
+    Pbr {
+        input: PathBuf,
+        #[arg(short, long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "surface")]
+        stem: String,
+        #[arg(long, default_value = "concrete")]
+        profile: String,
+        #[arg(long, default_value = "cuda")]
+        device: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1818,6 +1859,17 @@ fn main() -> ExitCode {
             guider_skip_steps, sigma_shift_video, sigma_shift_audio, vae_tile, ref_mute, restyle,
             restyle_strength, no_codecopsd,
         }),
+        Commands::Pack3d { kind, raw_dir, dinov3_dir, output } => {
+            mesh3d::run_pack(mesh3d::Pack3dArgs { kind, raw_dir, dinov3_dir, output })
+        }
+        Commands::Mesh3d {
+            model, image, out_dir, stem, branch, paint_model, resolution, steps, seed, device,
+        } => mesh3d::run_mesh3d(mesh3d::Mesh3dArgs {
+            model, image, out_dir, stem, branch, paint_model, resolution, steps, seed, device,
+        }),
+        Commands::Pbr { input, out_dir, stem, profile, device } => {
+            mesh3d::run_pbr(mesh3d::PbrArgs { input, out_dir, stem, profile, device })
+        }
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

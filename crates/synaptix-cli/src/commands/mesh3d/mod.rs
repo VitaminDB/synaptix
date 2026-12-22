@@ -1,0 +1,125 @@
+use crate::commands::device;
+use std::path::PathBuf;
+use synaptix_3d::{
+    load_rgb_file, pack_direct3d_v3, pack_hunyuan_paint, pack_trellis2, synthesize_pbr_maps_gpu,
+    Direct3dV3Model, Direct3dV3Params, HunyuanPaintModel, HunyuanPaintParams, MaterialProfile,
+    Trellis2Model, Trellis2Params,
+};
+use synaptix_core::dtype::DType;
+
+type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+pub struct Pack3dArgs {
+    pub kind: String,
+    pub raw_dir: PathBuf,
+    pub dinov3_dir: Option<PathBuf>,
+    pub output: PathBuf,
+}
+
+pub struct Mesh3dArgs {
+    pub model: PathBuf,
+    pub image: PathBuf,
+    pub out_dir: PathBuf,
+    pub stem: String,
+    pub branch: String,
+    pub paint_model: Option<PathBuf>,
+    pub resolution: usize,
+    pub steps: usize,
+    pub seed: u64,
+    pub device: String,
+}
+
+pub struct PbrArgs {
+    pub input: PathBuf,
+    pub out_dir: PathBuf,
+    pub stem: String,
+    pub profile: String,
+    pub device: String,
+}
+
+pub fn run_pack(args: Pack3dArgs) -> R<()> {
+    if let Some(p) = args.output.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let dino = args.dinov3_dir.unwrap_or_else(|| args.raw_dir.join("dinov3"));
+    match args.kind.to_ascii_lowercase().as_str() {
+        "direct3d-v3" | "direct3d" => pack_direct3d_v3(&args.raw_dir, &dino, &args.output)?,
+        "trellis2" | "trellis" => pack_trellis2(&args.raw_dir, &dino, &args.output)?,
+        "hunyuan-paint" | "paint" => pack_hunyuan_paint(&args.raw_dir, &args.output)?,
+        other => return Err(format!("unknown 3d pack kind: {other}").into()),
+    }
+    eprintln!("synaptix pack-3d: wrote {}", args.output.display());
+    Ok(())
+}
+
+pub fn run_pbr(args: PbrArgs) -> R<()> {
+    synaptix_kernels_cpu::ensure_registered();
+    synaptix_kernels_cuda::ensure_registered();
+    let dev = device::resolve(&args.device);
+    let img = load_rgb_file(&args.input)?;
+    let profile = MaterialProfile::from_name(&args.profile);
+    let maps = synthesize_pbr_maps_gpu(&img, profile, dev)?;
+    maps.save_dir(&args.out_dir, &args.stem)?;
+    eprintln!(
+        "synaptix pbr: {} ({}x{}, {:?}) -> {}",
+        args.input.display(),
+        maps.width,
+        maps.height,
+        profile,
+        args.out_dir.display()
+    );
+    Ok(())
+}
+
+pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
+    synaptix_kernels_cpu::ensure_registered();
+    synaptix_kernels_cuda::ensure_registered();
+    let dev = device::resolve(&args.device);
+    let img = load_rgb_file(&args.image)?;
+    std::fs::create_dir_all(&args.out_dir)?;
+
+    match args.branch.to_ascii_lowercase().as_str() {
+        "direct3d-v3" | "direct3d" => {
+            let model = Direct3dV3Model::open(&args.model, dev, DType::BF16)?;
+            let params = Direct3dV3Params {
+                resolution: args.resolution,
+                steps: args.steps,
+                seed: args.seed,
+                ..Default::default()
+            };
+            let mut mesh = model.generate_mesh(&img, &params)?;
+            mesh.save_obj(&args.out_dir.join(format!("{}.obj", args.stem)))?;
+            if let Some(paint_path) = &args.paint_model {
+                let paint = HunyuanPaintModel::open(paint_path, dev, DType::BF16)?;
+                let pbr = paint.paint_mesh(&mut mesh, &img, &HunyuanPaintParams::default())?;
+                pbr.save_dir(&args.out_dir, &args.stem)?;
+            }
+            eprintln!(
+                "synaptix mesh3d [Direct3D-V3]: {} verts, {} tris -> {}",
+                mesh.positions.len(),
+                mesh.indices.len() / 3,
+                args.out_dir.display()
+            );
+        }
+        "trellis2" | "trellis" => {
+            let model = Trellis2Model::open(&args.model, dev, DType::BF16)?;
+            let params = Trellis2Params {
+                resolution: args.resolution,
+                steps: args.steps,
+                seed: args.seed,
+                ..Default::default()
+            };
+            let res = model.generate(&img, &params)?;
+            res.mesh.save_obj(&args.out_dir.join(format!("{}.obj", args.stem)))?;
+            res.pbr.save_dir(&args.out_dir, &args.stem)?;
+            eprintln!(
+                "synaptix mesh3d [TRELLIS.2]: {} verts, {} tris -> {}",
+                res.mesh.positions.len(),
+                res.mesh.indices.len() / 3,
+                args.out_dir.display()
+            );
+        }
+        other => return Err(format!("unknown 3d branch: {other}").into()),
+    }
+    Ok(())
+}

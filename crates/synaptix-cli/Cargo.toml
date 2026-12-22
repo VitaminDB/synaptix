@@ -31,6 +31,7 @@ synaptix-asr-wav2vec2 = { workspace = true, features = ["train"] }
 synaptix-tts-omnivoice = { workspace = true }
 synaptix-diarization-sortformer = { workspace = true }
 synaptix-embedding-bge-m3 = { workspace = true }
+synaptix-3d           = { workspace = true }
 synaptix-image-sdxl   = { workspace = true }
 synaptix-image-flux   = { workspace = true }
 synaptix-image-flux2  = { workspace = true }

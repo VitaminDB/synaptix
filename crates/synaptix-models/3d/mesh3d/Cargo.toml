@@ -1,0 +1,25 @@
+[package]
+name = "synaptix-3d"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native Rust+CUDA 3D asset & PBR pipeline: Direct3D-V3-1.1, Hunyuan3D-Paint 2.1, TRELLIS.2-4B, DINOv3, GPU 2D PBR synthesis."
+
+[dependencies]
+synaptix-core         = { workspace = true }
+synaptix-ops          = { workspace = true }
+synaptix-nn           = { workspace = true }
+synaptix-diffusion    = { workspace = true }
+synaptix-bundle       = { workspace = true, features = ["blake3"] }
+synaptix-io           = { workspace = true, features = ["image"] }
+synaptix-image-sdxl   = { workspace = true }
+synaptix-kernels-cpu  = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }
+safetensors           = { workspace = true }
+image                 = { workspace = true }
+serde                 = { workspace = true }
+serde_json            = { workspace = true }
+thiserror             = { workspace = true }
+bytemuck              = { workspace = true }
+rayon                 = { workspace = true }
