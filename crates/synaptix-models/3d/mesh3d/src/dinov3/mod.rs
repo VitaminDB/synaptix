@@ -462,8 +462,7 @@ impl DinoV3Encoder {
 
             if tap_layers.contains(&li) {
                 let normed = layer_norm(&x, Some(&self.final_norm_w), Some(&self.final_norm_b), 1e-5)?;
-                let patches_only = normed.narrow(1, prefix_len, gh * gw)?.contiguous()?;
-                tapped.insert(li, patches_only);
+                tapped.insert(li, normed);
             }
         }
 

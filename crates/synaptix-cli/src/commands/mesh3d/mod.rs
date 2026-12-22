@@ -88,7 +88,12 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                 seed: args.seed,
                 ..Default::default()
             };
-            let mut mesh = model.generate_mesh(&img, &params)?;
+            let mut mesh = if let Some(coarse_path) = &args.mesh {
+                let coarse = Mesh3dData::load_obj(coarse_path)?;
+                model.refine_mesh(&coarse, &img, &params)?
+            } else {
+                model.generate_mesh(&img, &params)?
+            };
             let obj_path = args.out_dir.join(format!("{}.obj", args.stem));
             if let Some(paint_path) = &args.paint_model {
                 let paint = HunyuanPaintModel::open(paint_path, dev, DType::BF16)?;

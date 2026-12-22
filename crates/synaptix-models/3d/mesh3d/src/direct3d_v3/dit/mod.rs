@@ -1,0 +1,407 @@
+use super::sparse::{windowed_flash_attn, SparseRope3D, WindowPartition};
+use super::Direct3dV3Config;
+use crate::error::{Mesh3dError, Result};
+use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req};
+use safetensors::SafeTensors;
+use synaptix_bundle::Bundle;
+use synaptix_core::device::Device;
+use synaptix_core::dtype::DType;
+use synaptix_core::tensor::Tensor;
+use synaptix_ops::{
+    activation::{gelu_exact, silu},
+    norm::{layer_norm, rms_norm},
+};
+
+struct VoxelDitBlock {
+    skip_w: Option<Tensor>,
+    skip_b: Option<Tensor>,
+    skip_nw: Option<Tensor>,
+    skip_nb: Option<Tensor>,
+    norm1_w: Tensor,
+    norm1_b: Tensor,
+    a1_q: Tensor,
+    a1_k: Tensor,
+    a1_v: Tensor,
+    a1_q_norm: Tensor,
+    a1_k_norm: Tensor,
+    a1_out_w: Tensor,
+    a1_out_b: Tensor,
+    norm2_w: Tensor,
+    norm2_b: Tensor,
+    a2_q: Tensor,
+    a2_k: Tensor,
+    a2_v: Tensor,
+    a2_q_norm: Tensor,
+    a2_k_norm: Tensor,
+    a2_out_w: Tensor,
+    a2_out_b: Tensor,
+    norm3_w: Tensor,
+    norm3_b: Tensor,
+    mlp_fc1_w: Tensor,
+    mlp_fc1_b: Tensor,
+    mlp_fc2_w: Tensor,
+    mlp_fc2_b: Tensor,
+    mod_w: Tensor,
+    mod_b: Tensor,
+}
+
+struct VoxelDecoderBlock {
+    compact_proj_w: Tensor,
+    compact_proj_b: Tensor,
+    compact_unproj_w: Tensor,
+    compact_unproj_b: Tensor,
+    norm1_w: Tensor,
+    norm1_b: Tensor,
+    a1_q: Tensor,
+    a1_k: Tensor,
+    a1_v: Tensor,
+    a1_q_norm: Tensor,
+    a1_k_norm: Tensor,
+    a1_out_w: Tensor,
+    a1_out_b: Tensor,
+    norm2_w: Tensor,
+    norm2_b: Tensor,
+    mlp_fc1_w: Tensor,
+    mlp_fc1_b: Tensor,
+    mlp_fc2_w: Tensor,
+    mlp_fc2_b: Tensor,
+    mod_w: Tensor,
+    mod_b: Tensor,
+}
+
+pub(crate) struct StageTransformer {
+    pub(crate) cfg: Direct3dV3Config,
+    x_emb_w: Tensor,
+    x_emb_b: Tensor,
+    t_fc1_w: Tensor,
+    t_fc1_b: Tensor,
+    t_fc2_w: Tensor,
+    t_fc2_b: Tensor,
+    blocks: Vec<VoxelDitBlock>,
+    dec_in_w: Tensor,
+    dec_in_b: Tensor,
+    dec_blocks: Vec<VoxelDecoderBlock>,
+    dec_out_w: Tensor,
+    dec_out_b: Tensor,
+}
+
+fn timestep_embed(t: f32, dim: usize, dev: Device, dt: DType) -> Result<Tensor> {
+    let half = dim / 2;
+    let mut v = Vec::with_capacity(dim);
+    for i in 0..half {
+        let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
+        v.push((t * freq).sin());
+    }
+    for i in 0..half {
+        let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
+        v.push((t * freq).cos());
+    }
+    Ok(Tensor::from_vec(v, (1, dim), dev)?.to_dtype(dt)?)
+}
+
+fn split_window_self_attn(
+    x: &Tensor,
+    q_w: &Tensor,
+    k_w: &Tensor,
+    v_w: &Tensor,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    out_w: &Tensor,
+    out_b: &Tensor,
+    heads: usize,
+    rope: &SparseRope3D,
+    w0: &WindowPartition,
+    w1: &WindowPartition,
+) -> Result<Tensor> {
+    let (n, dim) = (x.dims()[0], x.dims()[1]);
+    let hd = dim / heads;
+    let half_h = heads / 2;
+
+    let q = linear(x, q_w, None)?.reshape([n, heads, hd])?;
+    let k = linear(x, k_w, None)?.reshape([n, heads, hd])?;
+    let v = linear(x, v_w, None)?.reshape([n, heads, hd])?;
+
+    let q = rms_norm(&rope.apply(&q)?, q_norm, 1e-6)?;
+    let k = rms_norm(&rope.apply(&k)?, k_norm, 1e-6)?;
+
+    let q0 = q.narrow(1, 0, half_h)?.contiguous()?;
+    let k0 = k.narrow(1, 0, half_h)?.contiguous()?;
+    let v0 = v.narrow(1, 0, half_h)?.contiguous()?;
+    let o0 = windowed_flash_attn(&q0, &k0, &v0, w0)?;
+
+    let q1 = q.narrow(1, half_h, half_h)?.contiguous()?;
+    let k1 = k.narrow(1, half_h, half_h)?.contiguous()?;
+    let v1 = v.narrow(1, half_h, half_h)?.contiguous()?;
+    let o1 = windowed_flash_attn(&q1, &k1, &v1, w1)?;
+
+    let o = Tensor::cat(&[&o0, &o1], 1)?.contiguous()?.reshape([n, dim])?;
+    linear(&o, out_w, Some(out_b))
+}
+
+impl StageTransformer {
+    pub(crate) fn load(bundle: &Bundle, stage_name: &str, dev: Device, dt: DType) -> Result<Self> {
+        let cfg: Direct3dV3Config = match bundle.read_file(&format!("{stage_name}/config.json")) {
+            Ok(b) => serde_json::from_slice(b.as_ref())?,
+            Err(_) => Direct3dV3Config::default(),
+        };
+        let (slice, _) = bundle.tensors_slice_for(stage_name)?;
+        let st = SafeTensors::deserialize(slice)
+            .map_err(|e| Mesh3dError::Safetensors(e.to_string()))?;
+
+        let x_emb_w = load_req(&st, "x_embedder.weight", dev, dt)?;
+        let x_emb_b = load_req(&st, "x_embedder.bias", dev, dt)?;
+        let t_fc1_w = load_req(&st, "t_embedder.mlp.0.weight", dev, dt)?;
+        let t_fc1_b = load_req(&st, "t_embedder.mlp.0.bias", dev, dt)?;
+        let t_fc2_w = load_req(&st, "t_embedder.mlp.2.weight", dev, dt)?;
+        let t_fc2_b = load_req(&st, "t_embedder.mlp.2.bias", dev, dt)?;
+
+        let mut blocks = Vec::with_capacity(cfg.denoiser.depth);
+        for i in 0..cfg.denoiser.depth {
+            let p = format!("blocks.{i}");
+            blocks.push(VoxelDitBlock {
+                skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
+                skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
+                skip_nw: load_st_opt(&st, &format!("{p}.skip_norm.weight"), dev, dt)?,
+                skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
+                norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
+                norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
+                a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
+                a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
+                a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
+                a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
+                a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
+                a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
+                a1_out_b: load_req(&st, &format!("{p}.attn1.out_proj.bias"), dev, dt)?,
+                norm2_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
+                norm2_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
+                a2_q: load_req(&st, &format!("{p}.attn2.to_q.weight"), dev, dt)?,
+                a2_k: load_req(&st, &format!("{p}.attn2.to_k.weight"), dev, dt)?,
+                a2_v: load_req(&st, &format!("{p}.attn2.to_v.weight"), dev, dt)?,
+                a2_q_norm: load_req(&st, &format!("{p}.attn2.q_norm.weight"), dev, dt)?,
+                a2_k_norm: load_req(&st, &format!("{p}.attn2.k_norm.weight"), dev, dt)?,
+                a2_out_w: load_req(&st, &format!("{p}.attn2.out_proj.weight"), dev, dt)?,
+                a2_out_b: load_req(&st, &format!("{p}.attn2.out_proj.bias"), dev, dt)?,
+                norm3_w: load_req(&st, &format!("{p}.norm3.weight"), dev, dt)?,
+                norm3_b: load_req(&st, &format!("{p}.norm3.bias"), dev, dt)?,
+                mlp_fc1_w: load_req(&st, &format!("{p}.mlp.fc1.weight"), dev, dt)?,
+                mlp_fc1_b: load_req(&st, &format!("{p}.mlp.fc1.bias"), dev, dt)?,
+                mlp_fc2_w: load_req(&st, &format!("{p}.mlp.fc2.weight"), dev, dt)?,
+                mlp_fc2_b: load_req(&st, &format!("{p}.mlp.fc2.bias"), dev, dt)?,
+                mod_w: load_req(&st, &format!("{p}.adaLN_modulation.1.weight"), dev, dt)?,
+                mod_b: load_req(&st, &format!("{p}.adaLN_modulation.1.bias"), dev, dt)?,
+            });
+        }
+
+        let dec_in_w = load_req(&st, "decoder.input_proj.weight", dev, dt)?;
+        let dec_in_b = load_req(&st, "decoder.input_proj.bias", dev, dt)?;
+        let dec_out_w = load_req(&st, "decoder.final_layer.linear.weight", dev, dt)?;
+        let dec_out_b = load_req(&st, "decoder.final_layer.linear.bias", dev, dt)?;
+
+        let mut dec_blocks = Vec::with_capacity(cfg.denoiser.num_decoder_blocks);
+        for i in 0..cfg.denoiser.num_decoder_blocks {
+            let p = format!("decoder.res_blocks.{i}");
+            dec_blocks.push(VoxelDecoderBlock {
+                compact_proj_w: load_req(&st, &format!("{p}.compact_proj.weight"), dev, dt)?,
+                compact_proj_b: load_req(&st, &format!("{p}.compact_proj.bias"), dev, dt)?,
+                compact_unproj_w: load_req(&st, &format!("{p}.compact_unproj.weight"), dev, dt)?,
+                compact_unproj_b: load_req(&st, &format!("{p}.compact_unproj.bias"), dev, dt)?,
+                norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
+                norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
+                a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
+                a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
+                a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
+                a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
+                a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
+                a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
+                a1_out_b: load_req(&st, &format!("{p}.attn1.out_proj.bias"), dev, dt)?,
+                norm2_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
+                norm2_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
+                mlp_fc1_w: load_req(&st, &format!("{p}.mlp.fc1.weight"), dev, dt)?,
+                mlp_fc1_b: load_req(&st, &format!("{p}.mlp.fc1.bias"), dev, dt)?,
+                mlp_fc2_w: load_req(&st, &format!("{p}.mlp.fc2.weight"), dev, dt)?,
+                mlp_fc2_b: load_req(&st, &format!("{p}.mlp.fc2.bias"), dev, dt)?,
+                mod_w: load_req(&st, &format!("{p}.adaLN_modulation.1.weight"), dev, dt)?,
+                mod_b: load_req(&st, &format!("{p}.adaLN_modulation.1.bias"), dev, dt)?,
+            });
+        }
+
+        Ok(Self {
+            cfg,
+            x_emb_w,
+            x_emb_b,
+            t_fc1_w,
+            t_fc1_b,
+            t_fc2_w,
+            t_fc2_b,
+            blocks,
+            dec_in_w,
+            dec_in_b,
+            dec_blocks,
+            dec_out_w,
+            dec_out_b,
+        })
+    }
+
+    pub(crate) fn forward(
+        &self,
+        x_tokens: &Tensor,
+        t_val: f32,
+        cond: &Tensor,
+        rope: &SparseRope3D,
+        w0: &WindowPartition,
+        w1: &WindowPartition,
+    ) -> Result<Tensor> {
+        let dev = x_tokens.device();
+        let dt = x_tokens.dtype();
+        let h_dim = self.cfg.denoiser.hidden_size;
+        let heads = self.cfg.denoiser.num_heads;
+        let hd = h_dim / heads;
+        let scale = (hd as f32).sqrt().recip();
+        let seq = x_tokens.dims()[0];
+        let p3 = x_tokens.dims()[1];
+        let c_seq = cond.dims()[1];
+
+        let te = timestep_embed(t_val * self.cfg.denoiser.time_factor, h_dim, dev, dt)?;
+        let te = gelu_exact(&linear(&te, &self.t_fc1_w, Some(&self.t_fc1_b))?)?;
+        let te = linear(&te, &self.t_fc2_w, Some(&self.t_fc2_b))?;
+        let te_act = silu(&te)?;
+
+        let mut s = linear(x_tokens, &self.x_emb_w, Some(&self.x_emb_b))?;
+        let half_depth = self.blocks.len() / 2;
+        let mut skips: Vec<Tensor> = Vec::with_capacity(half_depth);
+
+        for (li, blk) in self.blocks.iter().enumerate() {
+            if li > half_depth {
+                if let (Some(sw), Some(sk)) = (&blk.skip_w, skips.pop()) {
+                    let cat = Tensor::cat(&[&sk, &s], 1)?;
+                    let proj = linear(&cat, sw, blk.skip_b.as_ref())?;
+                    s = layer_norm(&proj, blk.skip_nw.as_ref(), blk.skip_nb.as_ref(), 1e-6)?;
+                }
+            }
+
+            let m = linear(&te_act, &blk.mod_w, Some(&blk.mod_b))?;
+            let sh_msa = m.narrow(1, 0, h_dim)?.contiguous()?;
+            let sc_msa = m.narrow(1, h_dim, h_dim)?.contiguous()?;
+            let gt_msa = m.narrow(1, h_dim * 2, h_dim)?.contiguous()?;
+            let sh_mlp = m.narrow(1, h_dim * 3, h_dim)?.contiguous()?;
+            let sc_mlp = m.narrow(1, h_dim * 4, h_dim)?.contiguous()?;
+            let gt_mlp = m.narrow(1, h_dim * 5, h_dim)?.contiguous()?;
+
+            let h1 = layer_norm(&s, Some(&blk.norm1_w), Some(&blk.norm1_b), 1e-6)?
+                .broadcast_mul(&sc_msa.add_scalar(1.0)?)?
+                .broadcast_add(&sh_msa)?;
+            let sa = split_window_self_attn(
+                &h1,
+                &blk.a1_q,
+                &blk.a1_k,
+                &blk.a1_v,
+                &blk.a1_q_norm,
+                &blk.a1_k_norm,
+                &blk.a1_out_w,
+                &blk.a1_out_b,
+                heads,
+                rope,
+                w0,
+                w1,
+            )?;
+            s = s.add(&sa.broadcast_mul(&gt_msa)?)?;
+
+            let h2 = layer_norm(&s, Some(&blk.norm2_w), Some(&blk.norm2_b), 1e-6)?;
+            let cq = rms_norm(
+                &linear(&h2, &blk.a2_q, None)?.reshape([1, seq, heads, hd])?,
+                &blk.a2_q_norm,
+                1e-6,
+            )?
+            .transpose(1, 2)?
+            .contiguous()?;
+            let ck = rms_norm(
+                &linear(cond, &blk.a2_k, None)?.reshape([1, c_seq, heads, hd])?,
+                &blk.a2_k_norm,
+                1e-6,
+            )?
+            .transpose(1, 2)?
+            .contiguous()?;
+            let cv = linear(cond, &blk.a2_v, None)?
+                .reshape([1, c_seq, heads, hd])?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let ca = cq
+                .flash_attention(&ck, &cv, scale, false)?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape([seq, h_dim])?;
+            s = s.add(&linear(&ca, &blk.a2_out_w, Some(&blk.a2_out_b))?)?;
+
+            let h3 = layer_norm(&s, Some(&blk.norm3_w), Some(&blk.norm3_b), 1e-6)?
+                .broadcast_mul(&sc_mlp.add_scalar(1.0)?)?
+                .broadcast_add(&sh_mlp)?;
+            let mh = gelu_exact(&linear(&h3, &blk.mlp_fc1_w, Some(&blk.mlp_fc1_b))?)?;
+            let mo = linear(&mh, &blk.mlp_fc2_w, Some(&blk.mlp_fc2_b))?.broadcast_mul(&gt_mlp)?;
+            s = s.add(&mo)?;
+
+            if li < half_depth {
+                skips.push(s.clone());
+            }
+        }
+
+        let dh = self.cfg.denoiser.decoder_hidden_size;
+        let s_act = silu(&s)?;
+        let n_vox = seq * p3;
+        let mut vox = linear(
+            &x_tokens.reshape([n_vox, 1])?,
+            &self.dec_in_w,
+            Some(&self.dec_in_b),
+        )?
+        .reshape([seq, p3, dh])?;
+        for db in &self.dec_blocks {
+            let m = linear(&s_act, &db.mod_w, Some(&db.mod_b))?.reshape([seq, p3, 6, dh])?;
+            let sh1 = m.narrow(2, 0, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+            let sc1 = m.narrow(2, 1, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+            let gt1 = m.narrow(2, 2, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+            let sh2 = m.narrow(2, 3, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+            let sc2 = m.narrow(2, 4, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+            let gt2 = m.narrow(2, 5, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+
+            let vn1 = layer_norm(&vox, Some(&db.norm1_w), Some(&db.norm1_b), 1e-6)?
+                .mul(&sc1.add_scalar(1.0)?)?
+                .add(&sh1)?;
+            let comp = linear(
+                &vn1.reshape([seq, p3 * dh])?,
+                &db.compact_proj_w,
+                Some(&db.compact_proj_b),
+            )?;
+            let att = split_window_self_attn(
+                &comp,
+                &db.a1_q,
+                &db.a1_k,
+                &db.a1_v,
+                &db.a1_q_norm,
+                &db.a1_k_norm,
+                &db.a1_out_w,
+                &db.a1_out_b,
+                heads,
+                rope,
+                w0,
+                w1,
+            )?;
+            let unp = linear(&att, &db.compact_unproj_w, Some(&db.compact_unproj_b))?
+                .reshape([seq, p3, dh])?;
+            vox = vox.add(&unp.mul(&gt1)?)?;
+
+            let vn2 = layer_norm(&vox, Some(&db.norm2_w), Some(&db.norm2_b), 1e-6)?
+                .mul(&sc2.add_scalar(1.0)?)?
+                .add(&sh2)?;
+            let vm = gelu_exact(&linear(
+                &vn2.reshape([n_vox, dh])?,
+                &db.mlp_fc1_w,
+                Some(&db.mlp_fc1_b),
+            )?)?;
+            let vo = linear(&vm, &db.mlp_fc2_w, Some(&db.mlp_fc2_b))?.reshape([seq, p3, dh])?;
+            vox = vox.add(&vo.mul(&gt2)?)?;
+        }
+
+        let vf = layer_norm(&vox, None, None, 1e-6)?.reshape([n_vox, dh])?;
+        let out = linear(&vf, &self.dec_out_w, Some(&self.dec_out_b))?.reshape([seq, p3])?;
+        Ok(out.clamp(-1.0, 1.0)?)
+    }
+}
