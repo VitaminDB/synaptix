@@ -9,7 +9,6 @@ use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
 use synaptix_ops::{
     activation::{gelu_exact, silu},
-    attention::softmax_dim,
     conv::conv2d,
     norm::layer_norm,
 };
@@ -434,9 +433,8 @@ impl DinoV3Encoder {
                 .contiguous()?;
             let q = apply_rope_patches(&q, prefix_len, &cos, &sin)?;
             let k = apply_rope_patches(&k, prefix_len, &cos, &sin)?;
-            let scores = q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?;
-            let probs = softmax_dim(&scores, 3)?;
-            let attn = probs.matmul(&v)?
+            let attn = q
+                .flash_attention(&k, &v, scale, false)?
                 .transpose(1, 2)?
                 .contiguous()?
                 .reshape((1, seq, self.config.hidden_size))?;

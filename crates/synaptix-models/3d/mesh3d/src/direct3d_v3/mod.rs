@@ -227,7 +227,7 @@ impl Direct3dV3Model {
             let p = stage.cfg.denoiser.patch_size;
             let p3 = p * p * p;
             let hd = stage.cfg.denoiser.hidden_size / stage.cfg.denoiser.num_heads;
-            let coords = voxelize_mesh_patches(&cur_mesh, res, p, 48_000);
+            let coords = voxelize_mesh_patches(&cur_mesh, res, p, 180_000);
             if coords.is_empty() {
                 return Err(Mesh3dError::Model("Direct3D-V3: no occupied patches".into()));
             }

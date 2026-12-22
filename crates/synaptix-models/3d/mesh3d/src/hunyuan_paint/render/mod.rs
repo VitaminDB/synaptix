@@ -59,16 +59,21 @@ pub fn normalize_mesh_for_paint(mesh: &Mesh3dData) -> NormalizedPaintMesh {
     }
     let span_x = rmax[0] - rmin[0];
     let span_y = rmax[1] - rmin[1];
-    let swap_xy = span_y > span_x;
+    let span_z = rmax[2] - rmin[2];
+    let mode = if span_z > span_x.max(span_y) {
+        2u8
+    } else if span_y > span_x {
+        1u8
+    } else {
+        0u8
+    };
     let mut pts: Vec<[f32; 3]> = mesh
         .positions
         .iter()
-        .map(|p| {
-            if swap_xy {
-                [p[1], -p[0], p[2]]
-            } else {
-                [p[0], p[1], p[2]]
-            }
+        .map(|p| match mode {
+            2 => [p[2], p[0], p[1]],
+            1 => [p[1], -p[0], p[2]],
+            _ => [p[0], p[1], p[2]],
         })
         .collect();
 
