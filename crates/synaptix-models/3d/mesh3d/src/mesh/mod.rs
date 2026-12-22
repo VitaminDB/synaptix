@@ -218,6 +218,56 @@ impl Mesh3dData {
         }
     }
 
+    pub fn taubin_smooth(&mut self, iterations: usize, lambda: f32, mu: f32) {
+        let n = self.positions.len();
+        if n == 0 || iterations == 0 {
+            return;
+        }
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for tri in self.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0], tri[1], tri[2]);
+            for &(u, v) in &[(a, b), (b, c), (c, a)] {
+                let (ui, vi) = (u as usize, v as usize);
+                if ui < n && vi < n {
+                    if !adj[ui].contains(&v) {
+                        adj[ui].push(v);
+                    }
+                    if !adj[vi].contains(&u) {
+                        adj[vi].push(u);
+                    }
+                }
+            }
+        }
+        let mut tmp = vec![[0.0f32; 3]; n];
+        let step = |src: &[[f32; 3]], dst: &mut [[f32; 3]], adj: &[Vec<u32>], w: f32| {
+            for i in 0..src.len() {
+                let nb = &adj[i];
+                if nb.is_empty() {
+                    dst[i] = src[i];
+                    continue;
+                }
+                let mut avg = [0.0f32; 3];
+                for &j in nb {
+                    let p = src[j as usize];
+                    avg[0] += p[0];
+                    avg[1] += p[1];
+                    avg[2] += p[2];
+                }
+                let inv = 1.0 / nb.len() as f32;
+                let p = src[i];
+                dst[i] = [
+                    p[0] + w * (avg[0] * inv - p[0]),
+                    p[1] + w * (avg[1] * inv - p[1]),
+                    p[2] + w * (avg[2] * inv - p[2]),
+                ];
+            }
+        };
+        for _ in 0..iterations {
+            step(&self.positions, &mut tmp, &adj, lambda);
+            step(&tmp, &mut self.positions, &adj, mu);
+        }
+    }
+
     pub fn decimate_vertex_cluster(&self, target_tris: usize) -> Self {
         let cur_tris = self.indices.len() / 3;
         if cur_tris <= target_tris || self.positions.is_empty() {
@@ -337,7 +387,78 @@ impl Mesh3dData {
     }
 }
 
-pub fn extract_isosurface_surface_nets(
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+pub fn upsample_field_tricubic(
+    field: &[f32],
+    dims: [usize; 3],
+    factor: usize,
+) -> (Vec<f32>, [usize; 3]) {
+    let [nx, ny, nz] = dims;
+    let f = factor.max(1);
+    if f == 1 || nx < 2 || ny < 2 || nz < 2 || field.len() < nx * ny * nz {
+        return (field.to_vec(), dims);
+    }
+    let ox = (nx - 1) * f + 1;
+    let oy = (ny - 1) * f + 1;
+    let oz = (nz - 1) * f + 1;
+    let sample = |x: isize, y: isize, z: isize| -> f32 {
+        let cx = x.clamp(0, (nx - 1) as isize) as usize;
+        let cy = y.clamp(0, (ny - 1) as isize) as usize;
+        let cz = z.clamp(0, (nz - 1) as isize) as usize;
+        field[(cz * ny + cy) * nx + cx]
+    };
+    let mut out = vec![0.0f32; ox * oy * oz];
+    let inv_f = 1.0 / f as f32;
+    for kz in 0..oz {
+        let gz = kz as f32 * inv_f;
+        let iz = gz.floor() as isize;
+        let tz = gz - iz as f32;
+        for ky in 0..oy {
+            let gy = ky as f32 * inv_f;
+            let iy = gy.floor() as isize;
+            let ty = gy - iy as f32;
+            let row_off = (kz * oy + ky) * ox;
+            for kx in 0..ox {
+                let gx = kx as f32 * inv_f;
+                let ix = gx.floor() as isize;
+                let tx = gx - ix as f32;
+                let c0 = sample(ix, iy, iz);
+                if c0.abs() > 4.0
+                    && sample(ix + 1, iy, iz).signum() == c0.signum()
+                    && sample(ix, iy + 1, iz).signum() == c0.signum()
+                    && sample(ix, iy, iz + 1).signum() == c0.signum()
+                {
+                    out[row_off + kx] = c0;
+                    continue;
+                }
+                let mut z_vals = [0.0f32; 4];
+                for dz in 0..4isize {
+                    let mut y_vals = [0.0f32; 4];
+                    for dy in 0..4isize {
+                        let v0 = sample(ix - 1, iy + dy - 1, iz + dz - 1);
+                        let v1 = sample(ix, iy + dy - 1, iz + dz - 1);
+                        let v2 = sample(ix + 1, iy + dy - 1, iz + dz - 1);
+                        let v3 = sample(ix + 2, iy + dy - 1, iz + dz - 1);
+                        y_vals[dy as usize] = catmull_rom(v0, v1, v2, v3, tx);
+                    }
+                    z_vals[dz as usize] = catmull_rom(y_vals[0], y_vals[1], y_vals[2], y_vals[3], ty);
+                }
+                out[row_off + kx] = catmull_rom(z_vals[0], z_vals[1], z_vals[2], z_vals[3], tz);
+            }
+        }
+    }
+    (out, [ox, oy, oz])
+}
+
+pub fn extract_isosurface_surface_nets_welded(
     sdf: &[f32],
     dims: [usize; 3],
     iso: f32,
@@ -467,6 +588,17 @@ pub fn extract_isosurface_surface_nets(
         indices,
     };
     mesh.recompute_normals();
+    mesh
+}
+
+pub fn extract_isosurface_surface_nets(
+    sdf: &[f32],
+    dims: [usize; 3],
+    iso: f32,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+) -> Mesh3dData {
+    let mut mesh = extract_isosurface_surface_nets_welded(sdf, dims, iso, bounds_min, bounds_max);
     mesh.unwrap_triplanar_atlas();
     mesh
 }

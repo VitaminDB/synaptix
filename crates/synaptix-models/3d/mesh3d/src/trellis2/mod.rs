@@ -2,7 +2,9 @@ pub mod ss_dec;
 
 use crate::dinov3::DinoV3Encoder;
 use crate::error::{Mesh3dError, Result};
-use crate::mesh::{extract_isosurface_surface_nets, Mesh3dData};
+use crate::mesh::{
+    extract_isosurface_surface_nets_welded, upsample_field_tricubic, Mesh3dData,
+};
 use crate::ops::{linear_proj as lin, randn_seeded};
 use crate::pbr::{synthesize_pbr_maps_gpu, MaterialProfile, PbrMapSet};
 use ss_dec::SparseStructureDecoder;
@@ -610,13 +612,17 @@ impl Trellis2Model {
         drop(sp_rope);
 
         let _ = (shape_slat.dims(), tex_slat.dims());
-        let mut mesh = extract_isosurface_surface_nets(
-            &occ_field,
-            [occ_res, occ_res, occ_res],
+        let up_factor = if params.resolution >= 1024 { 3 } else { 2 };
+        let (hi_field, hi_dims) = upsample_field_tricubic(&occ_field, [occ_res, occ_res, occ_res], up_factor);
+        let mut mesh = extract_isosurface_surface_nets_welded(
+            &hi_field,
+            hi_dims,
             0.0,
             [-1.0, -1.0, -1.0],
             [1.0, 1.0, 1.0],
         );
+        mesh.taubin_smooth(4, 0.42, -0.44);
+        mesh.recompute_normals();
         let ts = params.texture_size.clamp(256, 4096);
         let albedo = project_reference_to_mesh_uv(&mut mesh, image, ts);
         let pbr = synthesize_pbr_maps_gpu(&albedo, MaterialProfile::Gunmetal, self.device)?;
