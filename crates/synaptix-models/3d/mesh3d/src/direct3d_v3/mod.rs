@@ -194,22 +194,7 @@ pub struct Direct3dV3Model {
     dtype: DType,
 }
 
-fn load_req(st: &SafeTensors<'_>, name: &str, dev: Device, dt: DType) -> Result<Tensor> {
-    let v = st
-        .tensor(name)
-        .map_err(|_| Mesh3dError::Safetensors(format!("missing direct3d tensor {name}")))?;
-    let src = match v.dtype() {
-        safetensors::Dtype::F32 => DType::F32,
-        safetensors::Dtype::F16 => DType::F16,
-        safetensors::Dtype::BF16 => DType::BF16,
-        other => return Err(Mesh3dError::Safetensors(format!("unsupported dtype {other:?}"))),
-    };
-    Ok(Tensor::from_raw_bytes(v.data().to_vec(), v.shape(), src, Device::Cpu)?
-        .to_device(dev)?
-        .to_dtype(dt)?)
-}
-
-use crate::ops::{linear_proj as linear, randn_seeded};
+use crate::ops::{linear_proj as linear, load_st_req as load_req, randn_seeded};
 
 fn timestep_embed(t: f32, dim: usize, dev: Device, dt: DType) -> Result<Tensor> {
     let half = dim / 2;

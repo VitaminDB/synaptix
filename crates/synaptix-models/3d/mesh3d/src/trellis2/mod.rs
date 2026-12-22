@@ -1,7 +1,11 @@
+pub mod ss_dec;
+
 use crate::dinov3::DinoV3Encoder;
 use crate::error::{Mesh3dError, Result};
 use crate::mesh::{extract_isosurface_surface_nets, Mesh3dData};
+use crate::ops::{linear_proj as lin, randn_seeded};
 use crate::pbr::{synthesize_pbr_maps_gpu, MaterialProfile, PbrMapSet};
+use ss_dec::SparseStructureDecoder;
 use image::{ImageBuffer, Rgb, RgbImage};
 use safetensors::SafeTensors;
 use serde::Deserialize;
@@ -152,7 +156,54 @@ fn load_req(st: &SafeTensors<'_>, name: &str, dev: Device, dt: DType) -> Result<
         .ok_or_else(|| Mesh3dError::Safetensors(format!("missing trellis2 tensor {name}")))
 }
 
-use crate::ops::{linear_proj as lin, randn_seeded};
+fn build_3d_rope(
+    coords: &[[f32; 3]],
+    head_dim: usize,
+    dev: Device,
+    dt: DType,
+) -> Result<(Tensor, Tensor)> {
+    let seq = coords.len();
+    let half = head_dim / 2;
+    let axis_pairs = half / 3;
+    let mut cos_v = Vec::with_capacity(seq * half);
+    let mut sin_v = Vec::with_capacity(seq * half);
+    let freqs: Vec<f32> = (0..axis_pairs)
+        .map(|i| 1.0 / (10000.0f32).powf((i as f32) / (axis_pairs.max(1) as f32)))
+        .collect();
+    for &[cx, cy, cz] in coords {
+        let mut p = 0usize;
+        for &val in &[cx, cy, cz] {
+            for &f in &freqs {
+                let a = val * f;
+                cos_v.push(a.cos());
+                sin_v.push(a.sin());
+                p += 1;
+            }
+        }
+        while p < half {
+            cos_v.push(1.0);
+            sin_v.push(0.0);
+            p += 1;
+        }
+    }
+    let cos = Tensor::from_vec(cos_v, (1, 1, seq, half), dev)?.to_dtype(dt)?;
+    let sin = Tensor::from_vec(sin_v, (1, 1, seq, half), dev)?.to_dtype(dt)?;
+    Ok((cos, sin))
+}
+
+fn apply_rope_pairs(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let dims = x.dims();
+    let (b, h, s, hd) = (dims[0], dims[1], dims[2], dims[3]);
+    let half = hd / 2;
+    let xr = x.reshape(&[b, h, s, half, 2])?;
+    let x0 = xr.narrow(4, 0, 1)?.contiguous()?.reshape(&[b, h, s, half])?;
+    let x1 = xr.narrow(4, 1, 1)?.contiguous()?.reshape(&[b, h, s, half])?;
+    let y0 = x0.broadcast_mul(cos)?.sub(&x1.broadcast_mul(sin)?)?;
+    let y1 = x0.broadcast_mul(sin)?.add(&x1.broadcast_mul(cos)?)?;
+    let y0 = y0.reshape(&[b, h, s, half, 1])?;
+    let y1 = y1.reshape(&[b, h, s, half, 1])?;
+    Ok(Tensor::cat(&[&y0, &y1], 4)?.contiguous()?.reshape(&[b, h, s, hd])?)
+}
 
 fn unit_layer_norm(x: &Tensor) -> Result<Tensor> {
     Ok(layer_norm(x, None, None, 1e-6)?)
@@ -237,7 +288,13 @@ impl SlatFlowNet {
         })
     }
 
-    fn forward(&self, x_in: &Tensor, t: f32, cond: &Tensor) -> Result<Tensor> {
+    fn forward(
+        &self,
+        x_in: &Tensor,
+        t: f32,
+        cond: &Tensor,
+        rope: Option<&(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
         let dev = x_in.device();
         let dt = x_in.dtype();
         let c = self.args.model_channels;
@@ -272,6 +329,11 @@ impl SlatFlowNet {
             let v = qkv.narrow(2, c * 2, c)?.contiguous()?.reshape((1, seq, heads, hd))?.transpose(1, 2)?.contiguous()?;
             let q = rms_norm(&q, &blk.self_q_rms.reshape((1, 1, heads, hd))?, 1e-6)?.transpose(1, 2)?.contiguous()?;
             let k = rms_norm(&k, &blk.self_k_rms.reshape((1, 1, heads, hd))?, 1e-6)?.transpose(1, 2)?.contiguous()?;
+            let (q, k) = if let Some((rc, rs)) = rope {
+                (apply_rope_pairs(&q, rc, rs)?, apply_rope_pairs(&k, rc, rs)?)
+            } else {
+                (q, k)
+            };
             let sa = softmax_dim(&q.matmul(&k.transpose(2, 3)?)?.mul_scalar(scale)?, 3)?
                 .matmul(&v)?
                 .transpose(1, 2)?
@@ -313,6 +375,7 @@ fn flow_euler_sample_cond(
     extra_cond_ch: Option<&Tensor>,
     cond: &Tensor,
     uncond: &Tensor,
+    rope: Option<&(Tensor, Tensor)>,
     steps: usize,
     cfg: f32,
     cfg_interval: (f32, f32),
@@ -330,9 +393,9 @@ fn flow_euler_sample_cond(
         } else {
             x.clone()
         };
-        let vc = net.forward(&inp, t_cur, cond)?;
+        let vc = net.forward(&inp, t_cur, cond, rope)?;
         let v = if t_cur >= cfg_interval.0 && t_cur <= cfg_interval.1 && cfg > 1.01 {
-            let vu = net.forward(&inp, t_cur, uncond)?;
+            let vu = net.forward(&inp, t_cur, uncond, rope)?;
             vu.add(&vc.sub(&vu)?.mul_scalar(cfg)?)?
         } else {
             vc
@@ -347,12 +410,13 @@ fn flow_euler_sample(
     init_noise: Tensor,
     cond: &Tensor,
     uncond: &Tensor,
+    rope: Option<&(Tensor, Tensor)>,
     steps: usize,
     cfg: f32,
     cfg_interval: (f32, f32),
     rescale_t: f32,
 ) -> Result<Tensor> {
-    flow_euler_sample_cond(net, init_noise, None, cond, uncond, steps, cfg, cfg_interval, rescale_t)
+    flow_euler_sample_cond(net, init_noise, None, cond, uncond, rope, steps, cfg, cfg_interval, rescale_t)
 }
 
 pub struct Trellis2Model {
@@ -387,25 +451,41 @@ impl Trellis2Model {
         )?;
         let ss_res = ss_flow.args.resolution;
         let ss_tokens = ss_res * ss_res * ss_res;
+        let mut ss_coords = Vec::with_capacity(ss_tokens);
+        for z in 0..ss_res {
+            for y in 0..ss_res {
+                for x in 0..ss_res {
+                    ss_coords.push([x as f32, y as f32, z as f32]);
+                }
+            }
+        }
+        let ss_hd = ss_flow.args.model_channels / ss_flow.args.num_heads;
+        let ss_rope = build_3d_rope(&ss_coords, ss_hd, self.device, self.dtype)?;
         let z_ss = randn_seeded(&[1, ss_tokens, ss_flow.args.in_channels], params.seed, self.device, self.dtype)?;
         let lat_ss = flow_euler_sample(
             &ss_flow,
             z_ss,
             &cond,
             &uncond,
+            Some(&ss_rope),
             params.steps,
             params.guidance_strength,
             params.guidance_interval,
             params.rescale_t,
         )?;
         drop(ss_flow);
+        drop(ss_rope);
 
-        let ss_cpu = lat_ss.to_dtype(DType::F32)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-        let mut occ_field = Vec::with_capacity(ss_tokens);
-        for v in ss_cpu.chunks_exact(8) {
-            let mean = (v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7]) * 0.125;
-            occ_field.push(-mean);
-        }
+        let ss_dec = SparseStructureDecoder::load(&self.bundle, self.device, self.dtype)?;
+        let occ_t = ss_dec.decode(&lat_ss, ss_res)?;
+        drop(ss_dec);
+        let occ_res = occ_t.dims()[2];
+        let occ_vals = occ_t
+            .to_dtype(DType::F32)?
+            .to_device(Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let occ_field: Vec<f32> = occ_vals.iter().map(|&v| -v).collect();
 
         let (shape_comp, shape_json, tex_comp, tex_json) = if params.resolution >= 1024 {
             (
@@ -423,22 +503,36 @@ impl Trellis2Model {
             )
         };
 
-        let active_vox = occ_field
-            .iter()
-            .enumerate()
-            .filter(|(_, &v)| v < 0.0)
-            .map(|(i, _)| i)
-            .take(4096)
-            .collect::<Vec<_>>();
-        let n_sparse = active_vox.len().max(256);
+        let mut active_coords: Vec<[f32; 3]> = Vec::new();
+        for z in 0..occ_res {
+            for y in 0..occ_res {
+                for x in 0..occ_res {
+                    let idx = (z * occ_res + y) * occ_res + x;
+                    if occ_vals[idx] > 0.0 {
+                        active_coords.push([x as f32, y as f32, z as f32]);
+                    }
+                }
+            }
+        }
+        if active_coords.len() > 4096 {
+            let stride = (active_coords.len() / 4096).max(1);
+            active_coords = active_coords.into_iter().step_by(stride).take(4096).collect();
+        }
+        if active_coords.is_empty() {
+            active_coords.push([0.0, 0.0, 0.0]);
+        }
+        let n_sparse = active_coords.len();
 
         let shape_flow = SlatFlowNet::load(&self.bundle, shape_comp, shape_json, self.device, self.dtype)?;
+        let sp_hd = shape_flow.args.model_channels / shape_flow.args.num_heads;
+        let sp_rope = build_3d_rope(&active_coords, sp_hd, self.device, self.dtype)?;
         let z_shape = randn_seeded(&[1, n_sparse, shape_flow.args.in_channels], params.seed + 1, self.device, self.dtype)?;
         let shape_slat = flow_euler_sample(
             &shape_flow,
             z_shape,
             &cond,
             &uncond,
+            Some(&sp_rope),
             params.steps,
             params.guidance_strength,
             params.guidance_interval,
@@ -460,17 +554,19 @@ impl Trellis2Model {
             extra,
             &cond,
             &uncond,
+            Some(&sp_rope),
             params.steps,
             params.guidance_strength,
             params.guidance_interval,
             3.0,
         )?;
         drop(tex_flow);
+        drop(sp_rope);
 
         let _ = shape_slat.dims();
         let mesh = extract_isosurface_surface_nets(
             &occ_field,
-            [ss_res, ss_res, ss_res],
+            [occ_res, occ_res, occ_res],
             0.0,
             [-1.0, -1.0, -1.0],
             [1.0, 1.0, 1.0],

@@ -1,7 +1,23 @@
-use crate::error::Result;
+use crate::error::{Mesh3dError, Result};
+use safetensors::SafeTensors;
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
+
+pub fn load_st_req(st: &SafeTensors<'_>, name: &str, dev: Device, dt: DType) -> Result<Tensor> {
+    let v = st
+        .tensor(name)
+        .map_err(|_| Mesh3dError::Safetensors(format!("missing tensor {name}")))?;
+    let src = match v.dtype() {
+        safetensors::Dtype::F32 => DType::F32,
+        safetensors::Dtype::F16 => DType::F16,
+        safetensors::Dtype::BF16 => DType::BF16,
+        other => return Err(Mesh3dError::Safetensors(format!("unsupported dtype {other:?}"))),
+    };
+    Ok(Tensor::from_raw_bytes(v.data().to_vec(), v.shape(), src, Device::Cpu)?
+        .to_device(dev)?
+        .to_dtype(dt)?)
+}
 
 pub fn linear_proj(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
     let y = x.matmul(&w.t()?)?;
