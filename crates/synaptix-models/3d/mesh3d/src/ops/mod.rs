@@ -19,6 +19,18 @@ pub fn load_st_req(st: &SafeTensors<'_>, name: &str, dev: Device, dt: DType) -> 
         .to_dtype(dt)?)
 }
 
+pub fn load_st_opt(
+    st: &SafeTensors<'_>,
+    name: &str,
+    dev: Device,
+    dt: DType,
+) -> Result<Option<Tensor>> {
+    if st.tensor(name).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(load_st_req(st, name, dev, dt)?))
+}
+
 pub fn linear_proj(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
     let y = x.matmul(&w.t()?)?;
     if let Some(bias) = b {

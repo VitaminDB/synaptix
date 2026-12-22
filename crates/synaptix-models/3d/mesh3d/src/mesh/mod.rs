@@ -410,6 +410,89 @@ impl Mesh3dData {
         }
         Ok(())
     }
+
+    pub fn load_obj(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut raw_pos = Vec::<[f32; 3]>::new();
+        let mut raw_uv = Vec::<[f32; 2]>::new();
+        let mut raw_n = Vec::<[f32; 3]>::new();
+        let mut positions = Vec::<[f32; 3]>::new();
+        let mut uvs = Vec::<[f32; 2]>::new();
+        let mut normals = Vec::<[f32; 3]>::new();
+        let mut indices = Vec::<u32>::new();
+        let mut dedup: HashMap<(usize, usize, usize), u32> = HashMap::new();
+
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("v ") {
+                let mut it = rest.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+                if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
+                    raw_pos.push([x, y, z]);
+                }
+            } else if let Some(rest) = t.strip_prefix("vt ") {
+                let mut it = rest.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+                if let (Some(u), Some(v)) = (it.next(), it.next()) {
+                    raw_uv.push([u, 1.0 - v]);
+                }
+            } else if let Some(rest) = t.strip_prefix("vn ") {
+                let mut it = rest.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+                if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
+                    raw_n.push([x, y, z]);
+                }
+            } else if let Some(rest) = t.strip_prefix("f ") {
+                let mut fv = Vec::new();
+                for tok in rest.split_whitespace() {
+                    let mut sp = tok.split('/');
+                    let Some(vi) = sp.next().and_then(|s| s.parse::<usize>().ok()) else {
+                        continue;
+                    };
+                    let ti = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                    let ni = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                    let key = (vi, ti, ni);
+                    let id = if let Some(&idx) = dedup.get(&key) {
+                        idx
+                    } else {
+                        let Some(&p) = raw_pos.get(vi.saturating_sub(1)) else {
+                            continue;
+                        };
+                        let uv = if ti > 0 {
+                            raw_uv.get(ti - 1).copied().unwrap_or([0.0, 0.0])
+                        } else {
+                            [0.0, 0.0]
+                        };
+                        let n = if ni > 0 {
+                            raw_n.get(ni - 1).copied().unwrap_or([0.0, 1.0, 0.0])
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        let idx = positions.len() as u32;
+                        positions.push(p);
+                        uvs.push(uv);
+                        normals.push(n);
+                        dedup.insert(key, idx);
+                        idx
+                    };
+                    fv.push(id);
+                }
+                for k in 1..fv.len().saturating_sub(1) {
+                    indices.extend_from_slice(&[fv[0], fv[k], fv[k + 1]]);
+                }
+            }
+        }
+
+        let mut mesh = Mesh3dData {
+            positions,
+            normals,
+            tangents: Vec::new(),
+            uvs: if raw_uv.is_empty() { Vec::new() } else { uvs },
+            indices,
+        };
+        if raw_n.is_empty() {
+            mesh.recompute_normals();
+        }
+        mesh.recompute_tangents();
+        Ok(mesh)
+    }
 }
 
 fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {

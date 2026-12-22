@@ -165,6 +165,23 @@ pub fn pack_hunyuan_paint(
         }
     }
 
+    let dino_candidates = [
+        raw_dir.join("dinov2-giant"),
+        raw_dir.parent().map(|p| p.join("dinov2-giant")).unwrap_or_default(),
+    ];
+    for dino_dir in dino_candidates {
+        if dino_dir.exists() {
+            let cfg = dino_dir.join("config.json");
+            if cfg.exists() {
+                b = b.add_file_path("dinov2/config.json", &cfg, FileTag::Inference)?;
+            }
+            if let Ok(shards) = collect_safetensors(&dino_dir) {
+                b = b.add_safetensors_component("dinov2", shards, None);
+                break;
+            }
+        }
+    }
+
     b.write(out_syn)?;
     Ok(())
 }
