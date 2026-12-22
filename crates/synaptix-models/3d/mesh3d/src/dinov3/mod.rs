@@ -143,12 +143,12 @@ fn build_2d_rope(gh: usize, gw: usize, head_dim: usize, theta: f32, dev: Device,
             let mut row_c = Vec::with_capacity(head_dim);
             let mut row_s = Vec::with_capacity(head_dim);
             for &f in &freqs {
-                let ay = ny * f;
+                let ay = std::f32::consts::TAU * ny * f;
                 row_c.push(ay.cos());
                 row_s.push(ay.sin());
             }
             for &f in &freqs {
-                let ax = nx * f;
+                let ax = std::f32::consts::TAU * nx * f;
                 row_c.push(ax.cos());
                 row_s.push(ax.sin());
             }
@@ -418,7 +418,7 @@ impl DinoV3Encoder {
 
         let mut tapped: HashMap<usize, Tensor> = HashMap::new();
         for (li, blk) in self.blocks.iter().enumerate() {
-            let h = layer_norm(&x, Some(&blk.norm1_w), Some(&blk.norm1_b), 1e-6)?;
+            let h = layer_norm(&x, Some(&blk.norm1_w), Some(&blk.norm1_b), 1e-5)?;
             let seq = h.dims()[1];
             let q = linear(&h, &blk.q_w, blk.q_b.as_ref())?
                 .reshape((1, seq, heads, head_dim))?
@@ -446,7 +446,7 @@ impl DinoV3Encoder {
             }
             x = x.add(&attn_out)?;
 
-            let h2 = layer_norm(&x, Some(&blk.norm2_w), Some(&blk.norm2_b), 1e-6)?;
+            let h2 = layer_norm(&x, Some(&blk.norm2_w), Some(&blk.norm2_b), 1e-5)?;
             let mlp_hid = if let Some(gw_t) = &blk.mlp_gate_w {
                 let g = silu(&linear(&h2, gw_t, blk.mlp_gate_b.as_ref())?)?;
                 let u = linear(&h2, &blk.mlp_up_w, blk.mlp_up_b.as_ref())?;
@@ -461,15 +461,14 @@ impl DinoV3Encoder {
             x = x.add(&mlp_out)?;
 
             if tap_layers.contains(&li) {
-                let normed = layer_norm(&x, Some(&self.final_norm_w), Some(&self.final_norm_b), 1e-6)?;
+                let normed = layer_norm(&x, Some(&self.final_norm_w), Some(&self.final_norm_b), 1e-5)?;
                 let patches_only = normed.narrow(1, prefix_len, gh * gw)?.contiguous()?;
                 tapped.insert(li, patches_only);
             }
         }
 
         if tap_layers.is_empty() {
-            let normed = layer_norm(&x, Some(&self.final_norm_w), Some(&self.final_norm_b), 1e-6)?;
-            return Ok(normed.narrow(1, prefix_len, gh * gw)?.contiguous()?);
+            return Ok(layer_norm(&x, None, None, 1e-5)?);
         }
 
         let mut outs = Vec::with_capacity(tap_layers.len());

@@ -4,7 +4,7 @@ use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
-use synaptix_ops::{activation::silu, conv::conv3d, norm::group_norm};
+use synaptix_ops::{activation::silu, conv::conv3d, norm::layer_norm};
 
 struct ResBlock3d {
     norm1_w: Tensor,
@@ -59,12 +59,19 @@ fn load_up(st: &SafeTensors<'_>, prefix: &str, dev: Device, dt: DType) -> Result
     })
 }
 
+fn channel_layer_norm_3d(x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let dt = x.dtype();
+    let x_c = x.permute(&[0, 2, 3, 4, 1])?.contiguous()?.to_dtype(DType::F32)?;
+    let wf = w.to_dtype(DType::F32)?;
+    let bf = b.to_dtype(DType::F32)?;
+    let y = layer_norm(&x_c, Some(&wf), Some(&bf), 1e-5)?;
+    Ok(y.to_dtype(dt)?.permute(&[0, 4, 1, 2, 3])?.contiguous()?)
+}
+
 fn run_res(x: &Tensor, b: &ResBlock3d) -> Result<Tensor> {
-    let ch = x.dims()[1];
-    let groups = 32usize.min(ch);
-    let h = silu(&group_norm(x, Some(&b.norm1_w), Some(&b.norm1_b), groups, 1e-6)?)?;
+    let h = silu(&channel_layer_norm_3d(x, &b.norm1_w, &b.norm1_b)?)?;
     let h = conv3d(&h, &b.conv1_w, Some(&b.conv1_b), (1, 1, 1), (1, 1, 1), (1, 1, 1))?;
-    let h = silu(&group_norm(&h, Some(&b.norm2_w), Some(&b.norm2_b), groups, 1e-6)?)?;
+    let h = silu(&channel_layer_norm_3d(&h, &b.norm2_w, &b.norm2_b)?)?;
     let h = conv3d(&h, &b.conv2_w, Some(&b.conv2_b), (1, 1, 1), (1, 1, 1), (1, 1, 1))?;
     Ok(x.add(&h)?)
 }
@@ -129,7 +136,7 @@ impl SparseStructureDecoder {
         h = run_up(&h, &self.up1)?;
         h = run_res(&h, &self.b2[0])?;
         h = run_res(&h, &self.b2[1])?;
-        let h = silu(&group_norm(&h, Some(&self.out_norm_w), Some(&self.out_norm_b), 32, 1e-6)?)?;
+        let h = silu(&channel_layer_norm_3d(&h, &self.out_norm_w, &self.out_norm_b)?)?;
         Ok(conv3d(&h, &self.out_w, Some(&self.out_b), (1, 1, 1), (1, 1, 1), (1, 1, 1))?)
     }
 }

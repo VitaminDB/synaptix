@@ -201,11 +201,11 @@ fn timestep_embed(t: f32, dim: usize, dev: Device, dt: DType) -> Result<Tensor> 
     let mut v = Vec::with_capacity(dim);
     for i in 0..half {
         let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
-        v.push((t * freq).cos());
+        v.push((t * freq).sin());
     }
     for i in 0..half {
         let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
-        v.push((t * freq).sin());
+        v.push((t * freq).cos());
     }
     Ok(Tensor::from_vec(v, (1, dim), dev)?.to_dtype(dt)?)
 }
@@ -317,7 +317,7 @@ impl StageTransformer {
         let scale = (hd as f32).sqrt().recip();
 
         let te = timestep_embed(t_val * self.cfg.denoiser.time_factor, h_dim, dev, dt)?;
-        let te = silu(&linear(&te, &self.t_fc1_w, Some(&self.t_fc1_b))?)?;
+        let te = gelu_exact(&linear(&te, &self.t_fc1_w, Some(&self.t_fc1_b))?)?;
         let te = linear(&te, &self.t_fc2_w, Some(&self.t_fc2_b))?;
         let te_act = silu(&te)?;
 
@@ -432,13 +432,7 @@ impl Direct3dV3Model {
     pub fn generate_mesh(&self, image: &RgbImage, params: &Direct3dV3Params) -> Result<Mesh3dData> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
         let dino = DinoV3Encoder::load_from_bundle(&self.bundle, self.device, self.dtype)?;
-        let n_layers = dino.config.num_hidden_layers;
-        let taps = [
-            n_layers / 4 - 1,
-            n_layers / 2 - 1,
-            (3 * n_layers) / 4 - 1,
-            n_layers - 1,
-        ];
+        let taps = [3usize, 7, 15, 31];
         let cond = dino.encode_image_layers(image, 512, &taps)?;
         let uncond = Tensor::zeros(cond.dims(), self.dtype, self.device)?;
         drop(dino);
@@ -458,17 +452,26 @@ impl Direct3dV3Model {
         let mut z = randn_seeded(&[1, active_tokens, token_dim], params.seed, self.device, self.dtype)?;
         let steps = params.steps.max(1);
         for s in 0..steps {
-            let t0 = 1.0 - (s as f32) / (steps as f32);
-            let t1 = 1.0 - ((s + 1) as f32) / (steps as f32);
-            let dt_step = t1 - t0;
-            let v_cond = stage.forward(&z, t0, &cond)?;
-            let v = if t0 >= params.cfg_interval.0 && t0 <= params.cfg_interval.1 && params.guidance_scale > 1.01 {
-                let v_uncond = stage.forward(&z, t0, &uncond)?;
-                v_uncond.add(&v_cond.sub(&v_uncond)?.mul_scalar(params.guidance_scale)?)?
+            let t0 = (s as f32) / (steps as f32);
+            let t1 = ((s + 1) as f32) / (steps as f32);
+            let x_cond = stage.forward(&z, t0, &cond)?;
+            let x0 = if t0 < params.cfg_interval.1
+                && (params.cfg_interval.0 == 0.0 || t0 > params.cfg_interval.0)
+                && params.guidance_scale > 1.01
+            {
+                let x_uncond = stage.forward(&z, t0, &uncond)?;
+                x_uncond.add(&x_cond.sub(&x_uncond)?.mul_scalar(params.guidance_scale)?)?
             } else {
-                v_cond
+                x_cond
             };
-            z = z.add(&v.mul_scalar(dt_step)?)?;
+            let x0 = x0.clamp(-1.0, 1.0)?;
+            let eps = randn_seeded(
+                &[1, active_tokens, token_dim],
+                params.seed.wrapping_add((s as u64 + 1) * 131),
+                self.device,
+                self.dtype,
+            )?;
+            z = x0.mul_scalar(t1)?.add(&eps.mul_scalar(1.0 - t1)?)?;
         }
 
         let sdf_raw = z.to_dtype(DType::F32)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;

@@ -6,7 +6,7 @@ use crate::mesh::{extract_isosurface_surface_nets, Mesh3dData};
 use crate::ops::{linear_proj as lin, randn_seeded};
 use crate::pbr::{synthesize_pbr_maps_gpu, MaterialProfile, PbrMapSet};
 use ss_dec::SparseStructureDecoder;
-use image::{ImageBuffer, Rgb, RgbImage};
+use image::{ImageBuffer, RgbImage};
 use safetensors::SafeTensors;
 use serde::Deserialize;
 use std::path::Path;
@@ -369,6 +369,20 @@ impl SlatFlowNet {
 
 
 
+fn tensor_std_scalar(t: &Tensor) -> Result<f32> {
+    let v = t.to_dtype(DType::F32)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+    if v.is_empty() {
+        return Ok(1.0);
+    }
+    let n = v.len() as f64;
+    let mean = v.iter().map(|&x| x as f64).sum::<f64>() / n;
+    let var = v.iter().map(|&x| {
+        let d = x as f64 - mean;
+        d * d
+    }).sum::<f64>() / (n - 1.0).max(1.0);
+    Ok((var.sqrt() as f32).max(1e-6))
+}
+
 fn flow_euler_sample_cond(
     net: &SlatFlowNet,
     init_noise: Tensor,
@@ -378,11 +392,13 @@ fn flow_euler_sample_cond(
     rope: Option<&(Tensor, Tensor)>,
     steps: usize,
     cfg: f32,
+    cfg_rescale: f32,
     cfg_interval: (f32, f32),
     rescale_t: f32,
 ) -> Result<Tensor> {
     let mut x = init_noise;
     let steps = steps.max(1);
+    let sigma_min = 1e-5f32;
     let warp = |u: f32| -> f32 { (rescale_t * u) / (1.0 + (rescale_t - 1.0) * u) };
     for s in 0..steps {
         let t_cur = warp(1.0 - (s as f32) / (steps as f32));
@@ -396,7 +412,21 @@ fn flow_euler_sample_cond(
         let vc = net.forward(&inp, t_cur, cond, rope)?;
         let v = if t_cur >= cfg_interval.0 && t_cur <= cfg_interval.1 && cfg > 1.01 {
             let vu = net.forward(&inp, t_cur, uncond, rope)?;
-            vu.add(&vc.sub(&vu)?.mul_scalar(cfg)?)?
+            let v_cfg = vu.add(&vc.sub(&vu)?.mul_scalar(cfg)?)?;
+            if cfg_rescale > 1e-4 {
+                let s_t = sigma_min + (1.0 - sigma_min) * t_cur;
+                let x_s = x.mul_scalar(1.0 - sigma_min)?;
+                let x0_pos = x_s.sub(&vc.mul_scalar(s_t)?)?;
+                let x0_cfg = x_s.sub(&v_cfg.mul_scalar(s_t)?)?;
+                let ratio = tensor_std_scalar(&x0_pos)? / tensor_std_scalar(&x0_cfg)?;
+                let x0_rescaled = x0_cfg.mul_scalar(ratio)?;
+                let x0 = x0_rescaled
+                    .mul_scalar(cfg_rescale)?
+                    .add(&x0_cfg.mul_scalar(1.0 - cfg_rescale)?)?;
+                x_s.sub(&x0)?.mul_scalar(1.0 / s_t.max(1e-6))?
+            } else {
+                v_cfg
+            }
         } else {
             vc
         };
@@ -413,10 +443,23 @@ fn flow_euler_sample(
     rope: Option<&(Tensor, Tensor)>,
     steps: usize,
     cfg: f32,
+    cfg_rescale: f32,
     cfg_interval: (f32, f32),
     rescale_t: f32,
 ) -> Result<Tensor> {
-    flow_euler_sample_cond(net, init_noise, None, cond, uncond, rope, steps, cfg, cfg_interval, rescale_t)
+    flow_euler_sample_cond(
+        net,
+        init_noise,
+        None,
+        cond,
+        uncond,
+        rope,
+        steps,
+        cfg,
+        cfg_rescale,
+        cfg_interval,
+        rescale_t,
+    )
 }
 
 pub struct Trellis2Model {
@@ -438,7 +481,7 @@ impl Trellis2Model {
     pub fn generate(&self, image: &RgbImage, params: &Trellis2Params) -> Result<Trellis2Result> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
         let dino = DinoV3Encoder::load_from_bundle(&self.bundle, self.device, self.dtype)?;
-        let cond = dino.encode_image_layers(image, 518, &[])?;
+        let cond = dino.encode_image_layers(image, 512, &[])?;
         let uncond = Tensor::zeros(cond.dims(), self.dtype, self.device)?;
         drop(dino);
 
@@ -452,10 +495,10 @@ impl Trellis2Model {
         let ss_res = ss_flow.args.resolution;
         let ss_tokens = ss_res * ss_res * ss_res;
         let mut ss_coords = Vec::with_capacity(ss_tokens);
-        for z in 0..ss_res {
-            for y in 0..ss_res {
-                for x in 0..ss_res {
-                    ss_coords.push([x as f32, y as f32, z as f32]);
+        for i in 0..ss_res {
+            for j in 0..ss_res {
+                for k in 0..ss_res {
+                    ss_coords.push([i as f32, j as f32, k as f32]);
                 }
             }
         }
@@ -470,6 +513,7 @@ impl Trellis2Model {
             Some(&ss_rope),
             params.steps,
             params.guidance_strength,
+            0.7,
             params.guidance_interval,
             params.rescale_t,
         )?;
@@ -504,12 +548,12 @@ impl Trellis2Model {
         };
 
         let mut active_coords: Vec<[f32; 3]> = Vec::new();
-        for z in 0..occ_res {
-            for y in 0..occ_res {
-                for x in 0..occ_res {
-                    let idx = (z * occ_res + y) * occ_res + x;
+        for i in 0..occ_res {
+            for j in 0..occ_res {
+                for k in 0..occ_res {
+                    let idx = (i * occ_res + j) * occ_res + k;
                     if occ_vals[idx] > 0.0 {
-                        active_coords.push([x as f32, y as f32, z as f32]);
+                        active_coords.push([i as f32, j as f32, k as f32]);
                     }
                 }
             }
@@ -535,6 +579,7 @@ impl Trellis2Model {
             Some(&sp_rope),
             params.steps,
             params.guidance_strength,
+            0.5,
             params.guidance_interval,
             3.0,
         )?;
@@ -556,45 +601,104 @@ impl Trellis2Model {
             &uncond,
             Some(&sp_rope),
             params.steps,
-            params.guidance_strength,
-            params.guidance_interval,
+            1.0,
+            0.0,
+            (0.6, 0.9),
             3.0,
         )?;
         drop(tex_flow);
         drop(sp_rope);
 
-        let _ = shape_slat.dims();
-        let mesh = extract_isosurface_surface_nets(
+        let _ = (shape_slat.dims(), tex_slat.dims());
+        let mut mesh = extract_isosurface_surface_nets(
             &occ_field,
             [occ_res, occ_res, occ_res],
             0.0,
             [-1.0, -1.0, -1.0],
             [1.0, 1.0, 1.0],
         );
-
-        let tex_vals = tex_slat.to_dtype(DType::F32)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
         let ts = params.texture_size.clamp(256, 4096);
-        let mut albedo: RgbImage = ImageBuffer::new(ts, ts);
-        let (iw, ih) = image.dimensions();
-        for y in 0..ts {
-            for x in 0..ts {
-                let sx = (x * iw / ts).min(iw - 1);
-                let sy = (y * ih / ts).min(ih - 1);
-                let src = image.get_pixel(sx, sy);
-                let ti = ((y as usize * ts as usize + x as usize) * 3) % tex_vals.len().max(3);
-                let tint = (tex_vals.get(ti).copied().unwrap_or(0.0).tanh() * 0.08 + 1.0).clamp(0.85, 1.15);
-                albedo.put_pixel(
-                    x,
-                    y,
-                    Rgb([
-                        (src[0] as f32 * tint).clamp(0.0, 255.0) as u8,
-                        (src[1] as f32 * tint).clamp(0.0, 255.0) as u8,
-                        (src[2] as f32 * tint).clamp(0.0, 255.0) as u8,
-                    ]),
-                );
-            }
-        }
+        let albedo = project_reference_to_mesh_uv(&mut mesh, image, ts);
         let pbr = synthesize_pbr_maps_gpu(&albedo, MaterialProfile::Gunmetal, self.device)?;
         Ok(Trellis2Result { mesh, pbr })
     }
+}
+
+fn project_reference_to_mesh_uv(
+    mesh: &mut Mesh3dData,
+    image: &RgbImage,
+    tex_size: u32,
+) -> RgbImage {
+    let (iw, ih) = image.dimensions();
+    let mut img_x0 = iw;
+    let mut img_y0 = ih;
+    let mut img_x1 = 0u32;
+    let mut img_y1 = 0u32;
+    for y in 0..ih {
+        for x in 0..iw {
+            let p = image.get_pixel(x, y);
+            if p[0] < 242 || p[1] < 242 || p[2] < 242 {
+                img_x0 = img_x0.min(x);
+                img_y0 = img_y0.min(y);
+                img_x1 = img_x1.max(x);
+                img_y1 = img_y1.max(y);
+            }
+        }
+    }
+    if img_x1 <= img_x0 || img_y1 <= img_y0 {
+        img_x0 = 0;
+        img_y0 = 0;
+        img_x1 = iw.saturating_sub(1);
+        img_y1 = ih.saturating_sub(1);
+    }
+
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    for p in &mesh.positions {
+        for a in 0..3 {
+            bmin[a] = bmin[a].min(p[a]);
+            bmax[a] = bmax[a].max(p[a]);
+        }
+    }
+    let ext = [
+        (bmax[0] - bmin[0]).max(1e-4),
+        (bmax[1] - bmin[1]).max(1e-4),
+        (bmax[2] - bmin[2]).max(1e-4),
+    ];
+
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| ext[b].partial_cmp(&ext[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let long_ax = order[0];
+    let mid_ax = order[1];
+    let img_w = (img_x1 - img_x0).max(1) as f32;
+    let img_h = (img_y1 - img_y0).max(1) as f32;
+    let flip_u = true;
+    let flip_v = true;
+
+    mesh.uvs = Vec::with_capacity(mesh.positions.len());
+    for p in &mesh.positions {
+        let mut u = ((p[long_ax] - bmin[long_ax]) / ext[long_ax]).clamp(0.0, 1.0);
+        let mut v = ((p[mid_ax] - bmin[mid_ax]) / ext[mid_ax]).clamp(0.0, 1.0);
+        if flip_u {
+            u = 1.0 - u;
+        }
+        if flip_v {
+            v = 1.0 - v;
+        }
+        let su = (img_x0 as f32 + u * img_w) / (iw.max(1) as f32);
+        let sv = (img_y0 as f32 + v * img_h) / (ih.max(1) as f32);
+        mesh.uvs.push([su.clamp(0.001, 0.999), sv.clamp(0.001, 0.999)]);
+    }
+    mesh.recompute_tangents();
+
+    let mut out: RgbImage = ImageBuffer::new(tex_size, tex_size);
+    for y in 0..tex_size {
+        for x in 0..tex_size {
+            let sx = ((x as f32 + 0.5) * iw as f32 / tex_size as f32).clamp(0.0, (iw - 1) as f32) as u32;
+            let sy = ((y as f32 + 0.5) * ih as f32 / tex_size as f32).clamp(0.0, (ih - 1) as f32) as u32;
+            let c = *image.get_pixel(sx, sy);
+            out.put_pixel(x, y, c);
+        }
+    }
+    out
 }
