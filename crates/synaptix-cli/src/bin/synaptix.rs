@@ -1459,15 +1459,19 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long, default_value = "asset")]
         stem: String,
-        #[arg(long, default_value = "trellis2")]
+        #[arg(long, default_value = "hunyuan-d3dv3")]
         branch: String,
+        #[arg(long)]
+        refine_model: Option<PathBuf>,
         #[arg(long)]
         paint_model: Option<PathBuf>,
         #[arg(long)]
+        no_paint: bool,
+        #[arg(long)]
         mesh: Option<PathBuf>,
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = 1024)]
         resolution: usize,
-        #[arg(long, default_value_t = 12)]
+        #[arg(long, default_value_t = 15)]
         steps: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -1865,9 +1869,11 @@ fn main() -> ExitCode {
             mesh3d::run_pack(mesh3d::Pack3dArgs { kind, raw_dir, dinov3_dir, output })
         }
         Commands::Mesh3d {
-            model, image, out_dir, stem, branch, paint_model, mesh, resolution, steps, seed, device,
+            model, image, out_dir, stem, branch, refine_model, paint_model, no_paint, mesh,
+            resolution, steps, seed, device,
         } => mesh3d::run_mesh3d(mesh3d::Mesh3dArgs {
-            model, image, out_dir, stem, branch, paint_model, mesh, resolution, steps, seed, device,
+            model, image, out_dir, stem, branch, refine_model, paint_model, no_paint, mesh,
+            resolution, steps, seed, device,
         }),
         Commands::Pbr { input, out_dir, stem, profile, device } => {
             mesh3d::run_pbr(mesh3d::PbrArgs { input, out_dir, stem, profile, device })

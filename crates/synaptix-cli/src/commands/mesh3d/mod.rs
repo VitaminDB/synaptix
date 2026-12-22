@@ -1,5 +1,5 @@
 use crate::commands::device;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use synaptix_3d::{
     load_rgb_file, pack_direct3d_v3, pack_hunyuan_paint, pack_hunyuan_shape, pack_trellis2,
     synthesize_pbr_maps_gpu, Direct3dV3Model, Direct3dV3Params, HunyuanPaintModel,
@@ -23,12 +23,28 @@ pub struct Mesh3dArgs {
     pub out_dir: PathBuf,
     pub stem: String,
     pub branch: String,
+    pub refine_model: Option<PathBuf>,
     pub paint_model: Option<PathBuf>,
+    pub no_paint: bool,
     pub mesh: Option<PathBuf>,
     pub resolution: usize,
     pub steps: usize,
     pub seed: u64,
     pub device: String,
+}
+
+fn resolve_sibling_syn(base: &Path, filename: &str) -> Option<PathBuf> {
+    let dir = if base.is_dir() {
+        base
+    } else {
+        base.parent()?
+    };
+    let candidate = dir.join(filename);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 pub struct PbrArgs {
@@ -82,6 +98,76 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
     std::fs::create_dir_all(&args.out_dir)?;
 
     match args.branch.to_ascii_lowercase().as_str() {
+        "hunyuan-d3dv3" | "default" | "hq" => {
+            let shape_path = if args.model.is_file() {
+                args.model.clone()
+            } else {
+                resolve_sibling_syn(&args.model, "hunyuan3d-shape-2.1.syn")
+                    .ok_or("hunyuan3d-shape-2.1.syn not found")?
+            };
+            let refine_path = args
+                .refine_model
+                .clone()
+                .or_else(|| resolve_sibling_syn(&shape_path, "direct3d-v3-1.1.syn"))
+                .ok_or("direct3d-v3-1.1.syn not found next to model; pass --refine-model")?;
+            let paint_path = if args.no_paint {
+                None
+            } else {
+                args.paint_model
+                    .clone()
+                    .or_else(|| resolve_sibling_syn(&shape_path, "hunyuan3d-paint-2.1.syn"))
+            };
+
+            let coarse = if let Some(coarse_path) = &args.mesh {
+                Mesh3dData::load_obj(coarse_path)?
+            } else {
+                let shape_model = HunyuanShapeModel::open(&shape_path, dev, DType::BF16)?;
+                let shape_params = HunyuanShapeParams {
+                    steps: args.steps.max(25),
+                    octree_resolution: 384,
+                    seed: args.seed,
+                    ..Default::default()
+                };
+                let m = shape_model.generate_mesh(&img, &shape_params)?;
+                drop(shape_model);
+                m
+            };
+
+            let refiner = Direct3dV3Model::open(&refine_path, dev, DType::BF16)?;
+            let d3d_params = Direct3dV3Params {
+                resolution: args.resolution,
+                steps: args.steps,
+                seed: args.seed,
+                ..Default::default()
+            };
+            let mut mesh = refiner.refine_mesh(&coarse, &img, &d3d_params)?;
+            drop(refiner);
+
+            let obj_path = args.out_dir.join(format!("{}.obj", args.stem));
+            if let Some(p_path) = paint_path {
+                let paint = HunyuanPaintModel::open(&p_path, dev, DType::BF16)?;
+                let pbr = paint.paint_mesh(
+                    &mut mesh,
+                    &img,
+                    &HunyuanPaintParams {
+                        steps: 15,
+                        seed: args.seed,
+                        ..Default::default()
+                    },
+                )?;
+                pbr.save_dir(&args.out_dir, &args.stem)?;
+                mesh.save_obj_with_mtl(&obj_path, &args.stem)?;
+            } else {
+                mesh.save_obj(&obj_path)?;
+            }
+            eprintln!(
+                "synaptix mesh3d [Hunyuan3D-2.1 -> Direct3D-V3 {} + Paint 2.1]: {} verts, {} tris -> {}",
+                args.resolution,
+                mesh.positions.len(),
+                mesh.indices.len() / 3,
+                args.out_dir.display()
+            );
+        }
         "direct3d-v3" | "direct3d" => {
             let model = Direct3dV3Model::open(&args.model, dev, DType::BF16)?;
             let params = Direct3dV3Params {

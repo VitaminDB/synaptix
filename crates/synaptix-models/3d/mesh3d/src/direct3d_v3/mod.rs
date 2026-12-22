@@ -113,7 +113,7 @@ pub struct Direct3dV3Params {
 impl Default for Direct3dV3Params {
     fn default() -> Self {
         Self {
-            resolution: 512,
+            resolution: 1024,
             steps: 15,
             guidance_scale: 4.0,
             cfg_interval: (0.1, 0.9),
