@@ -1,7 +1,7 @@
 use super::sparse::{windowed_flash_attn, SparseRope3D, WindowPartition};
 use super::Direct3dV3Config;
 use crate::error::{Mesh3dError, Result};
-use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req};
+use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req, timestep_embed_sin_cos};
 use safetensors::SafeTensors;
 use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
@@ -83,20 +83,6 @@ pub(crate) struct StageTransformer {
     dec_blocks: Vec<VoxelDecoderBlock>,
     dec_out_w: Tensor,
     dec_out_b: Tensor,
-}
-
-fn timestep_embed(t: f32, dim: usize, dev: Device, dt: DType) -> Result<Tensor> {
-    let half = dim / 2;
-    let mut v = Vec::with_capacity(dim);
-    for i in 0..half {
-        let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
-        v.push((t * freq).sin());
-    }
-    for i in 0..half {
-        let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
-        v.push((t * freq).cos());
-    }
-    Ok(Tensor::from_vec(v, (1, dim), dev)?.to_dtype(dt)?)
 }
 
 fn split_window_self_attn(
@@ -261,7 +247,7 @@ impl StageTransformer {
         let p3 = x_tokens.dims()[1];
         let c_seq = cond.dims()[1];
 
-        let te = timestep_embed(t_val * self.cfg.denoiser.time_factor, h_dim, dev, dt)?;
+        let te = timestep_embed_sin_cos(t_val * self.cfg.denoiser.time_factor, h_dim, dev, dt)?;
         let te = gelu_exact(&linear(&te, &self.t_fc1_w, Some(&self.t_fc1_b))?)?;
         let te = linear(&te, &self.t_fc2_w, Some(&self.t_fc2_b))?;
         let te_act = silu(&te)?;

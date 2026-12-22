@@ -1,9 +1,10 @@
 use crate::commands::device;
 use std::path::PathBuf;
 use synaptix_3d::{
-    load_rgb_file, pack_direct3d_v3, pack_hunyuan_paint, pack_trellis2, synthesize_pbr_maps_gpu,
-    Direct3dV3Model, Direct3dV3Params, HunyuanPaintModel, HunyuanPaintParams, MaterialProfile,
-    Mesh3dData, Trellis2Model, Trellis2Params,
+    load_rgb_file, pack_direct3d_v3, pack_hunyuan_paint, pack_hunyuan_shape, pack_trellis2,
+    synthesize_pbr_maps_gpu, Direct3dV3Model, Direct3dV3Params, HunyuanPaintModel,
+    HunyuanPaintParams, HunyuanShapeModel, HunyuanShapeParams, MaterialProfile, Mesh3dData,
+    Trellis2Model, Trellis2Params,
 };
 use synaptix_core::dtype::DType;
 
@@ -47,6 +48,7 @@ pub fn run_pack(args: Pack3dArgs) -> R<()> {
         "direct3d-v3" | "direct3d" => pack_direct3d_v3(&args.raw_dir, &dino, &args.output)?,
         "trellis2" | "trellis" => pack_trellis2(&args.raw_dir, &dino, &args.output)?,
         "hunyuan-paint" | "paint" => pack_hunyuan_paint(&args.raw_dir, &args.output)?,
+        "hunyuan-shape" | "hunyuan21" => pack_hunyuan_shape(&args.raw_dir, &args.output)?,
         other => return Err(format!("unknown 3d pack kind: {other}").into()),
     }
     eprintln!("synaptix pack-3d: wrote {}", args.output.display());
@@ -140,6 +142,39 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                 "synaptix mesh3d [TRELLIS.2]: {} verts, {} tris -> {}",
                 res.mesh.positions.len(),
                 res.mesh.indices.len() / 3,
+                args.out_dir.display()
+            );
+        }
+        "hunyuan-shape" | "hunyuan21" => {
+            let model = HunyuanShapeModel::open(&args.model, dev, DType::BF16)?;
+            let params = HunyuanShapeParams {
+                steps: args.steps.max(25),
+                octree_resolution: args.resolution.clamp(128, 512),
+                seed: args.seed,
+                ..Default::default()
+            };
+            let mut mesh = model.generate_mesh(&img, &params)?;
+            let obj_path = args.out_dir.join(format!("{}.obj", args.stem));
+            if let Some(paint_path) = &args.paint_model {
+                let paint = HunyuanPaintModel::open(paint_path, dev, DType::BF16)?;
+                let pbr = paint.paint_mesh(
+                    &mut mesh,
+                    &img,
+                    &HunyuanPaintParams {
+                        steps: 15,
+                        seed: args.seed,
+                        ..Default::default()
+                    },
+                )?;
+                pbr.save_dir(&args.out_dir, &args.stem)?;
+                mesh.save_obj_with_mtl(&obj_path, &args.stem)?;
+            } else {
+                mesh.save_obj(&obj_path)?;
+            }
+            eprintln!(
+                "synaptix mesh3d [Hunyuan3D-2.1 Shape]: {} verts, {} tris -> {}",
+                mesh.positions.len(),
+                mesh.indices.len() / 3,
                 args.out_dir.display()
             );
         }

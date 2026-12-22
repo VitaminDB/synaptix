@@ -6,7 +6,11 @@ use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
-use synaptix_ops::{activation::silu, conv::conv2d, norm::layer_norm};
+use synaptix_ops::{
+    activation::{gelu_exact, silu},
+    conv::conv2d,
+    norm::layer_norm,
+};
 
 struct DinoV2Layer {
     norm1_w: Tensor,
@@ -40,43 +44,77 @@ pub struct DinoV2Giant {
     num_heads: usize,
     hidden: usize,
     patch_size: usize,
+    use_swiglu: bool,
     device: Device,
     dtype: DType,
 }
 
 impl DinoV2Giant {
     pub fn load_from_bundle(bundle: &Bundle, device: Device, dtype: DType) -> Result<Self> {
-        let (slice, _) = bundle.tensors_slice_for("dinov2")?;
+        Self::load_from_component(bundle, "dinov2", "", device, dtype)
+    }
+
+    pub fn load_from_component(
+        bundle: &Bundle,
+        comp: &str,
+        prefix: &str,
+        device: Device,
+        dtype: DType,
+    ) -> Result<Self> {
+        let (slice, _) = bundle.tensors_slice_for(comp)?;
         let st = SafeTensors::deserialize(slice)
             .map_err(|e| Mesh3dError::Safetensors(e.to_string()))?;
+        let k = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}{name}")
+            }
+        };
 
-        let cls_token = load_st_req(&st, "embeddings.cls_token", device, dtype)?;
+        let cls_token = load_st_req(&st, &k("embeddings.cls_token"), device, dtype)?;
         let patch_w = load_st_req(
             &st,
-            "embeddings.patch_embeddings.projection.weight",
+            &k("embeddings.patch_embeddings.projection.weight"),
             device,
             dtype,
         )?;
         let patch_b = load_st_req(
             &st,
-            "embeddings.patch_embeddings.projection.bias",
+            &k("embeddings.patch_embeddings.projection.bias"),
             device,
             dtype,
         )?;
-        let pos_embed = load_st_req(&st, "embeddings.position_embeddings", device, DType::F32)?;
-        let final_norm_w = load_st_req(&st, "layernorm.weight", device, dtype)?;
-        let final_norm_b = load_st_req(&st, "layernorm.bias", device, dtype)?;
+        let pos_embed = load_st_req(&st, &k("embeddings.position_embeddings"), device, DType::F32)?;
+        let final_norm_w = load_st_req(&st, &k("layernorm.weight"), device, dtype)?;
+        let final_norm_b = load_st_req(&st, &k("layernorm.bias"), device, dtype)?;
 
         let hidden = cls_token.dims()[2];
         let patch_size = patch_w.dims()[2];
         let num_heads = hidden / 64;
+        let use_swiglu = st.tensor(&k("encoder.layer.0.mlp.weights_in.weight")).is_ok();
 
         let mut layers = Vec::with_capacity(40);
-        for i in 0..40 {
-            let p = format!("encoder.layer.{i}");
+        for i in 0..48 {
+            let p = k(&format!("encoder.layer.{i}"));
             if st.tensor(&format!("{p}.norm1.weight")).is_err() {
                 break;
             }
+            let (mlp_in_w, mlp_in_b, mlp_out_w, mlp_out_b) = if use_swiglu {
+                (
+                    load_st_req(&st, &format!("{p}.mlp.weights_in.weight"), device, dtype)?,
+                    load_st_req(&st, &format!("{p}.mlp.weights_in.bias"), device, dtype)?,
+                    load_st_req(&st, &format!("{p}.mlp.weights_out.weight"), device, dtype)?,
+                    load_st_req(&st, &format!("{p}.mlp.weights_out.bias"), device, dtype)?,
+                )
+            } else {
+                (
+                    load_st_req(&st, &format!("{p}.mlp.fc1.weight"), device, dtype)?,
+                    load_st_req(&st, &format!("{p}.mlp.fc1.bias"), device, dtype)?,
+                    load_st_req(&st, &format!("{p}.mlp.fc2.weight"), device, dtype)?,
+                    load_st_req(&st, &format!("{p}.mlp.fc2.bias"), device, dtype)?,
+                )
+            };
             layers.push(DinoV2Layer {
                 norm1_w: load_st_req(&st, &format!("{p}.norm1.weight"), device, dtype)?,
                 norm1_b: load_st_req(&st, &format!("{p}.norm1.bias"), device, dtype)?,
@@ -91,10 +129,10 @@ impl DinoV2Giant {
                 ls1: load_st_req(&st, &format!("{p}.layer_scale1.lambda1"), device, dtype)?,
                 norm2_w: load_st_req(&st, &format!("{p}.norm2.weight"), device, dtype)?,
                 norm2_b: load_st_req(&st, &format!("{p}.norm2.bias"), device, dtype)?,
-                mlp_in_w: load_st_req(&st, &format!("{p}.mlp.weights_in.weight"), device, dtype)?,
-                mlp_in_b: load_st_req(&st, &format!("{p}.mlp.weights_in.bias"), device, dtype)?,
-                mlp_out_w: load_st_req(&st, &format!("{p}.mlp.weights_out.weight"), device, dtype)?,
-                mlp_out_b: load_st_req(&st, &format!("{p}.mlp.weights_out.bias"), device, dtype)?,
+                mlp_in_w,
+                mlp_in_b,
+                mlp_out_w,
+                mlp_out_b,
                 ls2: load_st_req(&st, &format!("{p}.layer_scale2.lambda1"), device, dtype)?,
             });
         }
@@ -110,6 +148,7 @@ impl DinoV2Giant {
             num_heads,
             hidden,
             patch_size,
+            use_swiglu,
             device,
             dtype,
         })
@@ -164,12 +203,26 @@ impl DinoV2Giant {
     }
 
     pub fn encode(&self, image: &RgbImage) -> Result<Tensor> {
-        let resized = image::imageops::resize(image, 256, 256, FilterType::CatmullRom);
-        let cropped = image::imageops::crop_imm(&resized, 16, 16, 224, 224).to_image();
+        self.encode_sized(image, 224, Some(256))
+    }
+
+    pub fn encode_sized(
+        &self,
+        image: &RgbImage,
+        size: u32,
+        center_crop_from: Option<u32>,
+    ) -> Result<Tensor> {
+        let cropped = if let Some(src_sz) = center_crop_from {
+            let resized = image::imageops::resize(image, src_sz, src_sz, FilterType::CatmullRom);
+            let off = src_sz.saturating_sub(size) / 2;
+            image::imageops::crop_imm(&resized, off, off, size, size).to_image()
+        } else {
+            image::imageops::resize(image, size, size, FilterType::Triangle)
+        };
 
         let mean = [0.485f32, 0.456, 0.406];
         let std = [0.229f32, 0.224, 0.225];
-        let sz = 224usize;
+        let sz = size as usize;
         let mut chw = vec![0.0f32; 3 * sz * sz];
         for y in 0..sz {
             for x in 0..sz {
@@ -227,11 +280,16 @@ impl DinoV2Giant {
             x = x.add(&out.broadcast_mul(&ls1)?)?;
 
             let h2 = layer_norm(&x, Some(&blk.norm2_w), Some(&blk.norm2_b), 1e-6)?;
-            let gate_up = linear_proj(&h2, &blk.mlp_in_w, Some(&blk.mlp_in_b))?;
-            let half = gate_up.dims()[2] / 2;
-            let x1 = gate_up.narrow(2, 0, half)?.contiguous()?;
-            let x2 = gate_up.narrow(2, half, half)?.contiguous()?;
-            let mlp = linear_proj(&silu(&x1)?.mul(&x2)?, &blk.mlp_out_w, Some(&blk.mlp_out_b))?;
+            let mlp = if self.use_swiglu {
+                let gate_up = linear_proj(&h2, &blk.mlp_in_w, Some(&blk.mlp_in_b))?;
+                let half = gate_up.dims()[2] / 2;
+                let x1 = gate_up.narrow(2, 0, half)?.contiguous()?;
+                let x2 = gate_up.narrow(2, half, half)?.contiguous()?;
+                linear_proj(&silu(&x1)?.mul(&x2)?, &blk.mlp_out_w, Some(&blk.mlp_out_b))?
+            } else {
+                let hid = gelu_exact(&linear_proj(&h2, &blk.mlp_in_w, Some(&blk.mlp_in_b))?)?;
+                linear_proj(&hid, &blk.mlp_out_w, Some(&blk.mlp_out_b))?
+            };
             let ls2 = blk.ls2.reshape([1, 1, self.hidden])?;
             x = x.add(&mlp.broadcast_mul(&ls2)?)?;
         }

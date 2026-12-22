@@ -185,3 +185,34 @@ pub fn pack_hunyuan_paint(
     b.write(out_syn)?;
     Ok(())
 }
+
+pub fn pack_hunyuan_shape(
+    raw_dir: &Path,
+    out_syn: &Path,
+) -> Result<()> {
+    let mut b = BundleBuilder::new("hunyuan3d-shape-2.1", "2.1.0")
+        .arch("hunyuan3d-shape")
+        .purpose("img2mesh-3d")
+        .with_blake3(true);
+
+    for (name, rel) in [
+        ("dit/config.yaml", "hunyuan3d-dit-v2-1/config.yaml"),
+        ("vae/config.yaml", "hunyuan3d-vae-v2-1/config.yaml"),
+    ] {
+        let p = raw_dir.join(rel);
+        if p.exists() {
+            b = b.add_file_path(name, &p, FileTag::Inference)?;
+        }
+    }
+
+    for comp in ["dit", "conditioner", "vae"] {
+        let dir = raw_dir.join(comp);
+        if dir.exists() {
+            let shards = collect_safetensors(&dir)?;
+            b = b.add_safetensors_component(comp, shards, None);
+        }
+    }
+
+    b.write(out_syn)?;
+    Ok(())
+}

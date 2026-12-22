@@ -63,3 +63,17 @@ pub fn randn_seeded(shape: &[usize], seed: u64, dev: Device, dt: DType) -> Resul
     }
     Ok(Tensor::from_vec(out, shape, dev)?.to_dtype(dt)?)
 }
+
+pub fn timestep_embed_sin_cos(t: f32, dim: usize, dev: Device, dt: DType) -> Result<Tensor> {
+    let half = dim / 2;
+    let mut v = Vec::with_capacity(dim);
+    for i in 0..half {
+        let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
+        v.push((t * freq).sin());
+    }
+    for i in 0..half {
+        let freq = (-((10000.0f32).ln()) * (i as f32) / (half.max(1) as f32)).exp();
+        v.push((t * freq).cos());
+    }
+    Ok(Tensor::from_vec(v, (1, dim), dev)?.to_dtype(dt)?)
+}

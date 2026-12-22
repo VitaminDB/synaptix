@@ -961,3 +961,124 @@ pub fn bake_multiview_to_uv(
 
     out
 }
+
+pub fn extract_grid_surface_nets(
+    grid: &HashMap<(i32, i32, i32), f32>,
+    origin: [f32; 3],
+    step: f32,
+    iso: f32,
+) -> Mesh3dData {
+    let corners = [
+        (0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
+        (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1),
+    ];
+    let edges = [
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+
+    let mut cell_vert: HashMap<(i32, i32, i32), u32> = HashMap::new();
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    for (&(x, y, z), _) in grid {
+        let mut vals = [0.0f32; 8];
+        let mut neg = 0u32;
+        let mut ok = true;
+        for (ci, &(dx, dy, dz)) in corners.iter().enumerate() {
+            let Some(&raw_v) = grid.get(&(x + dx, y + dy, z + dz)) else {
+                ok = false;
+                break;
+            };
+            let v = raw_v - iso;
+            vals[ci] = v;
+            if v < 0.0 {
+                neg += 1;
+            }
+        }
+        if !ok || neg == 0 || neg == 8 {
+            continue;
+        }
+        let mut acc = [0.0f32; 3];
+        let mut cnt = 0.0f32;
+        for &(a, b) in &edges {
+            let va = vals[a];
+            let vb = vals[b];
+            if (va < 0.0) != (vb < 0.0) {
+                let t = (va / (va - vb)).clamp(0.0, 1.0);
+                let ca = corners[a];
+                let cb = corners[b];
+                acc[0] += (x + ca.0) as f32 + t * (cb.0 - ca.0) as f32;
+                acc[1] += (y + ca.1) as f32 + t * (cb.1 - ca.1) as f32;
+                acc[2] += (z + ca.2) as f32 + t * (cb.2 - ca.2) as f32;
+                cnt += 1.0;
+            }
+        }
+        if cnt > 0.0 {
+            let id = positions.len() as u32;
+            positions.push([
+                origin[0] + (acc[0] / cnt) * step,
+                origin[1] + (acc[1] / cnt) * step,
+                origin[2] + (acc[2] / cnt) * step,
+            ]);
+            cell_vert.insert((x, y, z), id);
+        }
+    }
+
+    let mut indices = Vec::with_capacity(positions.len() * 6);
+    let push_quad = |inds: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32, flip: bool| {
+        if flip {
+            inds.extend_from_slice(&[a, c, b, a, d, c]);
+        } else {
+            inds.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    };
+
+    for (&(x, y, z), &v0) in &cell_vert {
+        let Some(&ra) = grid.get(&(x, y, z)) else { continue };
+        let va = ra - iso;
+        if let Some(&rb) = grid.get(&(x + 1, y, z)) {
+            if (va < 0.0) != (rb - iso < 0.0) {
+                if let (Some(&v1), Some(&v2), Some(&v3)) = (
+                    cell_vert.get(&(x, y - 1, z)),
+                    cell_vert.get(&(x, y - 1, z - 1)),
+                    cell_vert.get(&(x, y, z - 1)),
+                ) {
+                    push_quad(&mut indices, v0, v1, v2, v3, va < 0.0);
+                }
+            }
+        }
+        if let Some(&rb) = grid.get(&(x, y + 1, z)) {
+            if (va < 0.0) != (rb - iso < 0.0) {
+                if let (Some(&v1), Some(&v2), Some(&v3)) = (
+                    cell_vert.get(&(x, y, z - 1)),
+                    cell_vert.get(&(x - 1, y, z - 1)),
+                    cell_vert.get(&(x - 1, y, z)),
+                ) {
+                    push_quad(&mut indices, v0, v1, v2, v3, va < 0.0);
+                }
+            }
+        }
+        if let Some(&rb) = grid.get(&(x, y, z + 1)) {
+            if (va < 0.0) != (rb - iso < 0.0) {
+                if let (Some(&v1), Some(&v2), Some(&v3)) = (
+                    cell_vert.get(&(x - 1, y, z)),
+                    cell_vert.get(&(x - 1, y - 1, z)),
+                    cell_vert.get(&(x, y - 1, z)),
+                ) {
+                    push_quad(&mut indices, v0, v1, v2, v3, va < 0.0);
+                }
+            }
+        }
+    }
+
+    let mut mesh = Mesh3dData {
+        positions,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        uvs: Vec::new(),
+        indices,
+    };
+    mesh.recompute_normals();
+    mesh.unwrap_triplanar_atlas();
+    mesh
+}
