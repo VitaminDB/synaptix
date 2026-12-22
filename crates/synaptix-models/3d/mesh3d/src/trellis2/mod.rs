@@ -1,16 +1,16 @@
+pub mod slat_dec;
 pub mod ss_dec;
 
 use crate::dinov3::DinoV3Encoder;
 use crate::error::{Mesh3dError, Result};
-use crate::mesh::{
-    extract_isosurface_surface_nets_welded, upsample_field_tricubic, Mesh3dData,
-};
+use crate::mesh::Mesh3dData;
 use crate::ops::{linear_proj as lin, randn_seeded};
-use crate::pbr::{synthesize_pbr_maps_gpu, MaterialProfile, PbrMapSet};
-use ss_dec::SparseStructureDecoder;
-use image::{ImageBuffer, RgbImage};
+use crate::pbr::PbrMapSet;
+use image::{ImageBuffer, Rgb, RgbImage};
 use safetensors::SafeTensors;
 use serde::Deserialize;
+use slat_dec::{bake_voxel_pbr_to_mesh, decode_flexi_dual_grid_mesh, SparseUnetVaeDecoder};
+use ss_dec::SparseStructureDecoder;
 use std::path::Path;
 use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
@@ -470,6 +470,112 @@ pub struct Trellis2Model {
     dtype: DType,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct NormStats {
+    mean: Vec<f32>,
+    std: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PipelineNormArgs {
+    shape_slat_normalization: NormStats,
+    tex_slat_normalization: NormStats,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PipelineNormJson {
+    args: PipelineNormArgs,
+}
+
+fn preprocess_image_for_trellis2(image: &RgbImage) -> RgbImage {
+    let (w, h) = image.dimensions();
+    let n = (w as usize) * (h as usize);
+    let mut is_bg = vec![false; n];
+    let mut stack = Vec::new();
+    let is_white = |p: &Rgb<u8>| p[0] > 238 && p[1] > 238 && p[2] > 238;
+    for x in 0..w {
+        for &y in &[0u32, h.saturating_sub(1)] {
+            let idx = (y * w + x) as usize;
+            if !is_bg[idx] && is_white(image.get_pixel(x, y)) {
+                is_bg[idx] = true;
+                stack.push((x, y));
+            }
+        }
+    }
+    for y in 0..h {
+        for &x in &[0u32, w.saturating_sub(1)] {
+            let idx = (y * w + x) as usize;
+            if !is_bg[idx] && is_white(image.get_pixel(x, y)) {
+                is_bg[idx] = true;
+                stack.push((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = stack.pop() {
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < h {
+                let idx = (ny * w + nx) as usize;
+                if !is_bg[idx] && is_white(image.get_pixel(nx, ny)) {
+                    is_bg[idx] = true;
+                    stack.push((nx, ny));
+                }
+            }
+        }
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if !is_bg[(y * w + x) as usize] {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return image.clone();
+    }
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let side = ((bw.max(bh) as f32) * 1.06).ceil() as u32;
+    let cx = (min_x + max_x) as i32 / 2;
+    let cy = (min_y + max_y) as i32 / 2;
+    let x0 = cx - (side as i32) / 2;
+    let y0 = cy - (side as i32) / 2;
+    let mut out: RgbImage = ImageBuffer::from_pixel(side, side, Rgb([0, 0, 0]));
+    for y in 0..side {
+        let sy = y0 + y as i32;
+        if sy < 0 || sy >= h as i32 {
+            continue;
+        }
+        for x in 0..side {
+            let sx = x0 + x as i32;
+            if sx < 0 || sx >= w as i32 {
+                continue;
+            }
+            let idx = (sy as u32 * w + sx as u32) as usize;
+            if !is_bg[idx] {
+                out.put_pixel(x, y, *image.get_pixel(sx as u32, sy as u32));
+            }
+        }
+    }
+    out
+}
+
+fn denormalize_slat(slat: &Tensor, stats: &NormStats, dev: Device) -> Result<Tensor> {
+    let c = stats.mean.len();
+    let mean = Tensor::from_vec(stats.mean.clone(), (1, c), dev)?;
+    let std = Tensor::from_vec(stats.std.clone(), (1, c), dev)?;
+    let x = slat.to_dtype(DType::F32)?;
+    Ok(x.broadcast_mul(&std)?.broadcast_add(&mean)?)
+}
+
 impl Trellis2Model {
     pub fn open(bundle_path: &Path, device: Device, dtype: DType) -> Result<Self> {
         let bundle = Bundle::open(bundle_path)?;
@@ -482,8 +588,13 @@ impl Trellis2Model {
 
     pub fn generate(&self, image: &RgbImage, params: &Trellis2Params) -> Result<Trellis2Result> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
+        let norm_cfg: PipelineNormJson = serde_json::from_slice(
+            self.bundle.read_file("pipeline.json")?.as_ref(),
+        )?;
+        let prep_img = preprocess_image_for_trellis2(image);
+
         let dino = DinoV3Encoder::load_from_bundle(&self.bundle, self.device, self.dtype)?;
-        let cond = dino.encode_image_layers(image, 512, &[])?;
+        let cond = dino.encode_image_layers(&prep_img, 512, &[])?;
         let uncond = Tensor::zeros(cond.dims(), self.dtype, self.device)?;
         drop(dino);
 
@@ -531,49 +642,57 @@ impl Trellis2Model {
             .to_device(Device::Cpu)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let occ_field: Vec<f32> = occ_vals.iter().map(|&v| -v).collect();
 
-        let (shape_comp, shape_json, tex_comp, tex_json) = if params.resolution >= 1024 {
-            (
-                "shape_flow_1024",
-                "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.json",
-                "tex_flow_1024",
-                "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.json",
-            )
-        } else {
-            (
-                "shape_flow_512",
-                "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.json",
-                "tex_flow_512",
-                "ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.json",
-            )
-        };
-
-        let mut active_coords: Vec<[f32; 3]> = Vec::new();
-        for i in 0..occ_res {
-            for j in 0..occ_res {
-                for k in 0..occ_res {
-                    let idx = (i * occ_res + j) * occ_res + k;
-                    if occ_vals[idx] > 0.0 {
-                        active_coords.push([i as f32, j as f32, k as f32]);
+        let slat_res = 32usize;
+        let ratio = (occ_res / slat_res).max(1);
+        let mut active_i32: Vec<[i32; 3]> = Vec::new();
+        let mut active_f32: Vec<[f32; 3]> = Vec::new();
+        for x in 0..slat_res {
+            for y in 0..slat_res {
+                for z in 0..slat_res {
+                    let mut hit = false;
+                    'pool: for dx in 0..ratio {
+                        for dy in 0..ratio {
+                            for dz in 0..ratio {
+                                let ox = x * ratio + dx;
+                                let oy = y * ratio + dy;
+                                let oz = z * ratio + dz;
+                                if occ_vals[(ox * occ_res + oy) * occ_res + oz] > 0.0 {
+                                    hit = true;
+                                    break 'pool;
+                                }
+                            }
+                        }
+                    }
+                    if hit {
+                        active_i32.push([x as i32, y as i32, z as i32]);
+                        active_f32.push([x as f32, y as f32, z as f32]);
                     }
                 }
             }
         }
-        if active_coords.len() > 4096 {
-            let stride = (active_coords.len() / 4096).max(1);
-            active_coords = active_coords.into_iter().step_by(stride).take(4096).collect();
+        if active_i32.is_empty() {
+            active_i32.push([16, 16, 16]);
+            active_f32.push([16.0, 16.0, 16.0]);
         }
-        if active_coords.is_empty() {
-            active_coords.push([0.0, 0.0, 0.0]);
-        }
-        let n_sparse = active_coords.len();
+        let n_sparse = active_i32.len();
 
-        let shape_flow = SlatFlowNet::load(&self.bundle, shape_comp, shape_json, self.device, self.dtype)?;
+        let shape_flow = SlatFlowNet::load(
+            &self.bundle,
+            "shape_flow_512",
+            "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.json",
+            self.device,
+            self.dtype,
+        )?;
         let sp_hd = shape_flow.args.model_channels / shape_flow.args.num_heads;
-        let sp_rope = build_3d_rope(&active_coords, sp_hd, self.device, self.dtype)?;
-        let z_shape = randn_seeded(&[1, n_sparse, shape_flow.args.in_channels], params.seed + 1, self.device, self.dtype)?;
-        let shape_slat = flow_euler_sample(
+        let sp_rope = build_3d_rope(&active_f32, sp_hd, self.device, self.dtype)?;
+        let z_shape = randn_seeded(
+            &[1, n_sparse, shape_flow.args.in_channels],
+            params.seed + 1,
+            self.device,
+            self.dtype,
+        )?;
+        let shape_slat_norm = flow_euler_sample(
             &shape_flow,
             z_shape,
             &cond,
@@ -587,18 +706,24 @@ impl Trellis2Model {
         )?;
         drop(shape_flow);
 
-        let tex_flow = SlatFlowNet::load(&self.bundle, tex_comp, tex_json, self.device, self.dtype)?;
+        let tex_flow = SlatFlowNet::load(
+            &self.bundle,
+            "tex_flow_512",
+            "ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.json",
+            self.device,
+            self.dtype,
+        )?;
         let tex_out_ch = tex_flow.args.out_channels;
-        let z_tex = randn_seeded(&[1, n_sparse, tex_out_ch], params.seed + 2, self.device, self.dtype)?;
-        let extra = if tex_flow.args.in_channels > tex_out_ch {
-            Some(&shape_slat)
-        } else {
-            None
-        };
-        let tex_slat = flow_euler_sample_cond(
+        let z_tex = randn_seeded(
+            &[1, n_sparse, tex_out_ch],
+            params.seed + 2,
+            self.device,
+            self.dtype,
+        )?;
+        let tex_slat_norm = flow_euler_sample_cond(
             &tex_flow,
             z_tex,
-            extra,
+            Some(&shape_slat_norm),
             &cond,
             &uncond,
             Some(&sp_rope),
@@ -611,100 +736,45 @@ impl Trellis2Model {
         drop(tex_flow);
         drop(sp_rope);
 
-        let _ = (shape_slat.dims(), tex_slat.dims());
-        let up_factor = if params.resolution >= 1024 { 3 } else { 2 };
-        let (hi_field, hi_dims) = upsample_field_tricubic(&occ_field, [occ_res, occ_res, occ_res], up_factor);
-        let mut mesh = extract_isosurface_surface_nets_welded(
-            &hi_field,
-            hi_dims,
-            0.0,
-            [-1.0, -1.0, -1.0],
-            [1.0, 1.0, 1.0],
-        );
-        mesh.taubin_smooth(4, 0.42, -0.44);
-        mesh.recompute_normals();
+        let shape_slat_2d = shape_slat_norm.reshape(&[n_sparse, 32])?;
+        let shape_slat = denormalize_slat(
+            &shape_slat_2d,
+            &norm_cfg.args.shape_slat_normalization,
+            self.device,
+        )?;
+        let tex_slat_2d = tex_slat_norm.reshape(&[n_sparse, 32])?;
+        let tex_slat = denormalize_slat(
+            &tex_slat_2d,
+            &norm_cfg.args.tex_slat_normalization,
+            self.device,
+        )?;
+
+        let shape_dec = SparseUnetVaeDecoder::load(
+            &self.bundle,
+            "shape_dec",
+            true,
+            self.device,
+            self.dtype,
+        )?;
+        let (shape_out, hr_coords, subs) = shape_dec.decode(&shape_slat, &active_i32, None)?;
+        drop(shape_dec);
+
+        let out_res = slat_res * 16;
+        let (mut mesh, vert_vox) = decode_flexi_dual_grid_mesh(&shape_out, &hr_coords, out_res)?;
+        drop(shape_out);
+
+        let tex_dec = SparseUnetVaeDecoder::load(
+            &self.bundle,
+            "tex_dec",
+            false,
+            self.device,
+            self.dtype,
+        )?;
+        let (tex_out, _, _) = tex_dec.decode(&tex_slat, &active_i32, Some(&subs))?;
+        drop(tex_dec);
+
         let ts = params.texture_size.clamp(256, 4096);
-        let albedo = project_reference_to_mesh_uv(&mut mesh, image, ts);
-        let pbr = synthesize_pbr_maps_gpu(&albedo, MaterialProfile::Gunmetal, self.device)?;
+        let pbr = bake_voxel_pbr_to_mesh(&mut mesh, &vert_vox, &tex_out, ts, self.device)?;
         Ok(Trellis2Result { mesh, pbr })
     }
-}
-
-fn project_reference_to_mesh_uv(
-    mesh: &mut Mesh3dData,
-    image: &RgbImage,
-    tex_size: u32,
-) -> RgbImage {
-    let (iw, ih) = image.dimensions();
-    let mut img_x0 = iw;
-    let mut img_y0 = ih;
-    let mut img_x1 = 0u32;
-    let mut img_y1 = 0u32;
-    for y in 0..ih {
-        for x in 0..iw {
-            let p = image.get_pixel(x, y);
-            if p[0] < 242 || p[1] < 242 || p[2] < 242 {
-                img_x0 = img_x0.min(x);
-                img_y0 = img_y0.min(y);
-                img_x1 = img_x1.max(x);
-                img_y1 = img_y1.max(y);
-            }
-        }
-    }
-    if img_x1 <= img_x0 || img_y1 <= img_y0 {
-        img_x0 = 0;
-        img_y0 = 0;
-        img_x1 = iw.saturating_sub(1);
-        img_y1 = ih.saturating_sub(1);
-    }
-
-    let mut bmin = [f32::INFINITY; 3];
-    let mut bmax = [f32::NEG_INFINITY; 3];
-    for p in &mesh.positions {
-        for a in 0..3 {
-            bmin[a] = bmin[a].min(p[a]);
-            bmax[a] = bmax[a].max(p[a]);
-        }
-    }
-    let ext = [
-        (bmax[0] - bmin[0]).max(1e-4),
-        (bmax[1] - bmin[1]).max(1e-4),
-        (bmax[2] - bmin[2]).max(1e-4),
-    ];
-
-    let mut order = [0usize, 1, 2];
-    order.sort_by(|&a, &b| ext[b].partial_cmp(&ext[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let long_ax = order[0];
-    let mid_ax = order[1];
-    let img_w = (img_x1 - img_x0).max(1) as f32;
-    let img_h = (img_y1 - img_y0).max(1) as f32;
-    let flip_u = true;
-    let flip_v = true;
-
-    mesh.uvs = Vec::with_capacity(mesh.positions.len());
-    for p in &mesh.positions {
-        let mut u = ((p[long_ax] - bmin[long_ax]) / ext[long_ax]).clamp(0.0, 1.0);
-        let mut v = ((p[mid_ax] - bmin[mid_ax]) / ext[mid_ax]).clamp(0.0, 1.0);
-        if flip_u {
-            u = 1.0 - u;
-        }
-        if flip_v {
-            v = 1.0 - v;
-        }
-        let su = (img_x0 as f32 + u * img_w) / (iw.max(1) as f32);
-        let sv = (img_y0 as f32 + v * img_h) / (ih.max(1) as f32);
-        mesh.uvs.push([su.clamp(0.001, 0.999), sv.clamp(0.001, 0.999)]);
-    }
-    mesh.recompute_tangents();
-
-    let mut out: RgbImage = ImageBuffer::new(tex_size, tex_size);
-    for y in 0..tex_size {
-        for x in 0..tex_size {
-            let sx = ((x as f32 + 0.5) * iw as f32 / tex_size as f32).clamp(0.0, (iw - 1) as f32) as u32;
-            let sy = ((y as f32 + 0.5) * ih as f32 / tex_size as f32).clamp(0.0, (ih - 1) as f32) as u32;
-            let c = *image.get_pixel(sx, sy);
-            out.put_pixel(x, y, c);
-        }
-    }
-    out
 }
