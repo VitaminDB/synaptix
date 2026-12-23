@@ -483,10 +483,8 @@ impl Tiling {
     pub const LARGE: Tiling = Tiling { tile: 1024, stride: 896 };
     pub const MEDIUM: Tiling = Tiling { tile: 512, stride: 448 };
 
-    /// Оценка пика активаций декодера/энкодера на картинку `w×h` (F32):
-    /// самый широкий слой на полном разрешении, несколько живых копий.
     pub fn activation_bytes(w: usize, h: usize, cfg: &Qwen21VaeConfig) -> usize {
-        6 * cfg.decoder_base_dim.max(cfg.base_dim) * w * h * 4 + (256 << 20)
+        14 * cfg.decoder_base_dim.max(cfg.base_dim) * w * h * 4 + (1 << 30)
     }
 
     /// Плитки, при которых оценка пика влезает в `budget`; `None`, если
