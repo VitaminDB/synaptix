@@ -329,33 +329,50 @@ impl StageTransformer {
                 skips.push(s.clone());
             }
         }
+        drop(skips);
 
         let dh = self.cfg.denoiser.decoder_hidden_size;
         let s_act = silu(&s)?;
-        let n_vox = seq * p3;
-        let mut vox = linear(
-            &x_tokens.reshape([n_vox, 1])?,
-            &self.dec_in_w,
-            Some(&self.dec_in_b),
-        )?
-        .reshape([seq, p3, dh])?;
-        for db in &self.dec_blocks {
-            let m = linear(&s_act, &db.mod_w, Some(&db.mod_b))?.reshape([seq, p3, 6, dh])?;
-            let sh1 = m.narrow(2, 0, 1)?.contiguous()?.reshape([seq, p3, dh])?;
-            let sc1 = m.narrow(2, 1, 1)?.contiguous()?.reshape([seq, p3, dh])?;
-            let gt1 = m.narrow(2, 2, 1)?.contiguous()?.reshape([seq, p3, dh])?;
-            let sh2 = m.narrow(2, 3, 1)?.contiguous()?.reshape([seq, p3, dh])?;
-            let sc2 = m.narrow(2, 4, 1)?.contiguous()?.reshape([seq, p3, dh])?;
-            let gt2 = m.narrow(2, 5, 1)?.contiguous()?.reshape([seq, p3, dh])?;
+        drop(s);
+        let chunk_sz = 4096usize;
+        let mut vox_parts = Vec::with_capacity(seq.div_ceil(chunk_sz));
+        let mut start = 0usize;
+        while start < seq {
+            let len = (seq - start).min(chunk_sz);
+            let xc = x_tokens.narrow(0, start, len)?.contiguous()?.reshape([len * p3, 1])?;
+            let vc = linear(&xc, &self.dec_in_w, Some(&self.dec_in_b))?.reshape([len, p3, dh])?;
+            vox_parts.push(vc);
+            start += len;
+        }
+        let vox_refs: Vec<&Tensor> = vox_parts.iter().collect();
+        let mut vox = Tensor::cat(&vox_refs, 0)?;
+        drop(vox_parts);
 
-            let vn1 = layer_norm(&vox, Some(&db.norm1_w), Some(&db.norm1_b), 1e-6)?
-                .mul(&sc1.add_scalar(1.0)?)?
-                .add(&sh1)?;
-            let comp = linear(
-                &vn1.reshape([seq, p3 * dh])?,
-                &db.compact_proj_w,
-                Some(&db.compact_proj_b),
-            )?;
+        for db in &self.dec_blocks {
+            let mut comp_parts = Vec::with_capacity(seq.div_ceil(chunk_sz));
+            let mut st = 0usize;
+            while st < seq {
+                let len = (seq - st).min(chunk_sz);
+                let sc = s_act.narrow(0, st, len)?.contiguous()?;
+                let vc = vox.narrow(0, st, len)?.contiguous()?;
+                let m = linear(&sc, &db.mod_w, Some(&db.mod_b))?.reshape([len, p3, 6, dh])?;
+                let sh1 = m.narrow(2, 0, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let sc1 = m.narrow(2, 1, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let vn1 = layer_norm(&vc, Some(&db.norm1_w), Some(&db.norm1_b), 1e-6)?
+                    .mul(&sc1.add_scalar(1.0)?)?
+                    .add(&sh1)?;
+                let cc = linear(
+                    &vn1.reshape([len, p3 * dh])?,
+                    &db.compact_proj_w,
+                    Some(&db.compact_proj_b),
+                )?;
+                comp_parts.push(cc);
+                st += len;
+            }
+            let comp_refs: Vec<&Tensor> = comp_parts.iter().collect();
+            let comp = Tensor::cat(&comp_refs, 0)?;
+            drop(comp_parts);
+
             let att = split_window_self_attn(
                 &comp,
                 &db.a1_q,
@@ -370,24 +387,52 @@ impl StageTransformer {
                 w0,
                 w1,
             )?;
-            let unp = linear(&att, &db.compact_unproj_w, Some(&db.compact_unproj_b))?
-                .reshape([seq, p3, dh])?;
-            vox = vox.add(&unp.mul(&gt1)?)?;
+            drop(comp);
 
-            let vn2 = layer_norm(&vox, Some(&db.norm2_w), Some(&db.norm2_b), 1e-6)?
-                .mul(&sc2.add_scalar(1.0)?)?
-                .add(&sh2)?;
-            let vm = gelu_exact(&linear(
-                &vn2.reshape([n_vox, dh])?,
-                &db.mlp_fc1_w,
-                Some(&db.mlp_fc1_b),
-            )?)?;
-            let vo = linear(&vm, &db.mlp_fc2_w, Some(&db.mlp_fc2_b))?.reshape([seq, p3, dh])?;
-            vox = vox.add(&vo.mul(&gt2)?)?;
+            let mut out_parts = Vec::with_capacity(seq.div_ceil(chunk_sz));
+            let mut st = 0usize;
+            while st < seq {
+                let len = (seq - st).min(chunk_sz);
+                let sc = s_act.narrow(0, st, len)?.contiguous()?;
+                let vc = vox.narrow(0, st, len)?.contiguous()?;
+                let ac = att.narrow(0, st, len)?.contiguous()?;
+                let m = linear(&sc, &db.mod_w, Some(&db.mod_b))?.reshape([len, p3, 6, dh])?;
+                let gt1 = m.narrow(2, 2, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let sh2 = m.narrow(2, 3, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let sc2 = m.narrow(2, 4, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let gt2 = m.narrow(2, 5, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let unp = linear(&ac, &db.compact_unproj_w, Some(&db.compact_unproj_b))?
+                    .reshape([len, p3, dh])?;
+                let res = vc.add(&unp.mul(&gt1)?)?;
+                let vn2 = layer_norm(&res, Some(&db.norm2_w), Some(&db.norm2_b), 1e-6)?
+                    .mul(&sc2.add_scalar(1.0)?)?
+                    .add(&sh2)?;
+                let vm = gelu_exact(&linear(
+                    &vn2.reshape([len * p3, dh])?,
+                    &db.mlp_fc1_w,
+                    Some(&db.mlp_fc1_b),
+                )?)?;
+                let vo = linear(&vm, &db.mlp_fc2_w, Some(&db.mlp_fc2_b))?.reshape([len, p3, dh])?;
+                out_parts.push(res.add(&vo.mul(&gt2)?)?);
+                st += len;
+            }
+            let out_refs: Vec<&Tensor> = out_parts.iter().collect();
+            vox = Tensor::cat(&out_refs, 0)?;
         }
 
-        let vf = layer_norm(&vox, None, None, 1e-6)?.reshape([n_vox, dh])?;
-        let out = linear(&vf, &self.dec_out_w, Some(&self.dec_out_b))?.reshape([seq, p3])?;
-        Ok(out.clamp(-1.0, 1.0)?)
+        let mut final_parts = Vec::with_capacity(seq.div_ceil(chunk_sz));
+        let mut st = 0usize;
+        while st < seq {
+            let len = (seq - st).min(chunk_sz);
+            let vc = vox.narrow(0, st, len)?.contiguous()?;
+            let vf = layer_norm(&vc, None, None, 1e-6)?.reshape([len * p3, dh])?;
+            let oc = linear(&vf, &self.dec_out_w, Some(&self.dec_out_b))?
+                .reshape([len, p3])?
+                .clamp(-1.0, 1.0)?;
+            final_parts.push(oc);
+            st += len;
+        }
+        let f_refs: Vec<&Tensor> = final_parts.iter().collect();
+        Ok(Tensor::cat(&f_refs, 0)?)
     }
 }

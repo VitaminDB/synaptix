@@ -207,7 +207,7 @@ pub fn voxelize_mesh_patches(
     let res_f = (resolution - 1) as f32;
     let res_max = resolution as i32 - 1;
     let ps = patch_size as i32;
-    let dilate = 2i32;
+    let dilate = 1i32;
 
     let mut scale = 1.0f32;
     loop {
