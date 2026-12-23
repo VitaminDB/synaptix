@@ -77,70 +77,158 @@ impl ShapeVaeDecoder {
         let st = SafeTensors::deserialize(slice)
             .map_err(|e| Mesh3dError::Safetensors(e.to_string()))?;
 
-        let post_kl_w = load_req(&st, "post_kl.weight", device, dtype)?;
-        let post_kl_b = load_req(&st, "post_kl.bias", device, dtype)?;
+        let is_vecshape = st.tensor("x_embedder.weight").is_ok();
+        let (post_kl_w, post_kl_b) = if is_vecshape {
+            (
+                load_req(&st, "x_embedder.weight", device, dtype)?,
+                load_req(&st, "x_embedder.bias", device, dtype)?,
+            )
+        } else {
+            (
+                load_req(&st, "post_kl.weight", device, dtype)?,
+                load_req(&st, "post_kl.bias", device, dtype)?,
+            )
+        };
         let width = post_kl_w.dims()[0];
-        let heads = 16usize;
 
-        let mut blocks = Vec::with_capacity(16);
+        let mut blocks = Vec::with_capacity(20);
         for i in 0..32 {
-            let p = format!("transformer.resblocks.{i}");
-            if st.tensor(&format!("{p}.ln_1.weight")).is_err() {
-                break;
+            if is_vecshape {
+                let p = format!("transformer.{i}");
+                if st.tensor(&format!("{p}.attention_norm.weight")).is_err() {
+                    break;
+                }
+                blocks.push(VaeResBlock {
+                    ln1_w: load_req(&st, &format!("{p}.attention_norm.weight"), device, dtype)?,
+                    ln1_b: load_req(&st, &format!("{p}.attention_norm.bias"), device, dtype)?,
+                    qkv_w: load_req(&st, &format!("{p}.packed.weight"), device, dtype)?,
+                    qkv_b: load_st_opt(&st, &format!("{p}.packed.bias"), device, dtype)?,
+                    q_norm_w: load_st_opt(&st, &format!("{p}.query_norm.weight"), device, dtype)?,
+                    q_norm_b: load_st_opt(&st, &format!("{p}.query_norm.bias"), device, dtype)?,
+                    k_norm_w: load_st_opt(&st, &format!("{p}.key_norm.weight"), device, dtype)?,
+                    k_norm_b: load_st_opt(&st, &format!("{p}.key_norm.bias"), device, dtype)?,
+                    proj_w: load_req(&st, &format!("{p}.output.weight"), device, dtype)?,
+                    proj_b: load_req(&st, &format!("{p}.output.bias"), device, dtype)?,
+                    ln2_w: load_req(&st, &format!("{p}.ff_norm.weight"), device, dtype)?,
+                    ln2_b: load_req(&st, &format!("{p}.ff_norm.bias"), device, dtype)?,
+                    fc_w: load_req(&st, &format!("{p}.ff.0.weight"), device, dtype)?,
+                    fc_b: load_req(&st, &format!("{p}.ff.0.bias"), device, dtype)?,
+                    mlp_proj_w: load_req(&st, &format!("{p}.ff.2.weight"), device, dtype)?,
+                    mlp_proj_b: load_req(&st, &format!("{p}.ff.2.bias"), device, dtype)?,
+                });
+            } else {
+                let p = format!("transformer.resblocks.{i}");
+                if st.tensor(&format!("{p}.ln_1.weight")).is_err() {
+                    break;
+                }
+                blocks.push(VaeResBlock {
+                    ln1_w: load_req(&st, &format!("{p}.ln_1.weight"), device, dtype)?,
+                    ln1_b: load_req(&st, &format!("{p}.ln_1.bias"), device, dtype)?,
+                    qkv_w: load_req(&st, &format!("{p}.attn.c_qkv.weight"), device, dtype)?,
+                    qkv_b: load_st_opt(&st, &format!("{p}.attn.c_qkv.bias"), device, dtype)?,
+                    q_norm_w: load_st_opt(&st, &format!("{p}.attn.attention.q_norm.weight"), device, dtype)?,
+                    q_norm_b: load_st_opt(&st, &format!("{p}.attn.attention.q_norm.bias"), device, dtype)?,
+                    k_norm_w: load_st_opt(&st, &format!("{p}.attn.attention.k_norm.weight"), device, dtype)?,
+                    k_norm_b: load_st_opt(&st, &format!("{p}.attn.attention.k_norm.bias"), device, dtype)?,
+                    proj_w: load_req(&st, &format!("{p}.attn.c_proj.weight"), device, dtype)?,
+                    proj_b: load_req(&st, &format!("{p}.attn.c_proj.bias"), device, dtype)?,
+                    ln2_w: load_req(&st, &format!("{p}.ln_2.weight"), device, dtype)?,
+                    ln2_b: load_req(&st, &format!("{p}.ln_2.bias"), device, dtype)?,
+                    fc_w: load_req(&st, &format!("{p}.mlp.c_fc.weight"), device, dtype)?,
+                    fc_b: load_req(&st, &format!("{p}.mlp.c_fc.bias"), device, dtype)?,
+                    mlp_proj_w: load_req(&st, &format!("{p}.mlp.c_proj.weight"), device, dtype)?,
+                    mlp_proj_b: load_req(&st, &format!("{p}.mlp.c_proj.bias"), device, dtype)?,
+                });
             }
-            blocks.push(VaeResBlock {
-                ln1_w: load_req(&st, &format!("{p}.ln_1.weight"), device, dtype)?,
-                ln1_b: load_req(&st, &format!("{p}.ln_1.bias"), device, dtype)?,
-                qkv_w: load_req(&st, &format!("{p}.attn.c_qkv.weight"), device, dtype)?,
-                qkv_b: load_st_opt(&st, &format!("{p}.attn.c_qkv.bias"), device, dtype)?,
-                q_norm_w: load_st_opt(&st, &format!("{p}.attn.attention.q_norm.weight"), device, dtype)?,
-                q_norm_b: load_st_opt(&st, &format!("{p}.attn.attention.q_norm.bias"), device, dtype)?,
-                k_norm_w: load_st_opt(&st, &format!("{p}.attn.attention.k_norm.weight"), device, dtype)?,
-                k_norm_b: load_st_opt(&st, &format!("{p}.attn.attention.k_norm.bias"), device, dtype)?,
-                proj_w: load_req(&st, &format!("{p}.attn.c_proj.weight"), device, dtype)?,
-                proj_b: load_req(&st, &format!("{p}.attn.c_proj.bias"), device, dtype)?,
-                ln2_w: load_req(&st, &format!("{p}.ln_2.weight"), device, dtype)?,
-                ln2_b: load_req(&st, &format!("{p}.ln_2.bias"), device, dtype)?,
-                fc_w: load_req(&st, &format!("{p}.mlp.c_fc.weight"), device, dtype)?,
-                fc_b: load_req(&st, &format!("{p}.mlp.c_fc.bias"), device, dtype)?,
-                mlp_proj_w: load_req(&st, &format!("{p}.mlp.c_proj.weight"), device, dtype)?,
-                mlp_proj_b: load_req(&st, &format!("{p}.mlp.c_proj.bias"), device, dtype)?,
-            });
         }
 
-        let query_proj_w = load_req(&st, "geo_decoder.query_proj.weight", device, dtype)?;
-        let query_proj_b = load_req(&st, "geo_decoder.query_proj.bias", device, dtype)?;
+        let head_dim = blocks
+            .first()
+            .and_then(|b| b.q_norm_w.as_ref().map(|t| t.dims()[0]))
+            .unwrap_or(64)
+            .max(1);
+        let heads = (width / head_dim).max(1);
+
+        let (query_proj_w, query_proj_b, cross, ln_post_w, ln_post_b, out_proj_w, out_proj_b) =
+            if is_vecshape {
+                let fp = "field";
+                (
+                    load_req(&st, &format!("{fp}.coordinate_input.weight"), device, dtype)?,
+                    load_req(&st, &format!("{fp}.coordinate_input.bias"), device, dtype)?,
+                    GeoCrossBlock {
+                        ln1_w: load_req(&st, &format!("{fp}.coordinate_norm.weight"), device, dtype)?,
+                        ln1_b: load_req(&st, &format!("{fp}.coordinate_norm.bias"), device, dtype)?,
+                        ln2_w: load_req(&st, &format!("{fp}.norm0.weight"), device, dtype)?,
+                        ln2_b: load_req(&st, &format!("{fp}.norm0.bias"), device, dtype)?,
+                        ln3_w: load_req(&st, &format!("{fp}.norm1.weight"), device, dtype)?,
+                        ln3_b: load_req(&st, &format!("{fp}.norm1.bias"), device, dtype)?,
+                        q_w: load_req(&st, &format!("{fp}.query.weight"), device, dtype)?,
+                        q_b: load_st_opt(&st, &format!("{fp}.query.bias"), device, dtype)?,
+                        kv_w: load_req(&st, &format!("{fp}.key_value.weight"), device, dtype)?,
+                        kv_b: load_st_opt(&st, &format!("{fp}.key_value.bias"), device, dtype)?,
+                        q_norm_w: load_st_opt(&st, &format!("{fp}.query_norm.weight"), device, dtype)?,
+                        q_norm_b: load_st_opt(&st, &format!("{fp}.query_norm.bias"), device, dtype)?,
+                        k_norm_w: load_st_opt(&st, &format!("{fp}.key_norm.weight"), device, dtype)?,
+                        k_norm_b: load_st_opt(&st, &format!("{fp}.key_norm.bias"), device, dtype)?,
+                        proj_w: load_req(&st, &format!("{fp}.output.weight"), device, dtype)?,
+                        proj_b: load_req(&st, &format!("{fp}.output.bias"), device, dtype)?,
+                        fc_w: load_req(&st, &format!("{fp}.ff.0.weight"), device, dtype)?,
+                        fc_b: load_req(&st, &format!("{fp}.ff.0.bias"), device, dtype)?,
+                        mlp_proj_w: load_req(&st, &format!("{fp}.ff.2.weight"), device, dtype)?,
+                        mlp_proj_b: load_req(&st, &format!("{fp}.ff.2.bias"), device, dtype)?,
+                    },
+                    load_st_opt(&st, &format!("{fp}.outlayer.0.weight"), device, dtype)?,
+                    load_st_opt(&st, &format!("{fp}.outlayer.0.bias"), device, dtype)?,
+                    load_req(&st, &format!("{fp}.outlayer.1.weight"), device, dtype)?,
+                    load_req(&st, &format!("{fp}.outlayer.1.bias"), device, dtype)?,
+                )
+            } else {
+                let cp = "geo_decoder.cross_attn_decoder";
+                (
+                    load_req(&st, "geo_decoder.query_proj.weight", device, dtype)?,
+                    load_req(&st, "geo_decoder.query_proj.bias", device, dtype)?,
+                    GeoCrossBlock {
+                        ln1_w: load_req(&st, &format!("{cp}.ln_1.weight"), device, dtype)?,
+                        ln1_b: load_req(&st, &format!("{cp}.ln_1.bias"), device, dtype)?,
+                        ln2_w: load_req(&st, &format!("{cp}.ln_2.weight"), device, dtype)?,
+                        ln2_b: load_req(&st, &format!("{cp}.ln_2.bias"), device, dtype)?,
+                        ln3_w: load_req(&st, &format!("{cp}.ln_3.weight"), device, dtype)?,
+                        ln3_b: load_req(&st, &format!("{cp}.ln_3.bias"), device, dtype)?,
+                        q_w: load_req(&st, &format!("{cp}.attn.c_q.weight"), device, dtype)?,
+                        q_b: load_st_opt(&st, &format!("{cp}.attn.c_q.bias"), device, dtype)?,
+                        kv_w: load_req(&st, &format!("{cp}.attn.c_kv.weight"), device, dtype)?,
+                        kv_b: load_st_opt(&st, &format!("{cp}.attn.c_kv.bias"), device, dtype)?,
+                        q_norm_w: load_st_opt(&st, &format!("{cp}.attn.attention.q_norm.weight"), device, dtype)?,
+                        q_norm_b: load_st_opt(&st, &format!("{cp}.attn.attention.q_norm.bias"), device, dtype)?,
+                        k_norm_w: load_st_opt(&st, &format!("{cp}.attn.attention.k_norm.weight"), device, dtype)?,
+                        k_norm_b: load_st_opt(&st, &format!("{cp}.attn.attention.k_norm.bias"), device, dtype)?,
+                        proj_w: load_req(&st, &format!("{cp}.attn.c_proj.weight"), device, dtype)?,
+                        proj_b: load_req(&st, &format!("{cp}.attn.c_proj.bias"), device, dtype)?,
+                        fc_w: load_req(&st, &format!("{cp}.mlp.c_fc.weight"), device, dtype)?,
+                        fc_b: load_req(&st, &format!("{cp}.mlp.c_fc.bias"), device, dtype)?,
+                        mlp_proj_w: load_req(&st, &format!("{cp}.mlp.c_proj.weight"), device, dtype)?,
+                        mlp_proj_b: load_req(&st, &format!("{cp}.mlp.c_proj.bias"), device, dtype)?,
+                    },
+                    load_st_opt(&st, "geo_decoder.ln_post.weight", device, dtype)?,
+                    load_st_opt(&st, "geo_decoder.ln_post.bias", device, dtype)?,
+                    load_req(&st, "geo_decoder.output_proj.weight", device, dtype)?,
+                    load_req(&st, "geo_decoder.output_proj.bias", device, dtype)?,
+                )
+            };
+
         let q_in_dim = query_proj_w.dims()[1];
         let num_freqs = (q_in_dim / 3 - 1) / 2;
-
-        let cp = "geo_decoder.cross_attn_decoder";
-        let cross = GeoCrossBlock {
-            ln1_w: load_req(&st, &format!("{cp}.ln_1.weight"), device, dtype)?,
-            ln1_b: load_req(&st, &format!("{cp}.ln_1.bias"), device, dtype)?,
-            ln2_w: load_req(&st, &format!("{cp}.ln_2.weight"), device, dtype)?,
-            ln2_b: load_req(&st, &format!("{cp}.ln_2.bias"), device, dtype)?,
-            ln3_w: load_req(&st, &format!("{cp}.ln_3.weight"), device, dtype)?,
-            ln3_b: load_req(&st, &format!("{cp}.ln_3.bias"), device, dtype)?,
-            q_w: load_req(&st, &format!("{cp}.attn.c_q.weight"), device, dtype)?,
-            q_b: load_st_opt(&st, &format!("{cp}.attn.c_q.bias"), device, dtype)?,
-            kv_w: load_req(&st, &format!("{cp}.attn.c_kv.weight"), device, dtype)?,
-            kv_b: load_st_opt(&st, &format!("{cp}.attn.c_kv.bias"), device, dtype)?,
-            q_norm_w: load_st_opt(&st, &format!("{cp}.attn.attention.q_norm.weight"), device, dtype)?,
-            q_norm_b: load_st_opt(&st, &format!("{cp}.attn.attention.q_norm.bias"), device, dtype)?,
-            k_norm_w: load_st_opt(&st, &format!("{cp}.attn.attention.k_norm.weight"), device, dtype)?,
-            k_norm_b: load_st_opt(&st, &format!("{cp}.attn.attention.k_norm.bias"), device, dtype)?,
-            proj_w: load_req(&st, &format!("{cp}.attn.c_proj.weight"), device, dtype)?,
-            proj_b: load_req(&st, &format!("{cp}.attn.c_proj.bias"), device, dtype)?,
-            fc_w: load_req(&st, &format!("{cp}.mlp.c_fc.weight"), device, dtype)?,
-            fc_b: load_req(&st, &format!("{cp}.mlp.c_fc.bias"), device, dtype)?,
-            mlp_proj_w: load_req(&st, &format!("{cp}.mlp.c_proj.weight"), device, dtype)?,
-            mlp_proj_b: load_req(&st, &format!("{cp}.mlp.c_proj.bias"), device, dtype)?,
+        let scale_factor = if is_vecshape {
+            bundle
+                .read_file("vae/config.json")
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|v| v.get("latent_scale").and_then(|s| s.as_f64()))
+                .map(|s| s as f32)
+                .unwrap_or(0.76)
+        } else {
+            1.0039506
         };
-
-        let ln_post_w = load_st_opt(&st, "geo_decoder.ln_post.weight", device, dtype)?;
-        let ln_post_b = load_st_opt(&st, "geo_decoder.ln_post.bias", device, dtype)?;
-        let out_proj_w = load_req(&st, "geo_decoder.output_proj.weight", device, dtype)?;
-        let out_proj_b = load_req(&st, "geo_decoder.output_proj.bias", device, dtype)?;
 
         Ok(Self {
             post_kl_w,
@@ -157,7 +245,7 @@ impl ShapeVaeDecoder {
             heads,
             num_freqs,
             include_pi: false,
-            scale_factor: 1.0039506,
+            scale_factor,
             device,
             dtype,
         })
@@ -331,7 +419,7 @@ impl ShapeVaeDecoder {
             let mut active: HashSet<(i32, i32, i32)> = HashSet::new();
             for (&(ix, iy, iz), &val) in &cur_map {
                 let s0 = (val - mc_level) >= 0.0;
-                let mut near = (val - mc_level).abs() < 0.95;
+                let mut near = (val - mc_level).tanh().abs() < 0.95;
                 if !near {
                     for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
                         if let Some(&nv) = cur_map.get(&(ix + dx, iy + dy, iz + dz)) {

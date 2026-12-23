@@ -15,6 +15,6 @@ pub use error::{Mesh3dError, Result};
 pub use hunyuan_paint::{HunyuanPaintModel, HunyuanPaintParams, PbrTextureSet};
 pub use hunyuan_shape::{HunyuanShapeModel, HunyuanShapeParams};
 pub use mesh::{Mesh3dData, MeshLodSet};
-pub use pack::{pack_direct3d_v3, pack_hunyuan_paint, pack_hunyuan_shape, pack_trellis2};
+pub use pack::{pack_direct3d_v3, pack_hunyuan_paint, pack_hunyuan_shape, pack_trellis2, pack_vecshape};
 pub use pbr::{load_rgb_file, MaterialProfile, PbrMapSet, synthesize_pbr_maps_gpu};
 pub use trellis2::{Trellis2Model, Trellis2Params, Trellis2Result};

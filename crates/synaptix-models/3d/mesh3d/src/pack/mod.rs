@@ -216,3 +216,45 @@ pub fn pack_hunyuan_shape(
     b.write(out_syn)?;
     Ok(())
 }
+
+pub fn pack_vecshape(
+    raw_dir: &Path,
+    dino_dir: &Path,
+    out_syn: &Path,
+) -> Result<()> {
+    let mut b = BundleBuilder::new("vecshape", "1.0.0")
+        .arch("vecshape")
+        .purpose("img2mesh-3d")
+        .with_blake3(true);
+
+    for (dst, rel) in [
+        ("model_index.json", "model_index.json"),
+        ("dit/config.json", "dit/config.json"),
+        ("vae/config.json", "vae_decoder/config.json"),
+    ] {
+        let p = raw_dir.join(rel);
+        if p.exists() {
+            b = b.add_file_path(dst, &p, FileTag::Inference)?;
+        }
+    }
+
+    for (comp, rel) in [("dit", "dit"), ("vae", "vae_decoder")] {
+        let dir = raw_dir.join(rel);
+        if dir.exists() {
+            let shards = collect_safetensors(&dir)?;
+            b = b.add_safetensors_component(comp, shards, None);
+        }
+    }
+
+    if dino_dir.exists() {
+        let cfg = dino_dir.join("config.json");
+        if cfg.exists() {
+            b = b.add_file_path("conditioner/config.json", &cfg, FileTag::Inference)?;
+        }
+        let shards = collect_safetensors(dino_dir)?;
+        b = b.add_safetensors_component("conditioner", shards, None);
+    }
+
+    b.write(out_syn)?;
+    Ok(())
+}

@@ -26,6 +26,13 @@ impl FeedForwardWeights {
                 load_req(st, &format!("{prefix}.net.2.weight"), dev, dt)?,
                 load_req(st, &format!("{prefix}.net.2.bias"), dev, dt)?,
             )
+        } else if st.tensor(&format!("{prefix}.0.weight")).is_ok() {
+            (
+                load_req(st, &format!("{prefix}.0.weight"), dev, dt)?,
+                load_req(st, &format!("{prefix}.0.bias"), dev, dt)?,
+                load_req(st, &format!("{prefix}.2.weight"), dev, dt)?,
+                load_req(st, &format!("{prefix}.2.bias"), dev, dt)?,
+            )
         } else {
             (
                 load_req(st, &format!("{prefix}.fc1.weight"), dev, dt)?,
@@ -204,52 +211,104 @@ impl HunyuanShapeDit {
         let t_fc2_w = load_req(&st, "t_embedder.mlp.2.weight", dev, dt)?;
         let t_fc2_b = load_req(&st, "t_embedder.mlp.2.bias", dev, dt)?;
         let hidden_size = x_emb_w.dims()[0];
-        let num_heads = 16usize;
+        let is_vecshape = st.tensor("layers.0.norm0.weight").is_ok();
 
-        let mut blocks = Vec::with_capacity(21);
-        for i in 0..32 {
-            let p = format!("blocks.{i}");
-            if st.tensor(&format!("{p}.norm1.weight")).is_err() {
-                break;
-            }
-            let ffn = if st.tensor(&format!("{p}.moe.gate.weight")).is_ok() {
-                BlockFfn::Moe(MoeLayerWeights::load(&st, &format!("{p}.moe"), dev, dt)?)
+        let mut blocks = Vec::with_capacity(25);
+        for i in 0..48 {
+            if is_vecshape {
+                let p = format!("layers.{i}");
+                if st.tensor(&format!("{p}.norm0.weight")).is_err() {
+                    break;
+                }
+                let ffn = BlockFfn::Dense(FeedForwardWeights::load(&st, &format!("{p}.ff"), dev, dt)?);
+                blocks.push(ShapeDitBlock {
+                    skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
+                    skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
+                    skip_nw: load_st_opt(&st, &format!("{p}.skip_norm.weight"), dev, dt)?,
+                    skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
+                    norm1_w: load_req(&st, &format!("{p}.norm0.weight"), dev, dt)?,
+                    norm1_b: load_req(&st, &format!("{p}.norm0.bias"), dev, dt)?,
+                    a1_q: load_req(&st, &format!("{p}.self_attn.query.weight"), dev, dt)?,
+                    a1_k: load_req(&st, &format!("{p}.self_attn.key.weight"), dev, dt)?,
+                    a1_v: load_req(&st, &format!("{p}.self_attn.value.weight"), dev, dt)?,
+                    a1_q_norm: load_req(&st, &format!("{p}.self_attn.query_norm.weight"), dev, dt)?,
+                    a1_k_norm: load_req(&st, &format!("{p}.self_attn.key_norm.weight"), dev, dt)?,
+                    a1_out_w: load_req(&st, &format!("{p}.self_attn.output.weight"), dev, dt)?,
+                    a1_out_b: load_req(&st, &format!("{p}.self_attn.output.bias"), dev, dt)?,
+                    norm2_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
+                    norm2_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
+                    a2_q: load_req(&st, &format!("{p}.cross_attn.query.weight"), dev, dt)?,
+                    a2_k: load_req(&st, &format!("{p}.cross_attn.key.weight"), dev, dt)?,
+                    a2_v: load_req(&st, &format!("{p}.cross_attn.value.weight"), dev, dt)?,
+                    a2_q_norm: load_req(&st, &format!("{p}.cross_attn.query_norm.weight"), dev, dt)?,
+                    a2_k_norm: load_req(&st, &format!("{p}.cross_attn.key_norm.weight"), dev, dt)?,
+                    a2_out_w: load_req(&st, &format!("{p}.cross_attn.output.weight"), dev, dt)?,
+                    a2_out_b: load_req(&st, &format!("{p}.cross_attn.output.bias"), dev, dt)?,
+                    norm3_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
+                    norm3_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
+                    ffn,
+                });
             } else {
-                BlockFfn::Dense(FeedForwardWeights::load(&st, &format!("{p}.mlp"), dev, dt)?)
-            };
-            blocks.push(ShapeDitBlock {
-                skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
-                skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
-                skip_nw: load_st_opt(&st, &format!("{p}.skip_norm.weight"), dev, dt)?,
-                skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
-                norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
-                norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
-                a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
-                a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
-                a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
-                a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
-                a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
-                a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
-                a1_out_b: load_req(&st, &format!("{p}.attn1.out_proj.bias"), dev, dt)?,
-                norm2_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
-                norm2_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
-                a2_q: load_req(&st, &format!("{p}.attn2.to_q.weight"), dev, dt)?,
-                a2_k: load_req(&st, &format!("{p}.attn2.to_k.weight"), dev, dt)?,
-                a2_v: load_req(&st, &format!("{p}.attn2.to_v.weight"), dev, dt)?,
-                a2_q_norm: load_req(&st, &format!("{p}.attn2.q_norm.weight"), dev, dt)?,
-                a2_k_norm: load_req(&st, &format!("{p}.attn2.k_norm.weight"), dev, dt)?,
-                a2_out_w: load_req(&st, &format!("{p}.attn2.out_proj.weight"), dev, dt)?,
-                a2_out_b: load_req(&st, &format!("{p}.attn2.out_proj.bias"), dev, dt)?,
-                norm3_w: load_req(&st, &format!("{p}.norm3.weight"), dev, dt)?,
-                norm3_b: load_req(&st, &format!("{p}.norm3.bias"), dev, dt)?,
-                ffn,
-            });
+                let p = format!("blocks.{i}");
+                if st.tensor(&format!("{p}.norm1.weight")).is_err() {
+                    break;
+                }
+                let ffn = if st.tensor(&format!("{p}.moe.gate.weight")).is_ok() {
+                    BlockFfn::Moe(MoeLayerWeights::load(&st, &format!("{p}.moe"), dev, dt)?)
+                } else {
+                    BlockFfn::Dense(FeedForwardWeights::load(&st, &format!("{p}.mlp"), dev, dt)?)
+                };
+                blocks.push(ShapeDitBlock {
+                    skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
+                    skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
+                    skip_nw: load_st_opt(&st, &format!("{p}.skip_norm.weight"), dev, dt)?,
+                    skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
+                    norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
+                    norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
+                    a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
+                    a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
+                    a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
+                    a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
+                    a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
+                    a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
+                    a1_out_b: load_req(&st, &format!("{p}.attn1.out_proj.bias"), dev, dt)?,
+                    norm2_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
+                    norm2_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
+                    a2_q: load_req(&st, &format!("{p}.attn2.to_q.weight"), dev, dt)?,
+                    a2_k: load_req(&st, &format!("{p}.attn2.to_k.weight"), dev, dt)?,
+                    a2_v: load_req(&st, &format!("{p}.attn2.to_v.weight"), dev, dt)?,
+                    a2_q_norm: load_req(&st, &format!("{p}.attn2.q_norm.weight"), dev, dt)?,
+                    a2_k_norm: load_req(&st, &format!("{p}.attn2.k_norm.weight"), dev, dt)?,
+                    a2_out_w: load_req(&st, &format!("{p}.attn2.out_proj.weight"), dev, dt)?,
+                    a2_out_b: load_req(&st, &format!("{p}.attn2.out_proj.bias"), dev, dt)?,
+                    norm3_w: load_req(&st, &format!("{p}.norm3.weight"), dev, dt)?,
+                    norm3_b: load_req(&st, &format!("{p}.norm3.bias"), dev, dt)?,
+                    ffn,
+                });
+            }
         }
 
-        let final_nw = load_req(&st, "final_layer.norm_final.weight", dev, dt)?;
-        let final_nb = load_req(&st, "final_layer.norm_final.bias", dev, dt)?;
-        let final_w = load_req(&st, "final_layer.linear.weight", dev, dt)?;
-        let final_b = load_req(&st, "final_layer.linear.bias", dev, dt)?;
+        let head_dim = blocks
+            .first()
+            .map(|b| b.a1_q_norm.dims()[0].max(1))
+            .unwrap_or(128);
+        let num_heads = (hidden_size / head_dim).max(1);
+
+        let (final_nw, final_nb, final_w, final_b) = if is_vecshape {
+            (
+                load_req(&st, "output_norm.weight", dev, dt)?,
+                load_req(&st, "output_norm.bias", dev, dt)?,
+                load_req(&st, "out_proj.weight", dev, dt)?,
+                load_req(&st, "out_proj.bias", dev, dt)?,
+            )
+        } else {
+            (
+                load_req(&st, "final_layer.norm_final.weight", dev, dt)?,
+                load_req(&st, "final_layer.norm_final.bias", dev, dt)?,
+                load_req(&st, "final_layer.linear.weight", dev, dt)?,
+                load_req(&st, "final_layer.linear.bias", dev, dt)?,
+            )
+        };
 
         Ok(Self {
             x_emb_w,
