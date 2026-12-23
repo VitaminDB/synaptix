@@ -156,21 +156,15 @@ pub fn windowed_flash_attn(
     let d = q.dims();
     let (n, h, hd) = (d[0], d[1], d[2]);
     let scale = (hd as f32).powf(-0.5);
-    let (qp, phd) = pad_head_dim_for_fa4(q)?;
-    let (kp, _) = pad_head_dim_for_fa4(k)?;
-    let (vp, _) = pad_head_dim_for_fa4(v)?;
-    let q_flat = qp.reshape([n, h * phd])?;
-    let k_flat = kp.reshape([n, h * phd])?;
-    let v_flat = vp.reshape([n, h * phd])?;
-    let q_ord = q_flat.embed_gather(&part.fwd_t)?.reshape([n, h, phd])?;
-    let k_ord = k_flat.embed_gather(&part.fwd_t)?.reshape([n, h, phd])?;
-    let v_ord = v_flat.embed_gather(&part.fwd_t)?.reshape([n, h, phd])?;
+    let q_ord = q.reshape([n, h * hd])?.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
+    let k_ord = k.reshape([n, h * hd])?.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
+    let v_ord = v.reshape([n, h * hd])?.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
 
     let mut chunks = Vec::with_capacity(part.seq_lens.len());
     let mut off = 0usize;
     for &sl in &part.seq_lens {
         if sl == 1 {
-            let vw = v_ord.narrow(0, off, 1)?.contiguous()?.reshape([1, h * phd])?;
+            let vw = v_ord.narrow(0, off, 1)?.contiguous()?.reshape([1, h * hd])?;
             chunks.push(vw);
             off += 1;
             continue;
@@ -178,37 +172,47 @@ pub fn windowed_flash_attn(
         let qw = q_ord
             .narrow(0, off, sl)?
             .contiguous()?
-            .reshape([1, sl, h, phd])?
+            .reshape([1, sl, h, hd])?
             .transpose(1, 2)?
             .contiguous()?;
         let kw = k_ord
             .narrow(0, off, sl)?
             .contiguous()?
-            .reshape([1, sl, h, phd])?
+            .reshape([1, sl, h, hd])?
             .transpose(1, 2)?
             .contiguous()?;
         let vw = v_ord
             .narrow(0, off, sl)?
             .contiguous()?
-            .reshape([1, sl, h, phd])?
+            .reshape([1, sl, h, hd])?
             .transpose(1, 2)?
             .contiguous()?;
-        let ow = qw
-            .flash_attention(&kw, &vw, scale, false)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape([sl, h * phd])?;
+        let (qwp, phd) = pad_head_dim_for_fa4(&qw)?;
+        drop(qw);
+        let (kwp, _) = pad_head_dim_for_fa4(&kw)?;
+        drop(kw);
+        let (vwp, _) = pad_head_dim_for_fa4(&vw)?;
+        drop(vw);
+        let ow = qwp.flash_attention(&kwp, &vwp, scale, false)?;
+        drop(qwp);
+        drop(kwp);
+        drop(vwp);
+        let ow = if phd != hd {
+            ow.narrow(3, 0, hd)?.contiguous()?
+        } else {
+            ow
+        };
+        let ow = ow.transpose(1, 2)?.contiguous()?.reshape([sl, h * hd])?;
         chunks.push(ow);
         off += sl;
     }
+    drop(q_ord);
+    drop(k_ord);
+    drop(v_ord);
     let refs: Vec<&Tensor> = chunks.iter().collect();
     let cat_ord = Tensor::cat(&refs, 0)?;
-    let out = cat_ord.embed_gather(&part.bwd_t)?.reshape([n, h, phd])?;
-    if phd != hd {
-        Ok(out.narrow(2, 0, hd)?.contiguous()?)
-    } else {
-        Ok(out)
-    }
+    drop(chunks);
+    Ok(cat_ord.embed_gather(&part.bwd_t)?.reshape([n, h, hd])?)
 }
 
 pub fn voxelize_mesh_patches(

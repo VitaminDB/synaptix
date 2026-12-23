@@ -114,13 +114,24 @@ fn split_window_self_attn(
     let k0 = k.narrow(1, 0, half_h)?.contiguous()?;
     let v0 = v.narrow(1, 0, half_h)?.contiguous()?;
     let o0 = windowed_flash_attn(&q0, &k0, &v0, w0)?;
+    drop(q0);
+    drop(k0);
+    drop(v0);
 
     let q1 = q.narrow(1, half_h, half_h)?.contiguous()?;
     let k1 = k.narrow(1, half_h, half_h)?.contiguous()?;
     let v1 = v.narrow(1, half_h, half_h)?.contiguous()?;
+    drop(q);
+    drop(k);
+    drop(v);
     let o1 = windowed_flash_attn(&q1, &k1, &v1, w1)?;
+    drop(q1);
+    drop(k1);
+    drop(v1);
 
     let o = Tensor::cat(&[&o0, &o1], 1)?.contiguous()?.reshape([n, dim])?;
+    drop(o0);
+    drop(o1);
     linear(&o, out_w, Some(out_b))
 }
 
