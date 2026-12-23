@@ -268,6 +268,105 @@ impl Mesh3dData {
         }
     }
 
+    pub fn fill_small_holes(&mut self, max_loop_len: usize) {
+        if self.positions.is_empty() || self.indices.len() < 3 {
+            return;
+        }
+        let mut directed: HashMap<(u32, u32), bool> = HashMap::new();
+        let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+        for tri in self.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let a = tri[k];
+                let b = tri[(k + 1) % 3];
+                directed.insert((a, b), true);
+                let ek = if a < b { (a, b) } else { (b, a) };
+                *counts.entry(ek).or_insert(0) += 1;
+            }
+        }
+        let mut next_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in directed.keys() {
+            let ek = if a < b { (a, b) } else { (b, a) };
+            if counts.get(&ek).copied().unwrap_or(0) == 1 {
+                next_map.entry(b).or_default().push(a);
+            }
+        }
+        let mut visited: HashMap<(u32, u32), bool> = HashMap::new();
+        let starts: Vec<u32> = next_map.keys().copied().collect();
+        let mut added = false;
+        for start in starts {
+            let Some(outs) = next_map.get(&start) else {
+                continue;
+            };
+            for &first_next in outs {
+                if visited.contains_key(&(start, first_next)) {
+                    continue;
+                }
+                let mut loop_v = vec![start, first_next];
+                let mut cur = first_next;
+                let mut prev = start;
+                let mut closed = false;
+                visited.insert((start, first_next), true);
+                for _ in 0..max_loop_len {
+                    if cur == start {
+                        closed = true;
+                        break;
+                    }
+                    let Some(cands) = next_map.get(&cur) else {
+                        break;
+                    };
+                    let pick = cands
+                        .iter()
+                        .copied()
+                        .find(|&nx| nx != prev && !visited.contains_key(&(cur, nx)))
+                        .or_else(|| cands.iter().copied().find(|&nx| nx == start));
+                    let Some(nx) = pick else {
+                        break;
+                    };
+                    visited.insert((cur, nx), true);
+                    prev = cur;
+                    cur = nx;
+                    if cur == start {
+                        closed = true;
+                        break;
+                    }
+                    loop_v.push(cur);
+                }
+                if !closed || loop_v.len() < 3 || loop_v.len() > max_loop_len {
+                    continue;
+                }
+                if loop_v.len() == 3 {
+                    self.indices.extend_from_slice(&[loop_v[0], loop_v[1], loop_v[2]]);
+                    added = true;
+                } else {
+                    let mut c = [0.0f32; 3];
+                    let inv = 1.0 / loop_v.len() as f32;
+                    for &vid in &loop_v {
+                        let p = self.positions[vid as usize];
+                        c[0] += p[0] * inv;
+                        c[1] += p[1] * inv;
+                        c[2] += p[2] * inv;
+                    }
+                    let cid = self.positions.len() as u32;
+                    self.positions.push(c);
+                    if !self.normals.is_empty() {
+                        self.normals.push([0.0, 1.0, 0.0]);
+                    }
+                    if !self.uvs.is_empty() {
+                        self.uvs.push(self.uvs[loop_v[0] as usize]);
+                    }
+                    let n = loop_v.len();
+                    for i in 0..n {
+                        self.indices.extend_from_slice(&[loop_v[i], loop_v[(i + 1) % n], cid]);
+                    }
+                    added = true;
+                }
+            }
+        }
+        if added {
+            self.recompute_normals();
+        }
+    }
+
     pub fn decimate_vertex_cluster(&self, target_tris: usize) -> Self {
         let cur_tris = self.indices.len() / 3;
         if cur_tris <= target_tris || self.positions.is_empty() {

@@ -278,6 +278,7 @@ impl Direct3dV3Model {
                 p,
                 stage.cfg.mc_threshold,
             );
+            cur_mesh.fill_small_holes(32);
         }
 
         Ok(cur_mesh)
