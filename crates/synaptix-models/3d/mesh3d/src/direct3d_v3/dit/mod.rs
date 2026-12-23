@@ -1,4 +1,4 @@
-use super::sparse::{windowed_flash_attn, SparseRope3D, WindowPartition};
+use super::sparse::{pad_head_dim_for_fa4, windowed_flash_attn, SparseRope3D, WindowPartition};
 use super::Direct3dV3Config;
 use crate::error::{Mesh3dError, Result};
 use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req, timestep_embed_sin_cos};
@@ -311,8 +311,17 @@ impl StageTransformer {
                 .reshape([1, c_seq, heads, hd])?
                 .transpose(1, 2)?
                 .contiguous()?;
+            let (cq, phd) = pad_head_dim_for_fa4(&cq)?;
+            let (ck, _) = pad_head_dim_for_fa4(&ck)?;
+            let (cv, _) = pad_head_dim_for_fa4(&cv)?;
             let ca = cq
-                .flash_attention(&ck, &cv, scale, false)?
+                .flash_attention(&ck, &cv, scale, false)?;
+            let ca = if phd != hd {
+                ca.narrow(3, 0, hd)?.contiguous()?
+            } else {
+                ca
+            };
+            let ca = ca
                 .transpose(1, 2)?
                 .contiguous()?
                 .reshape([seq, h_dim])?;

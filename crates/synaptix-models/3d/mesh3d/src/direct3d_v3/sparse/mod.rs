@@ -123,6 +123,30 @@ impl SparseRope3D {
     }
 }
 
+pub fn pad_head_dim_for_fa4(x: &Tensor) -> Result<(Tensor, usize)> {
+    let dims = x.dims();
+    let hd = *dims.last().unwrap_or(&0);
+    let target = if hd == 64 || hd == 128 || hd == 256 || hd == 0 {
+        hd
+    } else if hd < 64 {
+        64
+    } else if hd < 128 {
+        128
+    } else if hd < 256 {
+        256
+    } else {
+        hd
+    };
+    if target == hd {
+        return Ok((x.clone(), hd));
+    }
+    let mut z_dims = dims.to_vec();
+    let last = z_dims.len() - 1;
+    z_dims[last] = target - hd;
+    let zeros = Tensor::zeros(z_dims.as_slice(), x.dtype(), x.device())?;
+    Ok((Tensor::cat(&[x, &zeros], last)?.contiguous()?, target))
+}
+
 pub fn windowed_flash_attn(
     q: &Tensor,
     k: &Tensor,
@@ -132,18 +156,21 @@ pub fn windowed_flash_attn(
     let d = q.dims();
     let (n, h, hd) = (d[0], d[1], d[2]);
     let scale = (hd as f32).powf(-0.5);
-    let q_flat = q.reshape([n, h * hd])?;
-    let k_flat = k.reshape([n, h * hd])?;
-    let v_flat = v.reshape([n, h * hd])?;
-    let q_ord = q_flat.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
-    let k_ord = k_flat.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
-    let v_ord = v_flat.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
+    let (qp, phd) = pad_head_dim_for_fa4(q)?;
+    let (kp, _) = pad_head_dim_for_fa4(k)?;
+    let (vp, _) = pad_head_dim_for_fa4(v)?;
+    let q_flat = qp.reshape([n, h * phd])?;
+    let k_flat = kp.reshape([n, h * phd])?;
+    let v_flat = vp.reshape([n, h * phd])?;
+    let q_ord = q_flat.embed_gather(&part.fwd_t)?.reshape([n, h, phd])?;
+    let k_ord = k_flat.embed_gather(&part.fwd_t)?.reshape([n, h, phd])?;
+    let v_ord = v_flat.embed_gather(&part.fwd_t)?.reshape([n, h, phd])?;
 
     let mut chunks = Vec::with_capacity(part.seq_lens.len());
     let mut off = 0usize;
     for &sl in &part.seq_lens {
         if sl == 1 {
-            let vw = v_ord.narrow(0, off, 1)?.contiguous()?.reshape([1, h * hd])?;
+            let vw = v_ord.narrow(0, off, 1)?.contiguous()?.reshape([1, h * phd])?;
             chunks.push(vw);
             off += 1;
             continue;
@@ -151,32 +178,37 @@ pub fn windowed_flash_attn(
         let qw = q_ord
             .narrow(0, off, sl)?
             .contiguous()?
-            .reshape([1, sl, h, hd])?
+            .reshape([1, sl, h, phd])?
             .transpose(1, 2)?
             .contiguous()?;
         let kw = k_ord
             .narrow(0, off, sl)?
             .contiguous()?
-            .reshape([1, sl, h, hd])?
+            .reshape([1, sl, h, phd])?
             .transpose(1, 2)?
             .contiguous()?;
         let vw = v_ord
             .narrow(0, off, sl)?
             .contiguous()?
-            .reshape([1, sl, h, hd])?
+            .reshape([1, sl, h, phd])?
             .transpose(1, 2)?
             .contiguous()?;
         let ow = qw
             .flash_attention(&kw, &vw, scale, false)?
             .transpose(1, 2)?
             .contiguous()?
-            .reshape([sl, h * hd])?;
+            .reshape([sl, h * phd])?;
         chunks.push(ow);
         off += sl;
     }
     let refs: Vec<&Tensor> = chunks.iter().collect();
     let cat_ord = Tensor::cat(&refs, 0)?;
-    Ok(cat_ord.embed_gather(&part.bwd_t)?.reshape([n, h, hd])?)
+    let out = cat_ord.embed_gather(&part.bwd_t)?.reshape([n, h, phd])?;
+    if phd != hd {
+        Ok(out.narrow(2, 0, hd)?.contiguous()?)
+    } else {
+        Ok(out)
+    }
 }
 
 pub fn voxelize_mesh_patches(
