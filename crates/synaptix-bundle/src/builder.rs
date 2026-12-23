@@ -435,6 +435,7 @@ impl BundleBuilder {
         self.meta.created_at = Some(now);
 
         let f = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(true)

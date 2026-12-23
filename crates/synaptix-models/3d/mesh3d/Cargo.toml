@@ -14,6 +14,7 @@ synaptix-diffusion    = { workspace = true }
 synaptix-bundle       = { workspace = true, features = ["blake3"] }
 synaptix-io           = { workspace = true, features = ["image"] }
 synaptix-image-sdxl   = { workspace = true }
+synaptix-image-flux2  = { workspace = true }
 synaptix-kernels-cpu  = { workspace = true }
 synaptix-kernels-cuda = { workspace = true }
 safetensors           = { workspace = true }

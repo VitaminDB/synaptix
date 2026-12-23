@@ -196,6 +196,10 @@ impl Flux2Model {
         &self.config
     }
 
+    pub fn vae_config(&self) -> &Flux2VaeConfig {
+        &self.vae_config
+    }
+
     pub fn text_encoder_config(&self) -> &TextEncoderConfig {
         &self.te_config
     }
@@ -249,12 +253,31 @@ impl Flux2Model {
         MAX_SEQ + (snap_side(height) / SIDE_MULTIPLE) * (snap_side(width) / SIDE_MULTIPLE) + ref_tokens
     }
 
-    /// Загрузить DiT под прогон в `tokens` токенов.
     pub fn load_transformer(&self, tokens: usize) -> Result<Flux2Transformer, Flux2Error> {
-        memory::release_pools(self.device);
         let w = self.source.weights(source::TRANSFORMER)?;
+        self.load_transformer_weights(&w, tokens)
+    }
+
+    pub fn load_transformer_with_lora(
+        &self,
+        lora_component: &str,
+        scale: f32,
+        tokens: usize,
+    ) -> Result<Flux2Transformer, Flux2Error> {
+        let base = self.source.weights(source::TRANSFORMER)?;
+        let lora = self.source.weights(lora_component)?;
+        let merged = base.with_lora(&lora, scale);
+        self.load_transformer_weights(&merged, tokens)
+    }
+
+    fn load_transformer_weights(
+        &self,
+        w: &source::Weights,
+        tokens: usize,
+    ) -> Result<Flux2Transformer, Flux2Error> {
+        memory::release_pools(self.device);
         let t0 = std::time::Instant::now();
-        let t = Flux2Transformer::load(&w, &self.config, self.device, self.compute, self.quant, self.memory, tokens)?;
+        let t = Flux2Transformer::load(w, &self.config, self.device, self.compute, self.quant, self.memory, tokens)?;
         let r = t.residency();
         eprintln!(
             "[flux2] DiT {:?}/{:?} загружен за {:.1} с: блоков на карте {}, на хосте {}, из источника {}",
@@ -269,6 +292,18 @@ impl Flux2Model {
         synaptix_core::gen_status::blocks(r.device, r.device + r.host + r.source);
         memory::release_pools(self.device);
         Ok(t)
+    }
+
+    pub fn open_vae_encoder(&self) -> Result<vae::Flux2VaeEncoder, Flux2Error> {
+        memory::release_pools(self.device);
+        let w = self.source.weights(source::VAE)?;
+        Ok(vae::Flux2VaeEncoder::load(&w, &self.vae_config, self.device)?)
+    }
+
+    pub fn open_vae_decoder(&self) -> Result<vae::Flux2VaeDecoder, Flux2Error> {
+        memory::release_pools(self.device);
+        let w = self.source.weights(source::VAE)?;
+        Ok(vae::Flux2VaeDecoder::load(&w, &self.vae_config, self.device)?)
     }
 
     /// Картинка `[3, H, W]` в [0, 1] (стороны кратны 16) → нормированный

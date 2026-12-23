@@ -118,22 +118,57 @@ impl Flux2Source {
                     .map_err(|e| Flux2Error::Load(format!("{}: {e}", path.display())))?
             }
         };
-        Ok(Weights { loader: Arc::new(loader) })
+        Ok(Weights {
+            loader: Arc::new(loader),
+            lora: None,
+            lora_scale: 1.0,
+        })
     }
 }
 
-/// Веса одного компонента. Дешёво клонируется (общий mmap) — потоки
-/// префетча читают из него параллельно счёту.
 #[derive(Clone)]
 pub struct Weights {
     loader: Arc<SafetensorsLoader>,
+    lora: Option<Arc<SafetensorsLoader>>,
+    lora_scale: f32,
 }
 
 impl Weights {
+    pub fn with_lora(&self, lora: &Weights, scale: f32) -> Self {
+        Self {
+            loader: self.loader.clone(),
+            lora: Some(lora.loader.clone()),
+            lora_scale: scale,
+        }
+    }
+
     pub fn get(&self, name: &str, device: Device, dtype: DType) -> Result<Tensor, SynaptixError> {
-        self.loader
+        let base = self
+            .loader
             .load_to(name, device, dtype)
-            .map_err(|e| SynaptixError::Other(format!("load '{name}': {e}")))
+            .map_err(|e| SynaptixError::Other(format!("load '{name}': {e}")))?;
+        let Some(lora) = &self.lora else {
+            return Ok(base);
+        };
+        let Some(stem) = name.strip_suffix(".weight") else {
+            return Ok(base);
+        };
+        let ka = format!("{stem}.lora_A.weight");
+        let kb = format!("{stem}.lora_B.weight");
+        if lora.tensor_info(&ka).is_none() || lora.tensor_info(&kb).is_none() {
+            return Ok(base);
+        }
+        let a = lora
+            .load_to(&ka, device, DType::F32)
+            .map_err(|e| SynaptixError::Other(format!("load '{ka}': {e}")))?;
+        let b = lora
+            .load_to(&kb, device, DType::F32)
+            .map_err(|e| SynaptixError::Other(format!("load '{kb}': {e}")))?;
+        let mut delta = b.matmul(&a)?;
+        if (self.lora_scale - 1.0).abs() > 1e-6 {
+            delta = delta.mul_scalar(self.lora_scale)?;
+        }
+        base.to_dtype(DType::F32)?.add(&delta)?.to_dtype(dtype)
     }
 
     pub fn get_quant(&self, name: &str, device: Device) -> Option<Result<QuantWeight, SynaptixError>> {

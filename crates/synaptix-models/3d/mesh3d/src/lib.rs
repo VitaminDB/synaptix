@@ -7,7 +7,9 @@ pub mod mesh;
 pub mod ops;
 pub mod pack;
 pub mod pbr;
+pub mod render_common;
 pub mod trellis2;
+pub mod ultratex;
 
 pub use dinov3::{DinoV3Config, DinoV3Encoder};
 pub use direct3d_v3::{Direct3dV3Config, Direct3dV3Model, Direct3dV3Params};
@@ -17,4 +19,6 @@ pub use hunyuan_shape::{HunyuanShapeModel, HunyuanShapeParams};
 pub use mesh::{Mesh3dData, MeshLodSet};
 pub use pack::{pack_direct3d_v3, pack_hunyuan_paint, pack_hunyuan_shape, pack_trellis2, pack_vecshape};
 pub use pbr::{load_rgb_file, MaterialProfile, PbrMapSet, synthesize_pbr_maps_gpu};
+pub use image::RgbImage;
 pub use trellis2::{Trellis2Model, Trellis2Params, Trellis2Result};
+pub use ultratex::{pack::pack_ultratex, rebake_ultratex_views_dir, UltraTexModel, UltraTexParams};

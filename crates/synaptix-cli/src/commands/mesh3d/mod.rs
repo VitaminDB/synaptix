@@ -2,10 +2,13 @@ use crate::commands::device;
 use std::path::{Path, PathBuf};
 use synaptix_3d::{
     load_rgb_file, pack_direct3d_v3, pack_hunyuan_paint, pack_hunyuan_shape, pack_trellis2,
-    pack_vecshape, synthesize_pbr_maps_gpu, Direct3dV3Model, Direct3dV3Params, HunyuanPaintModel,
-    HunyuanPaintParams, HunyuanShapeModel, HunyuanShapeParams, MaterialProfile, Mesh3dData,
-    Trellis2Model, Trellis2Params,
+    pack_ultratex, pack_vecshape, synthesize_pbr_maps_gpu, Direct3dV3Model, Direct3dV3Params,
+    HunyuanPaintModel, HunyuanPaintParams, HunyuanShapeModel, HunyuanShapeParams, MaterialProfile,
+    Mesh3dData, PbrTextureSet, Trellis2Model, Trellis2Params, UltraTexModel, UltraTexParams,
+    rebake_ultratex_views_dir,
 };
+use synaptix_bundle::Bundle;
+use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -55,6 +58,46 @@ pub struct PbrArgs {
     pub device: String,
 }
 
+fn is_ultratex_bundle(path: &Path) -> bool {
+    let Ok(b) = Bundle::open(path) else {
+        return false;
+    };
+    b.cdir().find_alive("tensors:lora_albedo").is_some()
+}
+
+fn paint_mesh_dispatch(
+    paint_path: &Path,
+    mesh: &mut Mesh3dData,
+    img: &synaptix_3d::RgbImage,
+    seed: u64,
+    y_up: bool,
+    dev: Device,
+) -> R<PbrTextureSet> {
+    if is_ultratex_bundle(paint_path) {
+        let model = UltraTexModel::open(paint_path, dev)?;
+        Ok(model.paint_mesh(
+            mesh,
+            img,
+            &UltraTexParams {
+                seed,
+                y_up,
+                ..Default::default()
+            },
+        )?)
+    } else {
+        let paint = HunyuanPaintModel::open(paint_path, dev, DType::BF16)?;
+        Ok(paint.paint_mesh(
+            mesh,
+            img,
+            &HunyuanPaintParams {
+                seed,
+                y_up,
+                ..Default::default()
+            },
+        )?)
+    }
+}
+
 pub fn run_pack(args: Pack3dArgs) -> R<()> {
     if let Some(p) = args.output.parent() {
         std::fs::create_dir_all(p)?;
@@ -66,6 +109,7 @@ pub fn run_pack(args: Pack3dArgs) -> R<()> {
         "hunyuan-paint" | "paint" => pack_hunyuan_paint(&args.raw_dir, &args.output)?,
         "hunyuan-shape" | "hunyuan21" => pack_hunyuan_shape(&args.raw_dir, &args.output)?,
         "vecshape" => pack_vecshape(&args.raw_dir, &dino, &args.output)?,
+        "ultratex" | "ultratex-2k" => pack_ultratex(&args.raw_dir, &dino, &args.output)?,
         other => return Err(format!("unknown 3d pack kind: {other}").into()),
     }
     eprintln!("synaptix pack-3d: wrote {}", args.output.display());
@@ -313,22 +357,14 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
 
             let obj_path = args.out_dir.join(format!("{}.obj", args.stem));
             if let Some(p_path) = paint_path {
-                let paint = HunyuanPaintModel::open(&p_path, dev, DType::BF16)?;
-                let pbr = paint.paint_mesh(
-                    &mut mesh,
-                    &img,
-                    &HunyuanPaintParams {
-                        seed: args.seed,
-                        ..Default::default()
-                    },
-                )?;
+                let pbr = paint_mesh_dispatch(&p_path, &mut mesh, &img, args.seed, true, dev)?;
                 pbr.save_dir(&args.out_dir, &args.stem)?;
                 mesh.save_obj_with_mtl(&obj_path, &args.stem)?;
             } else {
                 mesh.save_obj(&obj_path)?;
             }
             eprintln!(
-                "synaptix mesh3d [VecShape -> Direct3D-V3 {} + Paint 2.1]: {} verts, {} tris -> {}",
+                "synaptix mesh3d [VecShape -> Direct3D-V3 {}]: {} verts, {} tris -> {}",
                 args.resolution,
                 mesh.positions.len(),
                 mesh.indices.len() / 3,
@@ -385,6 +421,65 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
             mesh.save_obj_with_mtl(&args.out_dir.join(format!("{}.obj", args.stem)), &args.stem)?;
             eprintln!(
                 "synaptix mesh3d [Hunyuan3D-Paint 2.1]: {} verts, {} tris -> {}",
+                mesh.positions.len(),
+                mesh.indices.len() / 3,
+                args.out_dir.display()
+            );
+        }
+        "ultratex" | "ultratex-paint" | "ultratex-views" => {
+            let mesh_path = args
+                .mesh
+                .as_ref()
+                .ok_or("branch 'ultratex' requires --mesh <path.obj>")?;
+            let mut mesh = Mesh3dData::load_obj(mesh_path)?;
+            let model = UltraTexModel::open(&args.model, dev)?;
+            let view_size = (args.resolution as u32).clamp(512, 2048);
+            let tex_size = if view_size >= 2048 { 4096 } else { 2048 };
+            let save_views_dir = if args.branch.eq_ignore_ascii_case("ultratex-views") {
+                Some(args.out_dir.join(format!("{}_views", args.stem)))
+            } else {
+                None
+            };
+            let params = UltraTexParams {
+                view_size,
+                texture_size: tex_size,
+                steps: args.steps.max(10),
+                seed: args.seed,
+                save_views_dir,
+                ..Default::default()
+            };
+            let pbr = model.paint_mesh(&mut mesh, &img, &params)?;
+            pbr.save_dir(&args.out_dir, &args.stem)?;
+            mesh.save_obj_with_mtl(&args.out_dir.join(format!("{}.obj", args.stem)), &args.stem)?;
+            eprintln!(
+                "synaptix mesh3d [UltraTex {}px -> {}px PBR]: {} verts, {} tris -> {}",
+                view_size,
+                tex_size,
+                mesh.positions.len(),
+                mesh.indices.len() / 3,
+                args.out_dir.display()
+            );
+        }
+        "ultratex-rebake" => {
+            let mesh_path = args
+                .mesh
+                .as_ref()
+                .ok_or("branch 'ultratex-rebake' requires --mesh <path.obj>")?;
+            let mut mesh = Mesh3dData::load_obj(mesh_path)?;
+            let tex_size = (args.resolution as u32).clamp(1024, 4096);
+            let pbr = rebake_ultratex_views_dir(
+                &mut mesh,
+                &args.model,
+                tex_size,
+                MaterialProfile::Gunmetal,
+                true,
+                dev,
+            )?;
+            pbr.save_dir(&args.out_dir, &args.stem)?;
+            mesh.save_obj_with_mtl(&args.out_dir.join(format!("{}.obj", args.stem)), &args.stem)?;
+            eprintln!(
+                "synaptix mesh3d [UltraTex rebake {}px PBR]: {} verts, {} tris -> {}",
+                tex_size,
                 mesh.positions.len(),
                 mesh.indices.len() / 3,
                 args.out_dir.display()
