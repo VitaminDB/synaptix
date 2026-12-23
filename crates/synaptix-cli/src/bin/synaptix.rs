@@ -1459,7 +1459,7 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long, default_value = "asset")]
         stem: String,
-        #[arg(long, default_value = "hunyuan-d3dv3")]
+        #[arg(long, default_value = "vecshape-d3dv3")]
         branch: String,
         #[arg(long)]
         refine_model: Option<PathBuf>,

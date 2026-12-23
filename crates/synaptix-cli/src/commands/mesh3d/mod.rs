@@ -143,7 +143,7 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
     std::fs::create_dir_all(&args.out_dir)?;
 
     match args.branch.to_ascii_lowercase().as_str() {
-        "hunyuan-d3dv3" | "default" | "hq" => {
+        "hunyuan-d3dv3" => {
             let shape_path = if args.model.is_file() {
                 args.model.clone()
             } else {
@@ -309,7 +309,7 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                 args.out_dir.display()
             );
         }
-        "vecshape-d3dv3" => {
+        "vecshape-d3dv3" | "default" | "hq" => {
             let shape_path = if args.model.is_file() {
                 args.model.clone()
             } else {
@@ -326,7 +326,7 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
             } else {
                 args.paint_model
                     .clone()
-                    .or_else(|| resolve_sibling_syn(&shape_path, "hunyuan3d-paint-2.1.syn"))
+                    .or_else(|| resolve_sibling_syn(&shape_path, "ultratex-2k.syn"))
             };
 
             let shape_model = HunyuanShapeModel::open(&shape_path, dev, DType::BF16)?;
