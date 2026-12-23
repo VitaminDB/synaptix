@@ -32,6 +32,7 @@ pub struct HunyuanPaintParams {
     pub guidance_scale: f32,
     pub seed: u64,
     pub profile: MaterialProfile,
+    pub y_up: bool,
 }
 
 impl Default for HunyuanPaintParams {
@@ -44,6 +45,7 @@ impl Default for HunyuanPaintParams {
             guidance_scale: 3.0,
             seed: 42,
             profile: MaterialProfile::Gunmetal,
+            y_up: true,
         }
     }
 }
@@ -248,7 +250,7 @@ impl HunyuanPaintModel {
         let n_views = params.num_views.clamp(1, cameras.len());
         let cameras = &cameras[..n_views];
 
-        let nmesh = normalize_mesh_for_paint(mesh);
+        let nmesh = normalize_mesh_for_paint(mesh, params.y_up);
         let mut norm_views = Vec::with_capacity(n_views);
         let mut pos_views = Vec::with_capacity(n_views);
         let mut depth_views = Vec::with_capacity(n_views);

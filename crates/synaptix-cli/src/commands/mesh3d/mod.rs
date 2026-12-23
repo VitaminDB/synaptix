@@ -216,6 +216,7 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                     &HunyuanPaintParams {
                         steps: args.steps.max(15),
                         seed: args.seed,
+                        y_up: false,
                         ..Default::default()
                     },
                 )?;

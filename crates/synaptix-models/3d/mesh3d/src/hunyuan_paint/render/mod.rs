@@ -47,7 +47,7 @@ fn norm3(a: [f32; 3]) -> [f32; 3] {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
-pub fn normalize_mesh_for_paint(mesh: &Mesh3dData) -> NormalizedPaintMesh {
+pub fn normalize_mesh_for_paint(mesh: &Mesh3dData, y_up: bool) -> NormalizedPaintMesh {
     let scale_factor = 1.15f32;
     let mut rmin = [f32::INFINITY; 3];
     let mut rmax = [f32::NEG_INFINITY; 3];
@@ -60,22 +60,17 @@ pub fn normalize_mesh_for_paint(mesh: &Mesh3dData) -> NormalizedPaintMesh {
     let span_x = rmax[0] - rmin[0];
     let span_y = rmax[1] - rmin[1];
     let span_z = rmax[2] - rmin[2];
-    let mode = if span_z > span_x.max(span_y) {
-        2u8
+    let mut pts: Vec<[f32; 3]> = if y_up {
+        if span_z > span_x * 1.15 {
+            mesh.positions.iter().map(|p| [p[2], p[0], p[1]]).collect()
+        } else {
+            mesh.positions.iter().map(|p| [p[0], -p[2], p[1]]).collect()
+        }
     } else if span_y > span_x {
-        1u8
+        mesh.positions.iter().map(|p| [p[1], -p[0], p[2]]).collect()
     } else {
-        0u8
+        mesh.positions.clone()
     };
-    let mut pts: Vec<[f32; 3]> = mesh
-        .positions
-        .iter()
-        .map(|p| match mode {
-            2 => [p[2], p[0], p[1]],
-            1 => [p[1], -p[0], p[2]],
-            _ => [p[0], p[1], p[2]],
-        })
-        .collect();
 
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
