@@ -150,7 +150,6 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                     &mut mesh,
                     &img,
                     &HunyuanPaintParams {
-                        steps: 15,
                         seed: args.seed,
                         ..Default::default()
                     },
@@ -248,7 +247,6 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                     &mut mesh,
                     &img,
                     &HunyuanPaintParams {
-                        steps: 15,
                         seed: args.seed,
                         ..Default::default()
                     },
@@ -273,8 +271,8 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
             let mut mesh = Mesh3dData::load_obj(mesh_path)?;
             let paint = HunyuanPaintModel::open(&args.model, dev, DType::BF16)?;
             let params = HunyuanPaintParams {
-                view_size: args.resolution as u32,
-                steps: args.steps.max(12),
+                view_size: (args.resolution as u32).clamp(256, 768),
+                steps: args.steps.max(20),
                 seed: args.seed,
                 ..Default::default()
             };

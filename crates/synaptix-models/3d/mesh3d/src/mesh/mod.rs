@@ -1,3 +1,5 @@
+pub mod uv_unwrap;
+
 use crate::error::Result;
 use image::{ImageBuffer, Rgb, RgbImage};
 use std::collections::HashMap;
@@ -57,81 +59,7 @@ impl Mesh3dData {
     }
 
     pub fn unwrap_triplanar_atlas(&mut self) {
-        if self.normals.len() != self.positions.len() {
-            self.recompute_normals();
-        }
-        let mut bmin = [f32::INFINITY; 3];
-        let mut bmax = [f32::NEG_INFINITY; 3];
-        for p in &self.positions {
-            for a in 0..3 {
-                bmin[a] = bmin[a].min(p[a]);
-                bmax[a] = bmax[a].max(p[a]);
-            }
-        }
-        let ext = [
-            (bmax[0] - bmin[0]).max(1e-4),
-            (bmax[1] - bmin[1]).max(1e-4),
-            (bmax[2] - bmin[2]).max(1e-4),
-        ];
-
-        let mut new_pos = Vec::with_capacity(self.indices.len());
-        let mut new_norm = Vec::with_capacity(self.indices.len());
-        let mut new_uv = Vec::with_capacity(self.indices.len());
-        let mut new_idx = Vec::with_capacity(self.indices.len());
-
-        let cell_w = 1.0 / 3.0;
-        let cell_h = 1.0 / 2.0;
-        let pad = 0.015;
-
-        for tri in self.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let p0 = self.positions[i0];
-            let p1 = self.positions[i1];
-            let p2 = self.positions[i2];
-            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            let fn_v = [
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            ];
-            let ax = fn_v[0].abs();
-            let ay = fn_v[1].abs();
-            let az = fn_v[2].abs();
-
-            let (chart, axis) = if ax >= ay && ax >= az {
-                (if fn_v[0] >= 0.0 { 0 } else { 1 }, 0)
-            } else if ay >= ax && ay >= az {
-                (if fn_v[1] >= 0.0 { 2 } else { 3 }, 1)
-            } else {
-                (if fn_v[2] >= 0.0 { 4 } else { 5 }, 2)
-            };
-
-            let cx = (chart % 3) as f32 * cell_w;
-            let cy = (chart / 3) as f32 * cell_h;
-
-            for &vi in &[i0, i1, i2] {
-                let p = self.positions[vi];
-                let (lu, lv) = match axis {
-                    0 => ((p[2] - bmin[2]) / ext[2], (p[1] - bmin[1]) / ext[1]),
-                    1 => ((p[0] - bmin[0]) / ext[0], (p[2] - bmin[2]) / ext[2]),
-                    _ => ((p[0] - bmin[0]) / ext[0], (p[1] - bmin[1]) / ext[1]),
-                };
-                let u = cx + (pad + lu.clamp(0.0, 1.0) * (1.0 - 2.0 * pad)) * cell_w;
-                let v = cy + (pad + lv.clamp(0.0, 1.0) * (1.0 - 2.0 * pad)) * cell_h;
-                let out_i = new_pos.len() as u32;
-                new_pos.push(p);
-                new_norm.push(self.normals[vi]);
-                new_uv.push([u, v]);
-                new_idx.push(out_i);
-            }
-        }
-
-        self.positions = new_pos;
-        self.normals = new_norm;
-        self.uvs = new_uv;
-        self.indices = new_idx;
-        self.recompute_tangents();
+        uv_unwrap::unwrap_non_overlapping_atlas(self);
     }
 
     pub fn recompute_tangents(&mut self) {

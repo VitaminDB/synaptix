@@ -308,7 +308,7 @@ pub fn bake_multiview_albedo_mr(
                 let w0 = ((uv1[0] - px) * (uv2[1] - py) - (uv2[0] - px) * (uv1[1] - py)) * inv_a;
                 let w1 = ((uv2[0] - px) * (uv0[1] - py) - (uv0[0] - px) * (uv2[1] - py)) * inv_a;
                 let w2 = 1.0 - w0 - w1;
-                if w0 < -0.02 || w1 < -0.02 || w2 < -0.02 {
+                if w0 < -0.002 || w1 < -0.002 || w2 < -0.002 {
                     continue;
                 }
                 let pi = (y * tex_size + x) as usize;
@@ -342,44 +342,59 @@ pub fn bake_multiview_albedo_mr(
             let mut sum_m = [0.0f32; 3];
             let mut sum_w = 0.0f32;
 
-            for (vi, cam) in cameras.iter().enumerate() {
-                let b = &bases[vi];
-                let view_dir = [-b.lookat[0], -b.lookat[1], -b.lookat[2]];
-                let ndotv = dot3(n, view_dir).abs();
-                if ndotv <= 0.05 {
-                    continue;
-                }
-                let sp = b.project(p, v_sz_f);
-                let ix = sp[0].floor() as i32;
-                let iy = sp[1].floor() as i32;
-                if ix < 1 || iy < 1 || ix >= v_sz as i32 - 1 || iy >= v_sz as i32 - 1 {
-                    continue;
-                }
-                let mut z_max = f32::NEG_INFINITY;
-                let mut all_inside = true;
-                for dy in -1i32..=1 {
-                    for dx in -1i32..=1 {
-                        let zv = depth_views[vi][(iy + dy) as usize * v_sz + (ix + dx) as usize];
-                        if !zv.is_finite() {
-                            all_inside = false;
-                        } else if zv > z_max {
-                            z_max = zv;
+            for pass in 0..2u8 {
+                for (vi, cam) in cameras.iter().enumerate() {
+                    let b = &bases[vi];
+                    let view_dir = [-b.lookat[0], -b.lookat[1], -b.lookat[2]];
+                    let raw_dot = dot3(n, view_dir);
+                    let ndotv = if pass == 0 {
+                        raw_dot.max(0.0)
+                    } else {
+                        raw_dot.abs()
+                    };
+                    if ndotv <= 0.08 {
+                        continue;
+                    }
+                    let pole_pen = if cam.elev.abs() > 60.0 && n[2].abs() < 0.55 {
+                        0.05
+                    } else {
+                        1.0
+                    };
+                    let sp = b.project(p, v_sz_f);
+                    let ix = sp[0].floor() as i32;
+                    let iy = sp[1].floor() as i32;
+                    if ix < 1 || iy < 1 || ix >= v_sz as i32 - 1 || iy >= v_sz as i32 - 1 {
+                        continue;
+                    }
+                    let mut z_max = f32::NEG_INFINITY;
+                    let mut all_inside = true;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let zv = depth_views[vi][(iy + dy) as usize * v_sz + (ix + dx) as usize];
+                            if !zv.is_finite() {
+                                all_inside = false;
+                            } else if zv > z_max {
+                                z_max = zv;
+                            }
                         }
                     }
+                    let z_center = depth_views[vi][iy as usize * v_sz + ix as usize];
+                    if !z_center.is_finite() || sp[2] > z_max.max(z_center) + 0.010 {
+                        continue;
+                    }
+                    let alb = sample_bilinear_rgb(&albedo_views[vi], sp[0] - 0.5, sp[1] - 0.5);
+                    let mr = sample_bilinear_rgb(&mr_views[vi], sp[0] - 0.5, sp[1] - 0.5);
+                    let edge_w = if all_inside { 1.0 } else { 0.15 };
+                    let w = cam.weight * pole_pen * edge_w * ndotv.powi(4);
+                    for c in 0..3 {
+                        sum_a[c] += alb[c] * w;
+                        sum_m[c] += mr[c] * w;
+                    }
+                    sum_w += w;
                 }
-                let z_center = depth_views[vi][iy as usize * v_sz + ix as usize];
-                if !z_center.is_finite() || sp[2] > z_max.max(z_center) + 0.020 {
-                    continue;
+                if sum_w > 1e-6 {
+                    break;
                 }
-                let alb = sample_bilinear_rgb(&albedo_views[vi], sp[0] - 0.5, sp[1] - 0.5);
-                let mr = sample_bilinear_rgb(&mr_views[vi], sp[0] - 0.5, sp[1] - 0.5);
-                let edge_w = if all_inside { 1.0 } else { 0.15 };
-                let w = cam.weight * edge_w * ndotv.powi(4);
-                for c in 0..3 {
-                    sum_a[c] += alb[c] * w;
-                    sum_m[c] += mr[c] * w;
-                }
-                sum_w += w;
             }
 
             if sum_w > 1e-6 {

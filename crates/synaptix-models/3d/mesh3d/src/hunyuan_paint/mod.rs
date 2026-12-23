@@ -38,7 +38,7 @@ pub struct HunyuanPaintParams {
 impl Default for HunyuanPaintParams {
     fn default() -> Self {
         Self {
-            view_size: 512,
+            view_size: 768,
             texture_size: 2048,
             num_views: 6,
             steps: 20,
@@ -241,9 +241,7 @@ impl HunyuanPaintModel {
         params: &HunyuanPaintParams,
     ) -> Result<PbrTextureSet> {
         let _ng = synaptix_core::grad::NoGradGuard::new();
-        if mesh.uvs.len() != mesh.positions.len() {
-            mesh.unwrap_triplanar_atlas();
-        }
+        mesh.unwrap_triplanar_atlas();
         let vs = (params.view_size.clamp(256, 768) / 64) * 64;
         let lh = (vs / 8) as usize;
         let cameras = default_six_views();
