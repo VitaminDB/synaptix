@@ -39,14 +39,38 @@ impl Tensor {
     }
 
     pub fn randn_seeded<S: IntoShape>(shape: S, seed: u64, device: Device) -> Result<Self> {
-        if !device.is_cpu() {
-            return Err(SynaptixError::Unsupported("randn on non-cpu device"));
+        if device.is_cpu() {
+            let shape = shape.into_shape();
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let dist = rand_distr_normal();
+            let data: Vec<f32> = (0..shape.numel()).map(|_| dist(&mut rng)).collect();
+            return Tensor::from_vec(data, shape, device);
         }
+        Self::randn_seeded_dtype(shape, seed, device, DType::F32)
+    }
+
+    pub fn randn_seeded_dtype<S: IntoShape>(
+        shape: S,
+        seed: u64,
+        device: Device,
+        dtype: DType,
+    ) -> Result<Self> {
         let shape = shape.into_shape();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let dist = rand_distr_normal();
-        let data: Vec<f32> = (0..shape.numel()).map(|_| dist(&mut rng)).collect();
-        Tensor::from_vec(data, shape, device)
+        if !device.is_cpu() {
+            let out_layout = crate::tensor::layout::Layout::contiguous(shape, dtype);
+            let out_bytes = dtype.bytes_for_numel(out_layout.numel());
+            let backend = crate::backend::registry::backend_for(device)?;
+            let mut storage = backend.alloc_uninit(out_bytes, device)?;
+            let stream = crate::stream::Stream::default_for(device)?;
+            backend.randn_seeded((&mut storage, &out_layout), seed, &stream)?;
+            return Ok(Tensor::from_parts(std::sync::Arc::new(storage), out_layout));
+        }
+        let t = Self::randn_seeded(shape, seed, device)?;
+        if dtype == DType::F32 {
+            Ok(t)
+        } else {
+            t.to_dtype(dtype)
+        }
     }
 
     pub fn rand_seeded<S: IntoShape, T: SynaptixScalar>(

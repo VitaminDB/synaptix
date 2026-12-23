@@ -181,29 +181,11 @@ pub fn build_voxel_rope_table(
             }
         }
 
-        let cos_single = Tensor::from_slice(&cos_v, [1, 1, total_tok, head_dim], dev)?;
-        let sin_single = Tensor::from_slice(&sin_v, [1, 1, total_tok, head_dim], dev)?;
-        let cos = Tensor::cat(&[&cos_single, &cos_single], 0)?;
-        let sin = Tensor::cat(&[&sin_single, &sin_single], 0)?;
+        let cos = Tensor::from_slice(&cos_v, [total_tok, head_dim], dev)?;
+        let sin = Tensor::from_slice(&sin_v, [total_tok, head_dim], dev)?;
         table.insert(total_tok, VoxelRopeLevel { cos, sin });
     }
     Ok(table)
-}
-
-fn apply_3d_rope(x: &Tensor, rope: &VoxelRopeLevel) -> Result<Tensor> {
-    let dt = x.dtype();
-    let d = x.dims();
-    let (b, h, l, hd) = (d[0], d[1], d[2], d[3]);
-    let xf = x.to_dtype(DType::F32)?;
-    let pairs = xf.reshape([b, h, l, hd / 2, 2])?;
-    let x_re = pairs.narrow(4, 0, 1)?.contiguous()?;
-    let x_im = pairs.narrow(4, 1, 1)?.contiguous()?;
-    let neg_im = x_im.mul_scalar(-1.0)?;
-    let x_rot = Tensor::cat(&[&neg_im, &x_re], 4)?.contiguous()?.reshape([b, h, l, hd])?;
-    let out = xf
-        .broadcast_mul(&rope.cos)?
-        .add(&x_rot.broadcast_mul(&rope.sin)?)?;
-    Ok(out.to_dtype(dt)?)
 }
 
 fn sdpa(
@@ -216,19 +198,16 @@ fn sdpa(
     let (b, lq, dim) = (q.dims()[0], q.dims()[1], q.dims()[2]);
     let lk = k.dims()[1];
     let hd = dim / heads;
-    let mut qh = q.reshape([b, lq, heads, hd])?.transpose(1, 2)?.contiguous()?;
-    let mut kh = k.reshape([b, lk, heads, hd])?.transpose(1, 2)?.contiguous()?;
-    let vh = v.reshape([b, lk, heads, hd])?.transpose(1, 2)?.contiguous()?;
+    let mut qh = q.reshape([b, lq, heads, hd])?;
+    let mut kh = k.reshape([b, lk, heads, hd])?;
+    let vh = v.reshape([b, lk, heads, hd])?;
     if let Some(r) = rope {
-        qh = apply_3d_rope(&qh, r)?;
-        kh = apply_3d_rope(&kh, r)?;
+        qh = qh.rope_interleaved_fused(&r.cos, &r.sin)?;
+        kh = kh.rope_interleaved_fused(&r.cos, &r.sin)?;
     }
     let scale = (hd as f32).powf(-0.5);
-    let out = qh.flash_attention(&kh, &vh, scale, false)?;
-    Ok(out
-        .transpose(1, 2)?
-        .contiguous()?
-        .reshape([b, lq, dim])?)
+    let out = qh.flash_attention_bshd(&kh, &vh, scale, false)?;
+    Ok(out.reshape([b, lq, dim])?)
 }
 
 fn run_attn(

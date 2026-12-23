@@ -569,6 +569,32 @@ impl CudaBackend {
         )
     }
 
+    pub(super) fn randn_seeded_impl(
+        &self,
+        out: (&mut Storage, &Layout),
+        seed: u64,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (out_st, out_lo) = out;
+        let dtype = out_lo.dtype();
+        let n = out_lo.numel();
+        let out_buf = out_st
+            .as_cuda_mut()
+            .ok_or(SynaptixError::Unsupported("cuda randn_seeded: non-cuda"))?;
+        let ctx = out_buf.device().clone();
+        let ord = out_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let kernels = crate::ops::elementwise::randn::RandnKernels::for_context(&ctx)?;
+        crate::ops::elementwise::randn::randn_normal_u8(
+            &kernels,
+            &stream,
+            out_buf.slice_mut(),
+            n,
+            seed,
+            dtype,
+        )
+    }
+
     pub(super) fn embed_gather_impl(
         &self,
         table: (&Storage, &Layout),

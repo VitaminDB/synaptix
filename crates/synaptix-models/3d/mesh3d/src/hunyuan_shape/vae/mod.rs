@@ -1,8 +1,8 @@
 use crate::error::{Mesh3dError, Result};
-use crate::mesh::Mesh3dData;
-use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req};
+use crate::mesh::{build_surface_nets_mesh, surface_net_cell_pos, Mesh3dData};
+use crate::ops::{linear_proj as linear, linear_proj_res, load_st_opt, load_st_req as load_req};
+use rayon::prelude::*;
 use safetensors::SafeTensors;
-use std::collections::{HashMap, HashSet};
 use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
 use synaptix_core::dtype::DType;
@@ -62,10 +62,10 @@ pub struct ShapeVaeDecoder {
     ln_post_b: Option<Tensor>,
     out_proj_w: Tensor,
     out_proj_b: Tensor,
+    freqs_t: Tensor,
     width: usize,
     heads: usize,
     num_freqs: usize,
-    include_pi: bool,
     pub scale_factor: f32,
     device: Device,
     dtype: DType,
@@ -218,6 +218,8 @@ impl ShapeVaeDecoder {
 
         let q_in_dim = query_proj_w.dims()[1];
         let num_freqs = (q_in_dim / 3 - 1) / 2;
+        let freqs: Vec<f32> = (0..num_freqs).map(|i| (1u32 << i) as f32).collect();
+        let freqs_t = Tensor::from_slice(&freqs, [1, 1, 1, num_freqs], device)?;
         let scale_factor = if is_vecshape {
             bundle
                 .read_file("vae/config.json")
@@ -241,10 +243,10 @@ impl ShapeVaeDecoder {
             ln_post_b,
             out_proj_w,
             out_proj_b,
+            freqs_t,
             width,
             heads,
             num_freqs,
-            include_pi: false,
             scale_factor,
             device,
             dtype,
@@ -263,51 +265,38 @@ impl ShapeVaeDecoder {
             let qkv = linear(&h1, &blk.qkv_w, blk.qkv_b.as_ref())?.reshape([1, n, nh, 3 * hd])?;
             let mut q = qkv.narrow(3, 0, hd)?.contiguous()?;
             let mut k = qkv.narrow(3, hd, hd)?.contiguous()?;
-            let v = qkv.narrow(3, 2 * hd, hd)?.contiguous()?.transpose(1, 2)?.contiguous()?;
+            let v = qkv.narrow(3, 2 * hd, hd)?.contiguous()?;
+            drop(qkv);
             if let (Some(qw), Some(qb)) = (&blk.q_norm_w, &blk.q_norm_b) {
                 q = layer_norm(&q, Some(qw), Some(qb), 1e-6)?;
             }
             if let (Some(kw), Some(kb)) = (&blk.k_norm_w, &blk.k_norm_b) {
                 k = layer_norm(&k, Some(kw), Some(kb), 1e-6)?;
             }
-            let q = q.transpose(1, 2)?.contiguous()?;
-            let k = k.transpose(1, 2)?.contiguous()?;
             let attn = q
-                .flash_attention(&k, &v, scale, false)?
-                .transpose(1, 2)?
-                .contiguous()?
+                .flash_attention_bshd(&k, &v, scale, false)?
                 .reshape([1, n, self.width])?;
-            x = x.add(&linear(&attn, &blk.proj_w, Some(&blk.proj_b))?)?;
+            x = linear_proj_res(&attn, &blk.proj_w, Some(&blk.proj_b), &x)?;
 
             let h2 = layer_norm(&x, Some(&blk.ln2_w), Some(&blk.ln2_b), 1e-6)?;
             let mh = gelu_exact(&linear(&h2, &blk.fc_w, Some(&blk.fc_b))?)?;
-            x = x.add(&linear(&mh, &blk.mlp_proj_w, Some(&blk.mlp_proj_b))?)?;
+            x = linear_proj_res(&mh, &blk.mlp_proj_w, Some(&blk.mlp_proj_b), &x)?;
         }
         Ok(x)
     }
 
-    fn fourier_embed(&self, pts: &[[f32; 3]]) -> Result<Tensor> {
-        let nf = self.num_freqs;
-        let dim = 3 * (2 * nf + 1);
-        let pi_scale = if self.include_pi { std::f32::consts::PI } else { 1.0 };
-        let freqs: Vec<f32> = (0..nf).map(|i| (1u32 << i) as f32 * pi_scale).collect();
-        let mut out = Vec::with_capacity(pts.len() * dim);
-        for &[x, y, z] in pts {
-            out.push(x);
-            out.push(y);
-            out.push(z);
-            for &coord in &[x, y, z] {
-                for &f in &freqs {
-                    out.push((coord * f).sin());
-                }
-            }
-            for &coord in &[x, y, z] {
-                for &f in &freqs {
-                    out.push((coord * f).cos());
-                }
-            }
-        }
-        Ok(Tensor::from_vec(out, [1, pts.len(), dim], self.device)?.to_dtype(self.dtype)?)
+    fn fourier_embed_gpu(&self, pts: &[[f32; 3]]) -> Result<Tensor> {
+        let m = pts.len();
+        let flat: &[f32] = bytemuck::cast_slice(pts);
+        let pts_t = Tensor::from_slice(flat, [1, m, 3], self.device)?;
+        let angles = pts_t
+            .reshape([1, m, 3, 1])?
+            .broadcast_mul(&self.freqs_t)?
+            .reshape([1, m, 3 * self.num_freqs])?;
+        let sin_a = angles.sin()?;
+        let cos_a = angles.cos()?;
+        drop(angles);
+        Ok(Tensor::cat(&[&pts_t, &sin_a, &cos_a], 2)?.to_dtype(self.dtype)?)
     }
 
     fn query_logits_chunked(
@@ -323,23 +312,20 @@ impl ShapeVaeDecoder {
         let mut out = Vec::with_capacity(pts.len());
         for sl in pts.chunks(chunk) {
             let m = sl.len();
-            let emb = self.fourier_embed(sl)?;
+            let emb = self.fourier_embed_gpu(sl)?;
             let qx = linear(&emb, &self.query_proj_w, Some(&self.query_proj_b))?;
             let qn = layer_norm(&qx, Some(&self.cross.ln1_w), Some(&self.cross.ln1_b), 1e-6)?;
             let mut q = linear(&qn, &self.cross.q_w, self.cross.q_b.as_ref())?.reshape([1, m, nh, hd])?;
             if let (Some(qw), Some(qb)) = (&self.cross.q_norm_w, &self.cross.q_norm_b) {
                 q = layer_norm(&q, Some(qw), Some(qb), 1e-6)?;
             }
-            let q = q.transpose(1, 2)?.contiguous()?;
             let attn = q
-                .flash_attention(k_cached, v_cached, scale, false)?
-                .transpose(1, 2)?
-                .contiguous()?
+                .flash_attention_bshd(k_cached, v_cached, scale, false)?
                 .reshape([1, m, self.width])?;
-            let x = qx.add(&linear(&attn, &self.cross.proj_w, Some(&self.cross.proj_b))?)?;
+            let x = linear_proj_res(&attn, &self.cross.proj_w, Some(&self.cross.proj_b), &qx)?;
             let h3 = layer_norm(&x, Some(&self.cross.ln3_w), Some(&self.cross.ln3_b), 1e-6)?;
             let mh = gelu_exact(&linear(&h3, &self.cross.fc_w, Some(&self.cross.fc_b))?)?;
-            let mut x = x.add(&linear(&mh, &self.cross.mlp_proj_w, Some(&self.cross.mlp_proj_b))?)?;
+            let mut x = linear_proj_res(&mh, &self.cross.mlp_proj_w, Some(&self.cross.mlp_proj_b), &x)?;
             if let (Some(lw), Some(lb)) = (&self.ln_post_w, &self.ln_post_b) {
                 x = layer_norm(&x, Some(lw), Some(lb), 1e-5)?;
             }
@@ -371,11 +357,11 @@ impl ShapeVaeDecoder {
         )?;
         let kv = linear(&dn, &self.cross.kv_w, self.cross.kv_b.as_ref())?.reshape([1, n_lat, nh, 2 * hd])?;
         let mut k = kv.narrow(3, 0, hd)?.contiguous()?;
-        let v = kv.narrow(3, hd, hd)?.contiguous()?.transpose(1, 2)?.contiguous()?;
+        let v = kv.narrow(3, hd, hd)?.contiguous()?;
+        drop(kv);
         if let (Some(kw), Some(kb)) = (&self.cross.k_norm_w, &self.cross.k_norm_b) {
             k = layer_norm(&k, Some(kw), Some(kb), 1e-6)?;
         }
-        let k = k.transpose(1, 2)?.contiguous()?;
 
         let mut stages = Vec::new();
         let mut r = octree_resolution.max(64);
@@ -392,6 +378,7 @@ impl ShapeVaeDecoder {
         let n0 = r0 + 1;
         let step0 = (2.0 * box_v) / (r0 as f32);
         let mut pts0 = Vec::with_capacity(n0 * n0 * n0);
+        let mut cur_coords: Vec<(i32, i32, i32)> = Vec::with_capacity(n0 * n0 * n0);
         for ix in 0..n0 {
             let x = -box_v + ix as f32 * step0;
             for iy in 0..n0 {
@@ -399,31 +386,35 @@ impl ShapeVaeDecoder {
                 for iz in 0..n0 {
                     let z = -box_v + iz as f32 * step0;
                     pts0.push([x, y, z]);
+                    cur_coords.push((ix as i32, iy as i32, iz as i32));
                 }
             }
         }
-        let vals0 = self.query_logits_chunked(&pts0, &k, &v, 16_384)?;
+        let mut cur_vals_grid = self.query_logits_chunked(&pts0, &k, &v, 32_768)?;
         let mut cur_res = r0;
-        let mut cur_map: HashMap<(i32, i32, i32), f32> = HashMap::with_capacity(vals0.len());
-        let mut idx = 0usize;
-        for ix in 0..n0 as i32 {
-            for iy in 0..n0 as i32 {
-                for iz in 0..n0 as i32 {
-                    cur_map.insert((ix, iy, iz), vals0[idx]);
-                    idx += 1;
-                }
-            }
-        }
 
         for &next_res in &stages[1..] {
-            let mut active: HashSet<(i32, i32, i32)> = HashSet::new();
-            for (&(ix, iy, iz), &val) in &cur_map {
+            let cn = cur_res + 1;
+            let nn = next_res + 1;
+            let total_next = nn * nn * nn;
+            let mut active_bits = vec![0u64; total_next.div_ceil(64)];
+            let lim = next_res as i32;
+
+            for &(ix, iy, iz) in &cur_coords {
+                let val = cur_vals_grid[(ix as usize * cn + iy as usize) * cn + iz as usize];
+                if val.is_nan() {
+                    continue;
+                }
                 let s0 = (val - mc_level) >= 0.0;
                 let mut near = (val - mc_level).tanh().abs() < 0.95;
                 if !near {
                     for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
-                        if let Some(&nv) = cur_map.get(&(ix + dx, iy + dy, iz + dz)) {
-                            if ((nv - mc_level) >= 0.0) != s0 {
+                        let nx = ix + dx;
+                        let ny = iy + dy;
+                        let nz = iz + dz;
+                        if nx >= 0 && ny >= 0 && nz >= 0 && (nx as usize) < cn && (ny as usize) < cn && (nz as usize) < cn {
+                            let nv = cur_vals_grid[(nx as usize * cn + ny as usize) * cn + nz as usize];
+                            if !nv.is_nan() && ((nv - mc_level) >= 0.0) != s0 {
                                 near = true;
                                 break;
                             }
@@ -434,14 +425,19 @@ impl ShapeVaeDecoder {
                     let bx = ix * 2;
                     let by = iy * 2;
                     let bz = iz * 2;
-                    let lim = next_res as i32;
-                    for dx in -2..=2 {
-                        let nx = (bx + dx).clamp(0, lim);
-                        for dy in -2..=2 {
-                            let ny = (by + dy).clamp(0, lim);
-                            for dz in -2..=2 {
-                                let nz = (bz + dz).clamp(0, lim);
-                                active.insert((nx, ny, nz));
+                    let x0 = (bx - 2).clamp(0, lim) as usize;
+                    let x1 = (bx + 2).clamp(0, lim) as usize;
+                    let y0 = (by - 2).clamp(0, lim) as usize;
+                    let y1 = (by + 2).clamp(0, lim) as usize;
+                    let z0 = (bz - 2).clamp(0, lim) as usize;
+                    let z1 = (bz + 2).clamp(0, lim) as usize;
+                    for nx in x0..=x1 {
+                        let x_off = nx * nn;
+                        for ny in y0..=y1 {
+                            let xy_off = (x_off + ny) * nn;
+                            for nz in z0..=z1 {
+                                let bit_i = xy_off + nz;
+                                active_bits[bit_i >> 6] |= 1u64 << (bit_i & 63);
                             }
                         }
                     }
@@ -449,29 +445,58 @@ impl ShapeVaeDecoder {
             }
 
             let step = (2.0 * box_v) / (next_res as f32);
-            let coords: Vec<(i32, i32, i32)> = active.into_iter().collect();
-            let pts: Vec<[f32; 3]> = coords
-                .iter()
-                .map(|&(ix, iy, iz)| [
-                    -box_v + ix as f32 * step,
-                    -box_v + iy as f32 * step,
-                    -box_v + iz as f32 * step,
-                ])
-                .collect();
-            let vals = self.query_logits_chunked(&pts, &k, &v, 16_384)?;
-            cur_map = HashMap::with_capacity(coords.len());
-            for (c, val) in coords.into_iter().zip(vals.into_iter()) {
-                cur_map.insert(c, val);
+            let mut next_coords = Vec::new();
+            let mut pts = Vec::new();
+            let nn2 = nn * nn;
+            for (wi, &word) in active_bits.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let bit_i = (wi << 6) + tz;
+                    if bit_i >= total_next {
+                        break;
+                    }
+                    let ix = bit_i / nn2;
+                    let rem = bit_i - ix * nn2;
+                    let iy = rem / nn;
+                    let iz = rem - iy * nn;
+                    next_coords.push((ix as i32, iy as i32, iz as i32));
+                    pts.push([
+                        -box_v + ix as f32 * step,
+                        -box_v + iy as f32 * step,
+                        -box_v + iz as f32 * step,
+                    ]);
+                }
             }
+            drop(active_bits);
+
+            let vals = self.query_logits_chunked(&pts, &k, &v, 32_768)?;
+            let mut next_grid = vec![f32::NAN; total_next];
+            for (&(ix, iy, iz), &val) in next_coords.iter().zip(vals.iter()) {
+                next_grid[(ix as usize * nn + iy as usize) * nn + iz as usize] = val;
+            }
+            cur_vals_grid = next_grid;
+            cur_coords = next_coords;
             cur_res = next_res;
         }
 
         let step = (2.0 * box_v) / (cur_res as f32);
-        Ok(crate::mesh::extract_grid_surface_nets(
-            &cur_map,
-            [-box_v, -box_v, -box_v],
-            step,
-            mc_level,
-        ))
+        let side = cur_res + 1;
+        let origin = [-box_v, -box_v, -box_v];
+        let get = |x: i32, y: i32, z: i32| -> Option<f32> {
+            if x < 0 || y < 0 || z < 0 || (x as usize) >= side || (y as usize) >= side || (z as usize) >= side {
+                return None;
+            }
+            let v = cur_vals_grid[(x as usize * side + y as usize) * side + z as usize];
+            if v.is_nan() { None } else { Some(v) }
+        };
+        let cells: Vec<((i32, i32, i32), [f32; 3])> = cur_coords
+            .par_iter()
+            .filter_map(|&(x, y, z)| {
+                surface_net_cell_pos(x, y, z, &get, origin, step, mc_level).map(|p| ((x, y, z), p))
+            })
+            .collect();
+        Ok(build_surface_nets_mesh(cells, get, mc_level))
     }
 }

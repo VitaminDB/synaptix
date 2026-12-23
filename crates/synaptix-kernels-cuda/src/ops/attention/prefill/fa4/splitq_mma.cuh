@@ -135,11 +135,12 @@ __device__ __forceinline__ void fsq_ldmatrix_x4_trans(
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
-template <typename T, int HD, int BM = FSQ_BM, int BN = FSQ_BN, int WARPS = FSQ_WARPS, int STAGES = 1, int PV16 = 0>
+template <typename T, int HD, int BM = FSQ_BM, int BN = FSQ_BN, int WARPS = FSQ_WARPS, int STAGES = 1, int PV16 = 0, int VARLEN = 0>
 __device__ __forceinline__ void flash_splitq_impl(
     const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
     T* __restrict__ out, float scale,
-    int B, int NH, int NKV, int Tq, int Tkv, int causal, int t_stride, int bshd = 0, int window = 0) {
+    int B, int NH, int NKV, int Tq, int Tkv, int causal, int t_stride, int bshd = 0, int window = 0,
+    const unsigned int* __restrict__ tile_meta = nullptr) {
   constexpr int THREADS   = WARPS * 32;
   constexpr int K_STEPS   = HD / 16;
   constexpr int SN_TILES  = BN / 8;
@@ -150,32 +151,61 @@ __device__ __forceinline__ void flash_splitq_impl(
 
   constexpr int KV_LD = HD + 8;
 
-  unsigned int q_tile = blockIdx.x;
-  unsigned int bh     = blockIdx.y;
-  unsigned int b      = bh / NH;
-  unsigned int h      = bh % NH;
   unsigned int tid    = threadIdx.x;
   int warp_id = (int)(tid >> 5);
   int lane    = (int)(tid & 31);
 
-  if ((int)b >= B) return;
-  unsigned int q_base = q_tile * BM;
-  if ((int)q_base >= Tq) return;
-  int q_count = (int)((Tq - (int)q_base) < BM ? (Tq - (int)q_base) : BM);
+  unsigned int h;
+  unsigned int q_base;
+  int q_count;
+  int q_pos_base;
+  size_t q_row_stride;
+  size_t kv_row_stride;
+  size_t kv_base_offset;
+  size_t q_base_offset;
 
-  int n_rep = NH / NKV;
-  unsigned int kv_h = h / n_rep;
-  int q_pos_base = (Tkv >= Tq) ? (Tkv - Tq) : 0;
+  if constexpr (VARLEN) {
+    unsigned int tile_idx = blockIdx.x;
+    h = blockIdx.y;
+    if ((int)tile_idx >= B || (int)h >= NH) return;
+    unsigned int win_start = tile_meta[tile_idx * 3 + 0];
+    unsigned int win_len   = tile_meta[tile_idx * 3 + 1];
+    q_base                 = tile_meta[tile_idx * 3 + 2];
+    Tq  = (int)win_len;
+    Tkv = (int)win_len;
+    if ((int)q_base >= Tq) return;
+    q_count = (int)((Tq - (int)q_base) < BM ? (Tq - (int)q_base) : BM);
+    int n_rep = NH / NKV;
+    unsigned int kv_h = h / n_rep;
+    q_pos_base = 0;
+    q_row_stride  = (size_t)NH * HD;
+    kv_row_stride = (size_t)NKV * HD;
+    kv_base_offset = ((size_t)win_start * NKV + kv_h) * HD;
+    q_base_offset  = ((size_t)win_start * NH + h) * HD;
+  } else {
+    unsigned int q_tile = blockIdx.x;
+    unsigned int bh     = blockIdx.y;
+    unsigned int b      = bh / NH;
+    h                   = bh % NH;
+    if ((int)b >= B) return;
+    q_base = q_tile * BM;
+    if ((int)q_base >= Tq) return;
+    q_count = (int)((Tq - (int)q_base) < BM ? (Tq - (int)q_base) : BM);
 
-  long kv_stride = (t_stride > 0) ? (long)t_stride : (long)Tkv;
-  size_t q_row_stride  = bshd ? (size_t)NH * HD : (size_t)HD;
-  size_t kv_row_stride = bshd ? (size_t)NKV * HD : (size_t)HD;
-  size_t kv_base_offset = bshd
-      ? ((size_t)b * Tkv * NKV + kv_h) * HD
-      : ((size_t)b * NKV + kv_h) * (size_t)kv_stride * HD;
-  size_t q_base_offset = bshd
-      ? ((size_t)b * Tq * NH + h) * HD
-      : ((size_t)b * NH + h) * (size_t)Tq * HD;
+    int n_rep = NH / NKV;
+    unsigned int kv_h = h / n_rep;
+    q_pos_base = (Tkv >= Tq) ? (Tkv - Tq) : 0;
+
+    long kv_stride = (t_stride > 0) ? (long)t_stride : (long)Tkv;
+    q_row_stride  = bshd ? (size_t)NH * HD : (size_t)HD;
+    kv_row_stride = bshd ? (size_t)NKV * HD : (size_t)HD;
+    kv_base_offset = bshd
+        ? ((size_t)b * Tkv * NKV + kv_h) * HD
+        : ((size_t)b * NKV + kv_h) * (size_t)kv_stride * HD;
+    q_base_offset = bshd
+        ? ((size_t)b * Tq * NH + h) * HD
+        : ((size_t)b * NH + h) * (size_t)Tq * HD;
+  }
 
   extern __shared__ unsigned char smem[];
 

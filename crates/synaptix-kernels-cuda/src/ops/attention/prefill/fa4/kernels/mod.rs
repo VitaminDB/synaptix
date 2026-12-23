@@ -28,6 +28,10 @@ pub struct FlashSplitQKernels {
     pub(crate) bf16_hd64_bshd: CudaFunction,
     pub(crate) f16_hd128_bshd: CudaFunction,
     pub(crate) bf16_hd128_bshd: CudaFunction,
+    pub(crate) f16_hd64_varlen_bshd: CudaFunction,
+    pub(crate) bf16_hd64_varlen_bshd: CudaFunction,
+    pub(crate) f16_hd128_varlen_bshd: CudaFunction,
+    pub(crate) bf16_hd128_varlen_bshd: CudaFunction,
     pub(crate) f16_hd64_dev: CudaFunction,
     pub(crate) f16_hd128_dev: CudaFunction,
     pub(crate) f16_hd256_dev: CudaFunction,
@@ -75,6 +79,10 @@ impl FlashSplitQKernels {
         let bf16_hd64_bshd = load_fn(&module, "flash_splitq_bf16_hd64_bshd")?;
         let f16_hd128_bshd = load_fn(&module, "flash_splitq_f16_hd128_bshd")?;
         let bf16_hd128_bshd = load_fn(&module, "flash_splitq_bf16_hd128_bshd")?;
+        let f16_hd64_varlen_bshd = load_fn(&module, "flash_splitq_f16_hd64_varlen_bshd")?;
+        let bf16_hd64_varlen_bshd = load_fn(&module, "flash_splitq_bf16_hd64_varlen_bshd")?;
+        let f16_hd128_varlen_bshd = load_fn(&module, "flash_splitq_f16_hd128_varlen_bshd")?;
+        let bf16_hd128_varlen_bshd = load_fn(&module, "flash_splitq_bf16_hd128_varlen_bshd")?;
         let f16_hd64_dev = load_fn(&module, "flash_splitq_f16_hd64_dev")?;
         let f16_hd128_dev = load_fn(&module, "flash_splitq_f16_hd128_dev")?;
         let f16_hd256_dev = load_fn(&module, "flash_splitq_f16_hd256_dev")?;
@@ -121,6 +129,10 @@ impl FlashSplitQKernels {
             &bf16_hd64_bshd,
             &f16_hd128_bshd,
             &bf16_hd128_bshd,
+            &f16_hd64_varlen_bshd,
+            &bf16_hd64_varlen_bshd,
+            &f16_hd128_varlen_bshd,
+            &bf16_hd128_varlen_bshd,
             &bf16_hd128_win,
             &f16_hd128_win,
             &f16_hd128_win_dev,
@@ -151,6 +163,10 @@ impl FlashSplitQKernels {
             bf16_hd64_bshd,
             f16_hd128_bshd,
             bf16_hd128_bshd,
+            f16_hd64_varlen_bshd,
+            bf16_hd64_varlen_bshd,
+            f16_hd128_varlen_bshd,
+            bf16_hd128_varlen_bshd,
             f16_hd64_dev,
             f16_hd128_dev,
             f16_hd256_dev,

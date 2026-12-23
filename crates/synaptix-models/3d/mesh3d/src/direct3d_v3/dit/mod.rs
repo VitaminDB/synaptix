@@ -1,7 +1,10 @@
 use super::sparse::{pad_head_dim_for_fa4, windowed_flash_attn, SparseRope3D, WindowPartition};
 use super::Direct3dV3Config;
 use crate::error::{Mesh3dError, Result};
-use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req, timestep_embed_sin_cos};
+use crate::ops::{
+    linear_proj as linear, linear_proj_res, load_st_opt, load_st_req as load_req,
+    timestep_embed_sin_cos,
+};
 use safetensors::SafeTensors;
 use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
@@ -19,9 +22,7 @@ struct VoxelDitBlock {
     skip_nb: Option<Tensor>,
     norm1_w: Tensor,
     norm1_b: Tensor,
-    a1_q: Tensor,
-    a1_k: Tensor,
-    a1_v: Tensor,
+    a1_qkv: Tensor,
     a1_q_norm: Tensor,
     a1_k_norm: Tensor,
     a1_out_w: Tensor,
@@ -52,9 +53,7 @@ struct VoxelDecoderBlock {
     compact_unproj_b: Tensor,
     norm1_w: Tensor,
     norm1_b: Tensor,
-    a1_q: Tensor,
-    a1_k: Tensor,
-    a1_v: Tensor,
+    a1_qkv: Tensor,
     a1_q_norm: Tensor,
     a1_k_norm: Tensor,
     a1_out_w: Tensor,
@@ -65,8 +64,10 @@ struct VoxelDecoderBlock {
     mlp_fc1_b: Tensor,
     mlp_fc2_w: Tensor,
     mlp_fc2_b: Tensor,
-    mod_w: Tensor,
-    mod_b: Tensor,
+    mod1_w: Tensor,
+    mod1_b: Tensor,
+    mod2_w: Tensor,
+    mod2_b: Tensor,
 }
 
 pub(crate) struct StageTransformer {
@@ -85,11 +86,37 @@ pub(crate) struct StageTransformer {
     dec_out_b: Tensor,
 }
 
+fn split_mod_weights(
+    mod_w: &Tensor,
+    mod_b: &Tensor,
+    p3: usize,
+    dh: usize,
+    dev: Device,
+) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+    let mut idx1 = Vec::with_capacity(p3 * 2 * dh);
+    let mut idx2 = Vec::with_capacity(p3 * 4 * dh);
+    for p in 0..p3 {
+        let base = (p * 6 * dh) as u32;
+        for c in 0..(2 * dh) as u32 {
+            idx1.push(base + c);
+        }
+        for c in (2 * dh) as u32..(6 * dh) as u32 {
+            idx2.push(base + c);
+        }
+    }
+    let i1 = Tensor::from_slice(&idx1, [idx1.len()], dev)?;
+    let i2 = Tensor::from_slice(&idx2, [idx2.len()], dev)?;
+    let m1_w = mod_w.embed_gather(&i1)?;
+    let m2_w = mod_w.embed_gather(&i2)?;
+    let b_col = mod_b.reshape([mod_b.numel(), 1])?;
+    let m1_b = b_col.embed_gather(&i1)?.reshape([idx1.len()])?;
+    let m2_b = b_col.embed_gather(&i2)?.reshape([idx2.len()])?;
+    Ok((m1_w, m1_b, m2_w, m2_b))
+}
+
 fn split_window_self_attn(
     x: &Tensor,
-    q_w: &Tensor,
-    k_w: &Tensor,
-    v_w: &Tensor,
+    qkv_w: &Tensor,
     q_norm: &Tensor,
     k_norm: &Tensor,
     out_w: &Tensor,
@@ -103,9 +130,11 @@ fn split_window_self_attn(
     let hd = dim / heads;
     let half_h = heads / 2;
 
-    let q = linear(x, q_w, None)?.reshape([n, heads, hd])?;
-    let k = linear(x, k_w, None)?.reshape([n, heads, hd])?;
-    let v = linear(x, v_w, None)?.reshape([n, heads, hd])?;
+    let qkv = linear(x, qkv_w, None)?;
+    let q = qkv.narrow(1, 0, dim)?.contiguous()?.reshape([n, heads, hd])?;
+    let k = qkv.narrow(1, dim, dim)?.contiguous()?.reshape([n, heads, hd])?;
+    let v = qkv.narrow(1, dim * 2, dim)?.contiguous()?.reshape([n, heads, hd])?;
+    drop(qkv);
 
     let q = rms_norm(&rope.apply(&q)?, q_norm, 1e-6)?;
     let k = rms_norm(&rope.apply(&k)?, k_norm, 1e-6)?;
@@ -155,6 +184,10 @@ impl StageTransformer {
         let mut blocks = Vec::with_capacity(cfg.denoiser.depth);
         for i in 0..cfg.denoiser.depth {
             let p = format!("blocks.{i}");
+            let a1_q = load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?;
+            let a1_k = load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?;
+            let a1_v = load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?;
+            let a1_qkv = Tensor::cat(&[&a1_q, &a1_k, &a1_v], 0)?.contiguous()?;
             blocks.push(VoxelDitBlock {
                 skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
                 skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
@@ -162,9 +195,7 @@ impl StageTransformer {
                 skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
                 norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
                 norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
-                a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
-                a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
-                a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
+                a1_qkv,
                 a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
                 a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
                 a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
@@ -194,31 +225,41 @@ impl StageTransformer {
         let dec_out_w = load_req(&st, "decoder.final_layer.linear.weight", dev, dt)?;
         let dec_out_b = load_req(&st, "decoder.final_layer.linear.bias", dev, dt)?;
 
+        let p = cfg.denoiser.patch_size;
+        let p3 = p * p * p;
+        let dh = cfg.denoiser.decoder_hidden_size;
         let mut dec_blocks = Vec::with_capacity(cfg.denoiser.num_decoder_blocks);
         for i in 0..cfg.denoiser.num_decoder_blocks {
-            let p = format!("decoder.res_blocks.{i}");
+            let dp = format!("decoder.res_blocks.{i}");
+            let a1_q = load_req(&st, &format!("{dp}.attn1.to_q.weight"), dev, dt)?;
+            let a1_k = load_req(&st, &format!("{dp}.attn1.to_k.weight"), dev, dt)?;
+            let a1_v = load_req(&st, &format!("{dp}.attn1.to_v.weight"), dev, dt)?;
+            let a1_qkv = Tensor::cat(&[&a1_q, &a1_k, &a1_v], 0)?.contiguous()?;
+            let mod_w = load_req(&st, &format!("{dp}.adaLN_modulation.1.weight"), dev, dt)?;
+            let mod_b = load_req(&st, &format!("{dp}.adaLN_modulation.1.bias"), dev, dt)?;
+            let (mod1_w, mod1_b, mod2_w, mod2_b) = split_mod_weights(&mod_w, &mod_b, p3, dh, dev)?;
             dec_blocks.push(VoxelDecoderBlock {
-                compact_proj_w: load_req(&st, &format!("{p}.compact_proj.weight"), dev, dt)?,
-                compact_proj_b: load_req(&st, &format!("{p}.compact_proj.bias"), dev, dt)?,
-                compact_unproj_w: load_req(&st, &format!("{p}.compact_unproj.weight"), dev, dt)?,
-                compact_unproj_b: load_req(&st, &format!("{p}.compact_unproj.bias"), dev, dt)?,
-                norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
-                norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
-                a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
-                a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
-                a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
-                a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
-                a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
-                a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
-                a1_out_b: load_req(&st, &format!("{p}.attn1.out_proj.bias"), dev, dt)?,
-                norm2_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
-                norm2_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
-                mlp_fc1_w: load_req(&st, &format!("{p}.mlp.fc1.weight"), dev, dt)?,
-                mlp_fc1_b: load_req(&st, &format!("{p}.mlp.fc1.bias"), dev, dt)?,
-                mlp_fc2_w: load_req(&st, &format!("{p}.mlp.fc2.weight"), dev, dt)?,
-                mlp_fc2_b: load_req(&st, &format!("{p}.mlp.fc2.bias"), dev, dt)?,
-                mod_w: load_req(&st, &format!("{p}.adaLN_modulation.1.weight"), dev, dt)?,
-                mod_b: load_req(&st, &format!("{p}.adaLN_modulation.1.bias"), dev, dt)?,
+                compact_proj_w: load_req(&st, &format!("{dp}.compact_proj.weight"), dev, dt)?,
+                compact_proj_b: load_req(&st, &format!("{dp}.compact_proj.bias"), dev, dt)?,
+                compact_unproj_w: load_req(&st, &format!("{dp}.compact_unproj.weight"), dev, dt)?,
+                compact_unproj_b: load_req(&st, &format!("{dp}.compact_unproj.bias"), dev, dt)?,
+                norm1_w: load_req(&st, &format!("{dp}.norm1.weight"), dev, dt)?,
+                norm1_b: load_req(&st, &format!("{dp}.norm1.bias"), dev, dt)?,
+                a1_qkv,
+                a1_q_norm: load_req(&st, &format!("{dp}.attn1.q_norm.weight"), dev, dt)?,
+                a1_k_norm: load_req(&st, &format!("{dp}.attn1.k_norm.weight"), dev, dt)?,
+                a1_out_w: load_req(&st, &format!("{dp}.attn1.out_proj.weight"), dev, dt)?,
+                a1_out_b: load_req(&st, &format!("{dp}.attn1.out_proj.bias"), dev, dt)?,
+                norm2_w: load_req(&st, &format!("{dp}.norm2.weight"), dev, dt)?,
+                norm2_b: load_req(&st, &format!("{dp}.norm2.bias"), dev, dt)?,
+                mlp_fc1_w: load_req(&st, &format!("{dp}.mlp.fc1.weight"), dev, dt)?,
+                mlp_fc1_b: load_req(&st, &format!("{dp}.mlp.fc1.bias"), dev, dt)?,
+                mlp_fc2_w: load_req(&st, &format!("{dp}.mlp.fc2.weight"), dev, dt)?,
+                mlp_fc2_b: load_req(&st, &format!("{dp}.mlp.fc2.bias"), dev, dt)?,
+                mod1_w,
+                mod1_b,
+                mod2_w,
+                mod2_b,
             });
         }
 
@@ -239,11 +280,31 @@ impl StageTransformer {
         })
     }
 
+    pub(crate) fn precompute_cross_kv(&self, cond: &Tensor) -> Result<Vec<(Tensor, Tensor)>> {
+        let h_dim = self.cfg.denoiser.hidden_size;
+        let heads = self.cfg.denoiser.num_heads;
+        let hd = h_dim / heads;
+        let c_seq = cond.dims()[1];
+        let mut out = Vec::with_capacity(self.blocks.len());
+        for blk in &self.blocks {
+            let ck = rms_norm(
+                &linear(cond, &blk.a2_k, None)?.reshape([1, c_seq, heads, hd])?,
+                &blk.a2_k_norm,
+                1e-6,
+            )?;
+            let cv = linear(cond, &blk.a2_v, None)?.reshape([1, c_seq, heads, hd])?;
+            let (ckp, _) = pad_head_dim_for_fa4(&ck)?;
+            let (cvp, _) = pad_head_dim_for_fa4(&cv)?;
+            out.push((ckp, cvp));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn forward(
         &self,
         x_tokens: &Tensor,
         t_val: f32,
-        cond: &Tensor,
+        cross_kv: &[(Tensor, Tensor)],
         rope: &SparseRope3D,
         w0: &WindowPartition,
         w1: &WindowPartition,
@@ -256,7 +317,6 @@ impl StageTransformer {
         let scale = (hd as f32).sqrt().recip();
         let seq = x_tokens.dims()[0];
         let p3 = x_tokens.dims()[1];
-        let c_seq = cond.dims()[1];
 
         let te = timestep_embed_sin_cos(t_val * self.cfg.denoiser.time_factor, h_dim, dev, dt)?;
         let te = gelu_exact(&linear(&te, &self.t_fc1_w, Some(&self.t_fc1_b))?)?;
@@ -289,9 +349,7 @@ impl StageTransformer {
                 .broadcast_add(&sh_msa)?;
             let sa = split_window_self_attn(
                 &h1,
-                &blk.a1_q,
-                &blk.a1_k,
-                &blk.a1_v,
+                &blk.a1_qkv,
                 &blk.a1_q_norm,
                 &blk.a1_k_norm,
                 &blk.a1_out_w,
@@ -308,35 +366,19 @@ impl StageTransformer {
                 &linear(&h2, &blk.a2_q, None)?.reshape([1, seq, heads, hd])?,
                 &blk.a2_q_norm,
                 1e-6,
-            )?
-            .transpose(1, 2)?
-            .contiguous()?;
-            let ck = rms_norm(
-                &linear(cond, &blk.a2_k, None)?.reshape([1, c_seq, heads, hd])?,
-                &blk.a2_k_norm,
-                1e-6,
-            )?
-            .transpose(1, 2)?
-            .contiguous()?;
-            let cv = linear(cond, &blk.a2_v, None)?
-                .reshape([1, c_seq, heads, hd])?
-                .transpose(1, 2)?
-                .contiguous()?;
-            let (cq, phd) = pad_head_dim_for_fa4(&cq)?;
-            let (ck, _) = pad_head_dim_for_fa4(&ck)?;
-            let (cv, _) = pad_head_dim_for_fa4(&cv)?;
-            let ca = cq
-                .flash_attention(&ck, &cv, scale, false)?;
+            )?;
+            let (cqp, phd) = pad_head_dim_for_fa4(&cq)?;
+            drop(cq);
+            let (ckp, cvp) = &cross_kv[li];
+            let ca = cqp.flash_attention_bshd(ckp, cvp, scale, false)?;
+            drop(cqp);
             let ca = if phd != hd {
                 ca.narrow(3, 0, hd)?.contiguous()?
             } else {
                 ca
             };
-            let ca = ca
-                .transpose(1, 2)?
-                .contiguous()?
-                .reshape([seq, h_dim])?;
-            s = s.add(&linear(&ca, &blk.a2_out_w, Some(&blk.a2_out_b))?)?;
+            let ca = ca.reshape([seq, h_dim])?;
+            s = linear_proj_res(&ca, &blk.a2_out_w, Some(&blk.a2_out_b), &s)?;
 
             let h3 = layer_norm(&s, Some(&blk.norm3_w), Some(&blk.norm3_b), 1e-6)?
                 .broadcast_mul(&sc_mlp.add_scalar(1.0)?)?
@@ -354,7 +396,7 @@ impl StageTransformer {
         let dh = self.cfg.denoiser.decoder_hidden_size;
         let s_act = silu(&s)?;
         drop(s);
-        let chunk_sz = 4096usize;
+        let chunk_sz = 8_192usize;
         let mut vox_parts = Vec::with_capacity(seq.div_ceil(chunk_sz));
         let mut start = 0usize;
         while start < seq {
@@ -375,9 +417,9 @@ impl StageTransformer {
                 let len = (seq - st).min(chunk_sz);
                 let sc = s_act.narrow(0, st, len)?.contiguous()?;
                 let vc = vox.narrow(0, st, len)?.contiguous()?;
-                let m = linear(&sc, &db.mod_w, Some(&db.mod_b))?.reshape([len, p3, 6, dh])?;
-                let sh1 = m.narrow(2, 0, 1)?.contiguous()?.reshape([len, p3, dh])?;
-                let sc1 = m.narrow(2, 1, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let m1 = linear(&sc, &db.mod1_w, Some(&db.mod1_b))?.reshape([len, p3, 2, dh])?;
+                let sh1 = m1.narrow(2, 0, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let sc1 = m1.narrow(2, 1, 1)?.contiguous()?.reshape([len, p3, dh])?;
                 let vn1 = layer_norm(&vc, Some(&db.norm1_w), Some(&db.norm1_b), 1e-6)?
                     .mul(&sc1.add_scalar(1.0)?)?
                     .add(&sh1)?;
@@ -395,9 +437,7 @@ impl StageTransformer {
 
             let att = split_window_self_attn(
                 &comp,
-                &db.a1_q,
-                &db.a1_k,
-                &db.a1_v,
+                &db.a1_qkv,
                 &db.a1_q_norm,
                 &db.a1_k_norm,
                 &db.a1_out_w,
@@ -416,11 +456,11 @@ impl StageTransformer {
                 let sc = s_act.narrow(0, st, len)?.contiguous()?;
                 let vc = vox.narrow(0, st, len)?.contiguous()?;
                 let ac = att.narrow(0, st, len)?.contiguous()?;
-                let m = linear(&sc, &db.mod_w, Some(&db.mod_b))?.reshape([len, p3, 6, dh])?;
-                let gt1 = m.narrow(2, 2, 1)?.contiguous()?.reshape([len, p3, dh])?;
-                let sh2 = m.narrow(2, 3, 1)?.contiguous()?.reshape([len, p3, dh])?;
-                let sc2 = m.narrow(2, 4, 1)?.contiguous()?.reshape([len, p3, dh])?;
-                let gt2 = m.narrow(2, 5, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let m2 = linear(&sc, &db.mod2_w, Some(&db.mod2_b))?.reshape([len, p3, 4, dh])?;
+                let gt1 = m2.narrow(2, 0, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let sh2 = m2.narrow(2, 1, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let sc2 = m2.narrow(2, 2, 1)?.contiguous()?.reshape([len, p3, dh])?;
+                let gt2 = m2.narrow(2, 3, 1)?.contiguous()?.reshape([len, p3, dh])?;
                 let unp = linear(&ac, &db.compact_unproj_w, Some(&db.compact_unproj_b))?
                     .reshape([len, p3, dh])?;
                 let res = vc.add(&unp.mul(&gt1)?)?;

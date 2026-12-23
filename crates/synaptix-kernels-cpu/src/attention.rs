@@ -1547,6 +1547,83 @@ pub fn flash_attention_bshd(
     dense_attention(q, k, v, out, scale, causal, 0, None, true)
 }
 
+pub fn flash_attention_varlen_bshd(
+    q: (&Storage, &Layout),
+    k: (&Storage, &Layout),
+    v: (&Storage, &Layout),
+    tile_meta: (&Storage, &Layout),
+    out: (&mut Storage, &Layout),
+    scale: f32,
+    _stream: &Stream,
+) -> Result<()> {
+    let (q_st, q_lo) = q;
+    let (k_st, k_lo) = k;
+    let (v_st, v_lo) = v;
+    let (m_st, m_lo) = tile_meta;
+    let (o_st, o_lo) = out;
+    let dt = q_lo.dtype();
+    check_float(dt, "cpu flash_varlen: q")?;
+    if q_lo.dims().len() != 3 || k_lo.dims() != q_lo.dims() || v_lo.dims() != q_lo.dims() || o_lo.dims() != q_lo.dims() {
+        return Err(SynaptixError::Unsupported("cpu flash_varlen: shape"));
+    }
+    if m_lo.dtype() != DType::U32 || m_lo.dims().len() != 2 || m_lo.dims()[1] != 3 {
+        return Err(SynaptixError::Unsupported("cpu flash_varlen: tile_meta"));
+    }
+    let (n_tok, h, d) = (q_lo.dims()[0], q_lo.dims()[1], q_lo.dims()[2]);
+    let total = n_tok * h * d;
+    let mut qv = vec![0.0f32; total];
+    let mut kv = vec![0.0f32; total];
+    let mut vv = vec![0.0f32; total];
+    to_f32(dt, cpu(q_st, "cpu flash_varlen: q")?.as_bytes(), q_lo.byte_offset(), &mut qv)?;
+    to_f32(dt, cpu(k_st, "cpu flash_varlen: k")?.as_bytes(), k_lo.byte_offset(), &mut kv)?;
+    to_f32(dt, cpu(v_st, "cpu flash_varlen: v")?.as_bytes(), v_lo.byte_offset(), &mut vv)?;
+    let m_bytes = &cpu(m_st, "cpu flash_varlen: meta")?.as_bytes()[m_lo.byte_offset()..];
+    let num_tiles = m_lo.dims()[0];
+    let mut out_f = vec![0.0f32; total];
+    for t in 0..num_tiles {
+        let base = t * 12;
+        let ws = u32::from_le_bytes(m_bytes[base..base + 4].try_into().unwrap()) as usize;
+        let wl = u32::from_le_bytes(m_bytes[base + 4..base + 8].try_into().unwrap()) as usize;
+        let qb = u32::from_le_bytes(m_bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+        let qe = (qb + 64).min(wl);
+        for head in 0..h {
+            for qi in qb..qe {
+                let q_off = ((ws + qi) * h + head) * d;
+                let mut mx = f32::NEG_INFINITY;
+                let mut scores = vec![0.0f32; wl];
+                for ki in 0..wl {
+                    let k_off = ((ws + ki) * h + head) * d;
+                    let mut dot = 0.0f32;
+                    for c in 0..d {
+                        dot += qv[q_off + c] * kv[k_off + c];
+                    }
+                    let s = dot * scale;
+                    scores[ki] = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                for c in 0..d {
+                    let mut acc = 0.0f32;
+                    for ki in 0..wl {
+                        let v_off = ((ws + ki) * h + head) * d;
+                        acc += scores[ki] * vv[v_off + c];
+                    }
+                    out_f[q_off + c] = acc * inv;
+                }
+            }
+        }
+    }
+    let o_buf = cpu_mut(o_st, "cpu flash_varlen: out")?;
+    from_f32(dt, &out_f, o_buf.as_bytes_mut(), o_lo.byte_offset())
+}
+
 fn mxfp8_attention(
     q: (&Storage, &Layout),
     k: (&Storage, &Layout),

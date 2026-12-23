@@ -167,6 +167,105 @@ pub fn flash_splitq_u8(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn flash_splitq_varlen_bshd_u8(
+    kernels: &FlashSplitQKernels,
+    stream: &Arc<CudaStream>,
+    q: &CudaSlice<u8>,
+    k: &CudaSlice<u8>,
+    v: &CudaSlice<u8>,
+    out: &mut CudaSlice<u8>,
+    tile_meta: &CudaSlice<u8>,
+    n_tok: usize,
+    num_tiles: u32,
+    nh: u32,
+    nkv: u32,
+    d: u32,
+    scale: f32,
+    dtype: DType,
+) -> Result<()> {
+    if n_tok == 0 || num_tiles == 0 || nh == 0 {
+        return Ok(());
+    }
+    if nkv == 0 || nh % nkv != 0 {
+        return Err(SynaptixError::Cuda(format!(
+            "flash_splitq_varlen: NH={nh} must be a multiple of NKV={nkv}"
+        )));
+    }
+    let func = match (dtype, d) {
+        (DType::F16, 64) => &kernels.f16_hd64_varlen_bshd,
+        (DType::BF16, 64) => &kernels.bf16_hd64_varlen_bshd,
+        (DType::F16, 128) => &kernels.f16_hd128_varlen_bshd,
+        (DType::BF16, 128) => &kernels.bf16_hd128_varlen_bshd,
+        _ => {
+            return Err(SynaptixError::Unsupported(
+                "flash_splitq_varlen_bshd: requires F16/BF16 and HD in {64, 128}",
+            ))
+        }
+    };
+    let shared_bytes: u32 = 4 * BN * (d + 8) * 2;
+    let cfg = LaunchConfig {
+        grid_dim: (num_tiles, nh, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: shared_bytes,
+    };
+    let esz = (dtype.size_in_bits() / 8) as usize;
+    let q_n = n_tok * (nh as usize) * (d as usize);
+    let kv_n = n_tok * (nkv as usize) * (d as usize);
+    let meta_n = (num_tiles as usize) * 3;
+    let (nt_i, nh_i, nkv_i) = (num_tiles as i32, nh as i32, nkv as i32);
+    let meta_v = unsafe {
+        tile_meta
+            .slice(0..meta_n * 4)
+            .transmute::<u32>(meta_n)
+            .ok_or_else(|| SynaptixError::Cuda("flash_splitq_varlen: transmute meta".into()))?
+    };
+    macro_rules! run {
+        ($t:ty) => {{
+            let q_v = unsafe {
+                q.slice(0..q_n * esz)
+                    .transmute::<$t>(q_n)
+                    .ok_or_else(|| SynaptixError::Cuda("flash_splitq_varlen: transmute q".into()))?
+            };
+            let k_v = unsafe {
+                k.slice(0..kv_n * esz)
+                    .transmute::<$t>(kv_n)
+                    .ok_or_else(|| SynaptixError::Cuda("flash_splitq_varlen: transmute k".into()))?
+            };
+            let v_v = unsafe {
+                v.slice(0..kv_n * esz)
+                    .transmute::<$t>(kv_n)
+                    .ok_or_else(|| SynaptixError::Cuda("flash_splitq_varlen: transmute v".into()))?
+            };
+            let mut o_s = out.slice_mut(0..q_n * esz);
+            let mut o_v = unsafe {
+                o_s.transmute_mut::<$t>(q_n)
+                    .ok_or_else(|| SynaptixError::Cuda("flash_splitq_varlen: transmute out".into()))?
+            };
+            let mut bld = stream.launch_builder(func);
+            bld.arg(&q_v)
+                .arg(&k_v)
+                .arg(&v_v)
+                .arg(&mut o_v)
+                .arg(&meta_v)
+                .arg(&scale)
+                .arg(&nt_i)
+                .arg(&nh_i)
+                .arg(&nkv_i);
+            unsafe {
+                bld.launch(cfg)
+                    .map_err(|e| SynaptixError::Cuda(format!("launch flash_splitq_varlen: {e:?}")))?;
+            }
+        }};
+    }
+    match dtype {
+        DType::F16 => run!(f16),
+        DType::BF16 => run!(bf16),
+        _ => return Err(SynaptixError::Unsupported("flash_splitq_varlen: dtype (F16/BF16)")),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn flash_splitq_window_u8(
     kernels: &FlashSplitQKernels,
     stream: &Arc<CudaStream>,

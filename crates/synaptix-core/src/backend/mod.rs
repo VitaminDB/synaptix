@@ -1360,8 +1360,6 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("flash_attention_window_dev не поддержан этим backend"))
     }
 
-    /// Flash-attention в layout [B,S,H,D] (head-минорный) — image-attn без
-    /// permute+contiguous транспоза. Default Unsupported → caller fallback.
     #[allow(clippy::too_many_arguments)]
     fn flash_attention_bshd(
         &self,
@@ -1374,6 +1372,29 @@ pub trait Backend: Send + Sync + 'static {
         _stream: &Stream,
     ) -> Result<()> {
         Err(SynaptixError::Unsupported("flash_attention_bshd не поддержан этим backend"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_varlen_bshd(
+        &self,
+        _q: (&Storage, &Layout),
+        _k: (&Storage, &Layout),
+        _v: (&Storage, &Layout),
+        _tile_meta: (&Storage, &Layout),
+        _out: (&mut Storage, &Layout),
+        _scale: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("flash_attention_varlen_bshd"))
+    }
+
+    fn randn_seeded(
+        &self,
+        _out: (&mut Storage, &Layout),
+        _seed: u64,
+        _stream: &Stream,
+    ) -> Result<()> {
+        Err(SynaptixError::Unsupported("randn_seeded"))
     }
 
     /// In-place scatter-write нового `src` `[B, nkv, T_new, hd]` (contiguous) в

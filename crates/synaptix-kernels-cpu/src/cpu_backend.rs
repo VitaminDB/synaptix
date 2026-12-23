@@ -495,6 +495,19 @@ impl Backend for CpuBackend {
         attention::flash_attention_bshd(q, k, v, out, scale, causal, stream)
     }
 
+    fn flash_attention_varlen_bshd(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        tile_meta: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        stream: &Stream,
+    ) -> Result<()> {
+        attention::flash_attention_varlen_bshd(q, k, v, tile_meta, out, scale, stream)
+    }
+
     fn flash_attention_dev(
         &self,
         q: (&Storage, &Layout),

@@ -577,6 +577,75 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn flash_attention_varlen_bshd_impl(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        tile_meta: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        let (q_st, q_lo) = q;
+        let (k_st, k_lo) = k;
+        let (v_st, v_lo) = v;
+        let (m_st, m_lo) = tile_meta;
+        let (out_st, _out_lo) = out;
+        let dtype = q_lo.dtype();
+        if !matches!(dtype, DType::F16 | DType::BF16)
+            || k_lo.dtype() != dtype
+            || v_lo.dtype() != dtype
+            || m_lo.dtype() != DType::U32
+        {
+            return Err(SynaptixError::Unsupported("flash_varlen_bshd: dtype"));
+        }
+        if q_lo.dims().len() != 3 || k_lo.dims().len() != 3 || v_lo.dims().len() != 3 || m_lo.dims().len() != 2 || m_lo.dims()[1] != 3 {
+            return Err(SynaptixError::Unsupported("flash_varlen_bshd: rank/shape"));
+        }
+        let (n_tok, h, d) = (q_lo.dims()[0], q_lo.dims()[1], q_lo.dims()[2]);
+        let hkv = k_lo.dims()[1];
+        if !(d == 64 || d == 128) || k_lo.dims()[0] != n_tok || k_lo.dims()[2] != d || v_lo.dims() != k_lo.dims() {
+            return Err(SynaptixError::Unsupported("flash_varlen_bshd: shape/HD"));
+        }
+        if hkv == 0 || h % hkv != 0 {
+            return Err(SynaptixError::Unsupported("flash_varlen_bshd: GQA"));
+        }
+        if !q_lo.is_contiguous() || !k_lo.is_contiguous() || !v_lo.is_contiguous() || !m_lo.is_contiguous() {
+            return Err(SynaptixError::NonContiguous);
+        }
+        if q_lo.offset() != 0 || k_lo.offset() != 0 || v_lo.offset() != 0 || m_lo.offset() != 0 {
+            return Err(SynaptixError::Unsupported("flash_varlen_bshd: nonzero offset"));
+        }
+        let num_tiles = m_lo.dims()[0];
+        let q_buf = q_st.as_cuda().ok_or(SynaptixError::Unsupported("flash_varlen_bshd: q non-cuda"))?;
+        let k_buf = k_st.as_cuda().ok_or(SynaptixError::Unsupported("flash_varlen_bshd: k non-cuda"))?;
+        let v_buf = v_st.as_cuda().ok_or(SynaptixError::Unsupported("flash_varlen_bshd: v non-cuda"))?;
+        let m_buf = m_st.as_cuda().ok_or(SynaptixError::Unsupported("flash_varlen_bshd: meta non-cuda"))?;
+        let ctx = q_buf.device().clone();
+        let ord = q_buf.ordinal();
+        let stream = synaptix_core::device::cuda::default_stream(ord)?;
+        let out_buf = out_st.as_cuda_mut().ok_or(SynaptixError::Unsupported("flash_varlen_bshd: out non-cuda"))?;
+        let kernels = crate::ops::attention::prefill::fa4::FlashSplitQKernels::for_context(&ctx)?;
+        crate::ops::attention::prefill::fa4::flash_splitq_varlen_bshd_u8(
+            &kernels,
+            &stream,
+            q_buf.slice(),
+            k_buf.slice(),
+            v_buf.slice(),
+            out_buf.slice_mut(),
+            m_buf.slice(),
+            n_tok,
+            num_tiles as u32,
+            h as u32,
+            hkv as u32,
+            d as u32,
+            scale,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn flash_attention_mxfp8kv_impl(
         &self,
         q: (&Storage, &Layout),

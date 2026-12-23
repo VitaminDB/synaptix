@@ -1024,6 +1024,26 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.flash_attention_bshd_impl(q, k, v, out, scale, causal, _stream)
     }
+    fn flash_attention_varlen_bshd(
+        &self,
+        q: (&Storage, &Layout),
+        k: (&Storage, &Layout),
+        v: (&Storage, &Layout),
+        tile_meta: (&Storage, &Layout),
+        out: (&mut Storage, &Layout),
+        scale: f32,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.flash_attention_varlen_bshd_impl(q, k, v, tile_meta, out, scale, _stream)
+    }
+    fn randn_seeded(
+        &self,
+        out: (&mut Storage, &Layout),
+        seed: u64,
+        _stream: &Stream,
+    ) -> Result<()> {
+        self.randn_seeded_impl(out, seed, _stream)
+    }
     fn kv_append(
         &self,
         dst: (&mut Storage, &Layout),

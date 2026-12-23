@@ -241,17 +241,22 @@ impl Direct3dV3Model {
                 self.device,
             )?;
 
+            let cond_kv = stage.precompute_cross_kv(&cond)?;
+            let uncond_kv = stage.precompute_cross_kv(&uncond)?;
+            drop(cond);
+            drop(uncond);
+
             let mut z = randn_seeded(&[n_tok, p3], params.seed, self.device, self.dtype)?;
             let steps = params.steps.max(1);
             for s in 0..steps {
                 let t0 = (s as f32) / (steps as f32);
                 let t1 = ((s + 1) as f32) / (steps as f32);
-                let x_cond = stage.forward(&z, t0, &cond, &rope, &w0, &w1)?;
+                let x_cond = stage.forward(&z, t0, &cond_kv, &rope, &w0, &w1)?;
                 let x0 = if t0 < params.cfg_interval.1
                     && (params.cfg_interval.0 == 0.0 || t0 > params.cfg_interval.0)
                     && params.guidance_scale > 1.01
                 {
-                    let x_uncond = stage.forward(&z, t0, &uncond, &rope, &w0, &w1)?;
+                    let x_uncond = stage.forward(&z, t0, &uncond_kv, &rope, &w0, &w1)?;
                     x_uncond.add(&x_cond.sub(&x_uncond)?.mul_scalar(params.guidance_scale)?)?
                 } else {
                     x_cond

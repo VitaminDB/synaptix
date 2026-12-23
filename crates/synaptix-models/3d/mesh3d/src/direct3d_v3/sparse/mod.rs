@@ -1,8 +1,8 @@
 use crate::error::Result;
-use crate::mesh::Mesh3dData;
-use std::collections::{HashMap, HashSet};
+use crate::mesh::{build_surface_nets_mesh, surface_net_cell_pos, Mesh3dData};
+use rayon::prelude::*;
+use std::collections::HashSet;
 use synaptix_core::device::Device;
-use synaptix_core::dtype::DType;
 use synaptix_core::tensor::Tensor;
 
 pub struct WindowPartition {
@@ -11,6 +11,7 @@ pub struct WindowPartition {
     pub seq_lens: Vec<usize>,
     pub fwd_t: Tensor,
     pub bwd_t: Tensor,
+    pub tile_meta: Tensor,
 }
 
 pub fn calc_window_partition(
@@ -41,7 +42,7 @@ pub fn calc_window_partition(
         let key = (wx * nw_y as i64 + wy) * nw_z as i64 + wz;
         keys.push((key, i));
     }
-    keys.sort_by_key(|&(k, i)| (k, i));
+    keys.sort_unstable_by_key(|&(k, i)| (k, i));
 
     let mut fwd = Vec::with_capacity(n);
     let mut bwd = vec![0u32; n];
@@ -57,14 +58,31 @@ pub fn calc_window_partition(
             *last += 1;
         }
     }
+
+    let mut meta_v: Vec<u32> = Vec::with_capacity(seq_lens.len() * 6);
+    let mut off = 0u32;
+    for &sl in &seq_lens {
+        let sl_u = sl as u32;
+        let mut qb = 0u32;
+        while qb < sl_u {
+            meta_v.push(off);
+            meta_v.push(sl_u);
+            meta_v.push(qb);
+            qb += 64;
+        }
+        off += sl_u;
+    }
+    let num_tiles = meta_v.len() / 3;
     let fwd_t = Tensor::from_slice(&fwd, [n], dev)?;
     let bwd_t = Tensor::from_slice(&bwd, [n], dev)?;
+    let tile_meta = Tensor::from_slice(&meta_v, [num_tiles, 3], dev)?;
     Ok(WindowPartition {
         fwd,
         bwd,
         seq_lens,
         fwd_t,
         bwd_t,
+        tile_meta,
     })
 }
 
@@ -78,48 +96,40 @@ impl SparseRope3D {
         let n = coords.len();
         let half = head_dim / 2;
         let freq_dim = half / 3;
-        let mut freqs = Vec::with_capacity(freq_dim);
-        for i in 0..freq_dim {
-            freqs.push(1.0f32 / 10000.0f32.powf(i as f32 / freq_dim as f32));
-        }
-        let mut cos_v = vec![1.0f32; n * half];
-        let mut sin_v = vec![0.0f32; n * half];
-        for (idx, &[x, y, z]) in coords.iter().enumerate() {
-            let base = idx * half;
-            for (axis, &c_val) in [x as f32, y as f32, z as f32].iter().enumerate() {
-                let off = base + axis * freq_dim;
-                for (fi, &fr) in freqs.iter().enumerate() {
-                    let ang = c_val * fr;
-                    cos_v[off + fi] = ang.cos();
-                    sin_v[off + fi] = ang.sin();
+        let freqs: Vec<f32> = (0..freq_dim)
+            .map(|i| 1.0f32 / 10000.0f32.powf(i as f32 / freq_dim as f32))
+            .collect();
+        let mut cos_v = vec![1.0f32; n * head_dim];
+        let mut sin_v = vec![0.0f32; n * head_dim];
+        cos_v
+            .par_chunks_exact_mut(head_dim)
+            .zip(sin_v.par_chunks_exact_mut(head_dim))
+            .zip(coords.par_iter())
+            .for_each(|((c_row, s_row), &[x, y, z])| {
+                for (axis, &c_val) in [x as f32, y as f32, z as f32].iter().enumerate() {
+                    let pair_off = axis * freq_dim;
+                    for (fi, &fr) in freqs.iter().enumerate() {
+                        let ang = c_val * fr;
+                        let (sv, cv) = ang.sin_cos();
+                        let j = (pair_off + fi) * 2;
+                        c_row[j] = cv;
+                        c_row[j + 1] = cv;
+                        s_row[j] = sv;
+                        s_row[j + 1] = sv;
+                    }
                 }
-            }
-        }
-        let cos = Tensor::from_slice(&cos_v, [n, 1, half], dev)?;
-        let sin = Tensor::from_slice(&sin_v, [n, 1, half], dev)?;
+            });
+        let cos = Tensor::from_slice(&cos_v, [n, head_dim], dev)?;
+        let sin = Tensor::from_slice(&sin_v, [n, head_dim], dev)?;
         Ok(Self { cos, sin })
     }
 
     pub fn apply(&self, x: &Tensor) -> Result<Tensor> {
-        let dt = x.dtype();
         let d = x.dims();
         let (n, h, hd) = (d[0], d[1], d[2]);
-        let half = hd / 2;
-        let xf = x.to_dtype(DType::F32)?.reshape([n, h, half, 2])?;
-        let re = xf.narrow(3, 0, 1)?.contiguous()?.reshape([n, h, half])?;
-        let im = xf.narrow(3, 1, 1)?.contiguous()?.reshape([n, h, half])?;
-        let o_re = re
-            .broadcast_mul(&self.cos)?
-            .sub(&im.broadcast_mul(&self.sin)?)?
-            .reshape([n, h, half, 1])?;
-        let o_im = re
-            .broadcast_mul(&self.sin)?
-            .add(&im.broadcast_mul(&self.cos)?)?
-            .reshape([n, h, half, 1])?;
-        Ok(Tensor::cat(&[&o_re, &o_im], 3)?
-            .contiguous()?
-            .reshape([n, h, hd])?
-            .to_dtype(dt)?)
+        Ok(x.reshape([1, n, h, hd])?
+            .rope_interleaved_fused(&self.cos, &self.sin)?
+            .reshape([n, h, hd])?)
     }
 }
 
@@ -160,59 +170,27 @@ pub fn windowed_flash_attn(
     let k_ord = k.reshape([n, h * hd])?.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
     let v_ord = v.reshape([n, h * hd])?.embed_gather(&part.fwd_t)?.reshape([n, h, hd])?;
 
-    let mut chunks = Vec::with_capacity(part.seq_lens.len());
-    let mut off = 0usize;
-    for &sl in &part.seq_lens {
-        if sl == 1 {
-            let vw = v_ord.narrow(0, off, 1)?.contiguous()?.reshape([1, h * hd])?;
-            chunks.push(vw);
-            off += 1;
-            continue;
-        }
-        let qw = q_ord
-            .narrow(0, off, sl)?
-            .contiguous()?
-            .reshape([1, sl, h, hd])?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let kw = k_ord
-            .narrow(0, off, sl)?
-            .contiguous()?
-            .reshape([1, sl, h, hd])?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let vw = v_ord
-            .narrow(0, off, sl)?
-            .contiguous()?
-            .reshape([1, sl, h, hd])?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let (qwp, phd) = pad_head_dim_for_fa4(&qw)?;
-        drop(qw);
-        let (kwp, _) = pad_head_dim_for_fa4(&kw)?;
-        drop(kw);
-        let (vwp, _) = pad_head_dim_for_fa4(&vw)?;
-        drop(vw);
-        let ow = qwp.flash_attention(&kwp, &vwp, scale, false)?;
-        drop(qwp);
-        drop(kwp);
-        drop(vwp);
-        let ow = if phd != hd {
-            ow.narrow(3, 0, hd)?.contiguous()?
-        } else {
-            ow
-        };
-        let ow = ow.transpose(1, 2)?.contiguous()?.reshape([sl, h * hd])?;
-        chunks.push(ow);
-        off += sl;
-    }
+    let (qp, phd) = pad_head_dim_for_fa4(&q_ord)?;
     drop(q_ord);
+    let (kp, _) = pad_head_dim_for_fa4(&k_ord)?;
     drop(k_ord);
+    let (vp, _) = pad_head_dim_for_fa4(&v_ord)?;
     drop(v_ord);
-    let refs: Vec<&Tensor> = chunks.iter().collect();
-    let cat_ord = Tensor::cat(&refs, 0)?;
-    drop(chunks);
-    Ok(cat_ord.embed_gather(&part.bwd_t)?.reshape([n, h, hd])?)
+
+    let out_p = qp.flash_attention_varlen_bshd(&kp, &vp, &part.tile_meta, scale)?;
+    drop(qp);
+    drop(kp);
+    drop(vp);
+
+    let out_ord = if phd != hd {
+        out_p.narrow(2, 0, hd)?.contiguous()?
+    } else {
+        out_p
+    };
+    Ok(out_ord
+        .reshape([n, h * hd])?
+        .embed_gather(&part.bwd_t)?
+        .reshape([n, h, hd])?)
 }
 
 pub fn voxelize_mesh_patches(
@@ -288,7 +266,7 @@ pub fn voxelize_mesh_patches(
 
         if occupied.len() <= max_tokens || scale < 1.0 / (resolution as f32 - 1.0) {
             let mut coords: Vec<[i32; 3]> = occupied.into_iter().collect();
-            coords.sort();
+            coords.sort_unstable();
             if coords.len() > max_tokens {
                 coords.truncate(max_tokens);
             }
@@ -307,20 +285,55 @@ pub fn extract_sparse_sdf_surface_nets(
 ) -> Mesh3dData {
     let p3 = patch_size * patch_size * patch_size;
     let ps = patch_size as i32;
-    let mut sdf_map: HashMap<(i32, i32, i32), f32> = HashMap::with_capacity(coords.len() * p3 / 2);
-
+    let grid = (resolution / patch_size).max(1);
+    let res_i = resolution as i32;
+    let mut patch_lut = vec![u32::MAX; grid * grid * grid];
     for (pi, &[px, py, pz]) in coords.iter().enumerate() {
-        let base = pi * p3;
-        for lx in 0..patch_size {
-            for ly in 0..patch_size {
-                for lz in 0..patch_size {
-                    let v = sdf_patches[base + (lx * patch_size + ly) * patch_size + lz];
-                    sdf_map.insert((px * ps + lx as i32, py * ps + ly as i32, pz * ps + lz as i32), v);
-                }
-            }
+        if px >= 0 && py >= 0 && pz >= 0 && (px as usize) < grid && (py as usize) < grid && (pz as usize) < grid {
+            patch_lut[(px as usize * grid + py as usize) * grid + pz as usize] = pi as u32;
         }
     }
 
+    let get_sdf = |x: i32, y: i32, z: i32| -> Option<f32> {
+        if x < 0 || y < 0 || z < 0 || x >= res_i || y >= res_i || z >= res_i {
+            return None;
+        }
+        let px = (x / ps) as usize;
+        let py = (y / ps) as usize;
+        let pz = (z / ps) as usize;
+        let pi = patch_lut[(px * grid + py) * grid + pz];
+        if pi == u32::MAX {
+            return None;
+        }
+        let lx = (x % ps) as usize;
+        let ly = (y % ps) as usize;
+        let lz = (z % ps) as usize;
+        Some(sdf_patches[pi as usize * p3 + (lx * patch_size + ly) * patch_size + lz])
+    };
+
     let inv_r = 1.0 / resolution as f32;
-    crate::mesh::extract_grid_surface_nets(&sdf_map, [-0.5, -0.5, -0.5], inv_r, iso)
+    let origin = [-0.5f32, -0.5, -0.5];
+
+    let cells: Vec<((i32, i32, i32), [f32; 3])> = coords
+        .par_iter()
+        .flat_map_iter(|&[px, py, pz]| {
+            let mut local = Vec::new();
+            let bx = px * ps;
+            let by = py * ps;
+            let bz = pz * ps;
+            for lx in 0..ps {
+                for ly in 0..ps {
+                    for lz in 0..ps {
+                        let (x, y, z) = (bx + lx, by + ly, bz + lz);
+                        if let Some(pos) = surface_net_cell_pos(x, y, z, &get_sdf, origin, inv_r, iso) {
+                            local.push(((x, y, z), pos));
+                        }
+                    }
+                }
+            }
+            local
+        })
+        .collect();
+
+    build_surface_nets_mesh(cells, get_sdf, iso)
 }

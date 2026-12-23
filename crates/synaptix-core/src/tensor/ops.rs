@@ -3427,6 +3427,37 @@ impl Tensor {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
+    pub fn flash_attention_varlen_bshd(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        tile_meta: &Tensor,
+        scale: f32,
+    ) -> Result<Self> {
+        if self.rank() != 3 || k.rank() != 3 || v.rank() != 3 {
+            return Err(SynaptixError::Unsupported("flash_varlen_bshd: rank != 3"));
+        }
+        let q = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let k_c = if k.is_contiguous() { k.clone() } else { k.contiguous()? };
+        let v_c = if v.is_contiguous() { v.clone() } else { v.contiguous()? };
+        let m_c = if tile_meta.is_contiguous() { tile_meta.clone() } else { tile_meta.contiguous()? };
+        let out_layout = Layout::contiguous(Shape::new(q.dims().to_vec()), self.dtype());
+        let out_bytes = self.dtype().bytes_for_numel(out_layout.numel());
+        let backend = registry::backend_for(self.device())?;
+        let mut storage = backend.alloc_uninit(out_bytes, self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        backend.flash_attention_varlen_bshd(
+            (&q.storage, &q.layout),
+            (&k_c.storage, &k_c.layout),
+            (&v_c.storage, &v_c.layout),
+            (&m_c.storage, &m_c.layout),
+            (&mut storage, &out_layout),
+            scale,
+            &stream,
+        )?;
+        Ok(Tensor::from_parts(Arc::new(storage), out_layout))
+    }
+
     /// Групповой RMS одним ядром: `self` `[.., groups·group]`, `w` `[groups·group]`.
     pub fn group_rms_fused(&self, w: &Tensor, group: usize, eps: f32) -> Result<Self> {
         let last = *self.dims().last().ok_or(SynaptixError::Unsupported("group_rms: скаляр"))?;

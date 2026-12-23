@@ -1,5 +1,8 @@
 use crate::error::{Mesh3dError, Result};
-use crate::ops::{linear_proj as linear, load_st_opt, load_st_req as load_req, timestep_embed_sin_cos};
+use crate::ops::{
+    linear_proj as linear, linear_proj_res, load_st_opt, load_st_req as load_req,
+    timestep_embed_sin_cos,
+};
 use safetensors::SafeTensors;
 use synaptix_bundle::Bundle;
 use synaptix_core::device::Device;
@@ -52,6 +55,11 @@ impl FeedForwardWeights {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let h = gelu_exact(&linear(x, &self.fc1_w, Some(&self.fc1_b))?)?;
         linear(&h, &self.fc2_w, Some(&self.fc2_b))
+    }
+
+    fn forward_res(&self, x: &Tensor, residual: &Tensor) -> Result<Tensor> {
+        let h = gelu_exact(&linear(x, &self.fc1_w, Some(&self.fc1_b))?)?;
+        linear_proj_res(&h, &self.fc2_w, Some(&self.fc2_b), residual)
     }
 }
 
@@ -161,9 +169,7 @@ struct ShapeDitBlock {
     skip_nb: Option<Tensor>,
     norm1_w: Tensor,
     norm1_b: Tensor,
-    a1_q: Tensor,
-    a1_k: Tensor,
-    a1_v: Tensor,
+    a1_qkv: Tensor,
     a1_q_norm: Tensor,
     a1_k_norm: Tensor,
     a1_out_w: Tensor,
@@ -171,8 +177,7 @@ struct ShapeDitBlock {
     norm2_w: Tensor,
     norm2_b: Tensor,
     a2_q: Tensor,
-    a2_k: Tensor,
-    a2_v: Tensor,
+    a2_kv: Tensor,
     a2_q_norm: Tensor,
     a2_k_norm: Tensor,
     a2_out_w: Tensor,
@@ -221,6 +226,13 @@ impl HunyuanShapeDit {
                     break;
                 }
                 let ffn = BlockFfn::Dense(FeedForwardWeights::load(&st, &format!("{p}.ff"), dev, dt)?);
+                let a1_q = load_req(&st, &format!("{p}.self_attn.query.weight"), dev, dt)?;
+                let a1_k = load_req(&st, &format!("{p}.self_attn.key.weight"), dev, dt)?;
+                let a1_v = load_req(&st, &format!("{p}.self_attn.value.weight"), dev, dt)?;
+                let a1_qkv = Tensor::cat(&[&a1_q, &a1_k, &a1_v], 0)?.contiguous()?;
+                let a2_k = load_req(&st, &format!("{p}.cross_attn.key.weight"), dev, dt)?;
+                let a2_v = load_req(&st, &format!("{p}.cross_attn.value.weight"), dev, dt)?;
+                let a2_kv = Tensor::cat(&[&a2_k, &a2_v], 0)?.contiguous()?;
                 blocks.push(ShapeDitBlock {
                     skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
                     skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
@@ -228,9 +240,7 @@ impl HunyuanShapeDit {
                     skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
                     norm1_w: load_req(&st, &format!("{p}.norm0.weight"), dev, dt)?,
                     norm1_b: load_req(&st, &format!("{p}.norm0.bias"), dev, dt)?,
-                    a1_q: load_req(&st, &format!("{p}.self_attn.query.weight"), dev, dt)?,
-                    a1_k: load_req(&st, &format!("{p}.self_attn.key.weight"), dev, dt)?,
-                    a1_v: load_req(&st, &format!("{p}.self_attn.value.weight"), dev, dt)?,
+                    a1_qkv,
                     a1_q_norm: load_req(&st, &format!("{p}.self_attn.query_norm.weight"), dev, dt)?,
                     a1_k_norm: load_req(&st, &format!("{p}.self_attn.key_norm.weight"), dev, dt)?,
                     a1_out_w: load_req(&st, &format!("{p}.self_attn.output.weight"), dev, dt)?,
@@ -238,8 +248,7 @@ impl HunyuanShapeDit {
                     norm2_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
                     norm2_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
                     a2_q: load_req(&st, &format!("{p}.cross_attn.query.weight"), dev, dt)?,
-                    a2_k: load_req(&st, &format!("{p}.cross_attn.key.weight"), dev, dt)?,
-                    a2_v: load_req(&st, &format!("{p}.cross_attn.value.weight"), dev, dt)?,
+                    a2_kv,
                     a2_q_norm: load_req(&st, &format!("{p}.cross_attn.query_norm.weight"), dev, dt)?,
                     a2_k_norm: load_req(&st, &format!("{p}.cross_attn.key_norm.weight"), dev, dt)?,
                     a2_out_w: load_req(&st, &format!("{p}.cross_attn.output.weight"), dev, dt)?,
@@ -258,6 +267,13 @@ impl HunyuanShapeDit {
                 } else {
                     BlockFfn::Dense(FeedForwardWeights::load(&st, &format!("{p}.mlp"), dev, dt)?)
                 };
+                let a1_q = load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?;
+                let a1_k = load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?;
+                let a1_v = load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?;
+                let a1_qkv = Tensor::cat(&[&a1_q, &a1_k, &a1_v], 0)?.contiguous()?;
+                let a2_k = load_req(&st, &format!("{p}.attn2.to_k.weight"), dev, dt)?;
+                let a2_v = load_req(&st, &format!("{p}.attn2.to_v.weight"), dev, dt)?;
+                let a2_kv = Tensor::cat(&[&a2_k, &a2_v], 0)?.contiguous()?;
                 blocks.push(ShapeDitBlock {
                     skip_w: load_st_opt(&st, &format!("{p}.skip_linear.weight"), dev, dt)?,
                     skip_b: load_st_opt(&st, &format!("{p}.skip_linear.bias"), dev, dt)?,
@@ -265,9 +281,7 @@ impl HunyuanShapeDit {
                     skip_nb: load_st_opt(&st, &format!("{p}.skip_norm.bias"), dev, dt)?,
                     norm1_w: load_req(&st, &format!("{p}.norm1.weight"), dev, dt)?,
                     norm1_b: load_req(&st, &format!("{p}.norm1.bias"), dev, dt)?,
-                    a1_q: load_req(&st, &format!("{p}.attn1.to_q.weight"), dev, dt)?,
-                    a1_k: load_req(&st, &format!("{p}.attn1.to_k.weight"), dev, dt)?,
-                    a1_v: load_req(&st, &format!("{p}.attn1.to_v.weight"), dev, dt)?,
+                    a1_qkv,
                     a1_q_norm: load_req(&st, &format!("{p}.attn1.q_norm.weight"), dev, dt)?,
                     a1_k_norm: load_req(&st, &format!("{p}.attn1.k_norm.weight"), dev, dt)?,
                     a1_out_w: load_req(&st, &format!("{p}.attn1.out_proj.weight"), dev, dt)?,
@@ -275,8 +289,7 @@ impl HunyuanShapeDit {
                     norm2_w: load_req(&st, &format!("{p}.norm2.weight"), dev, dt)?,
                     norm2_b: load_req(&st, &format!("{p}.norm2.bias"), dev, dt)?,
                     a2_q: load_req(&st, &format!("{p}.attn2.to_q.weight"), dev, dt)?,
-                    a2_k: load_req(&st, &format!("{p}.attn2.to_k.weight"), dev, dt)?,
-                    a2_v: load_req(&st, &format!("{p}.attn2.to_v.weight"), dev, dt)?,
+                    a2_kv,
                     a2_q_norm: load_req(&st, &format!("{p}.attn2.q_norm.weight"), dev, dt)?,
                     a2_k_norm: load_req(&st, &format!("{p}.attn2.k_norm.weight"), dev, dt)?,
                     a2_out_w: load_req(&st, &format!("{p}.attn2.out_proj.weight"), dev, dt)?,
@@ -365,72 +378,36 @@ impl HunyuanShapeDit {
             }
 
             let h1 = layer_norm(&s, Some(&blk.norm1_w), Some(&blk.norm1_b), 1e-6)?;
-            let q1_raw = linear(&h1, &blk.a1_q, None)?;
-            let k1_raw = linear(&h1, &blk.a1_k, None)?;
-            let v1_raw = linear(&h1, &blk.a1_v, None)?;
-            let qkv1 = Tensor::cat(&[&q1_raw, &k1_raw, &v1_raw], 2)?
-                .contiguous()?
-                .reshape([bsz, seq, nh, 3 * hd])?;
-            let q1 = rms_norm(
-                &qkv1.narrow(3, 0, hd)?.contiguous()?.transpose(1, 2)?.contiguous()?,
-                &blk.a1_q_norm,
-                1e-6,
-            )?;
-            let k1 = rms_norm(
-                &qkv1.narrow(3, hd, hd)?.contiguous()?.transpose(1, 2)?.contiguous()?,
-                &blk.a1_k_norm,
-                1e-6,
-            )?;
-            let v1 = qkv1
-                .narrow(3, 2 * hd, hd)?
-                .contiguous()?
-                .transpose(1, 2)?
-                .contiguous()?;
+            let qkv1 = linear(&h1, &blk.a1_qkv, None)?.reshape([bsz, seq, nh, 3 * hd])?;
+            let q1 = rms_norm(&qkv1.narrow(3, 0, hd)?.contiguous()?, &blk.a1_q_norm, 1e-6)?;
+            let k1 = rms_norm(&qkv1.narrow(3, hd, hd)?.contiguous()?, &blk.a1_k_norm, 1e-6)?;
+            let v1 = qkv1.narrow(3, 2 * hd, hd)?.contiguous()?;
+            drop(qkv1);
             let a1 = q1
-                .flash_attention(&k1, &v1, scale, false)?
-                .transpose(1, 2)?
-                .contiguous()?
+                .flash_attention_bshd(&k1, &v1, scale, false)?
                 .reshape([bsz, seq, h_dim])?;
-            s = s.add(&linear(&a1, &blk.a1_out_w, Some(&blk.a1_out_b))?)?;
+            s = linear_proj_res(&a1, &blk.a1_out_w, Some(&blk.a1_out_b), &s)?;
 
             let h2 = layer_norm(&s, Some(&blk.norm2_w), Some(&blk.norm2_b), 1e-6)?;
             let q2 = rms_norm(
                 &linear(&h2, &blk.a2_q, None)?.reshape([bsz, seq, nh, hd])?,
                 &blk.a2_q_norm,
                 1e-6,
-            )?
-            .transpose(1, 2)?
-            .contiguous()?;
-            let k2_raw = linear(cond, &blk.a2_k, None)?;
-            let v2_raw = linear(cond, &blk.a2_v, None)?;
-            let kv2 = Tensor::cat(&[&k2_raw, &v2_raw], 2)?
-                .contiguous()?
-                .reshape([bsz, c_seq, nh, 2 * hd])?;
-            let k2 = rms_norm(
-                &kv2.narrow(3, 0, hd)?.contiguous()?,
-                &blk.a2_k_norm,
-                1e-6,
-            )?
-            .transpose(1, 2)?
-            .contiguous()?;
-            let v2 = kv2
-                .narrow(3, hd, hd)?
-                .contiguous()?
-                .transpose(1, 2)?
-                .contiguous()?;
+            )?;
+            let kv2 = linear(cond, &blk.a2_kv, None)?.reshape([bsz, c_seq, nh, 2 * hd])?;
+            let k2 = rms_norm(&kv2.narrow(3, 0, hd)?.contiguous()?, &blk.a2_k_norm, 1e-6)?;
+            let v2 = kv2.narrow(3, hd, hd)?.contiguous()?;
+            drop(kv2);
             let a2 = q2
-                .flash_attention(&k2, &v2, scale, false)?
-                .transpose(1, 2)?
-                .contiguous()?
+                .flash_attention_bshd(&k2, &v2, scale, false)?
                 .reshape([bsz, seq, h_dim])?;
-            s = s.add(&linear(&a2, &blk.a2_out_w, Some(&blk.a2_out_b))?)?;
+            s = linear_proj_res(&a2, &blk.a2_out_w, Some(&blk.a2_out_b), &s)?;
 
             let h3 = layer_norm(&s, Some(&blk.norm3_w), Some(&blk.norm3_b), 1e-6)?;
-            let ffn_out = match &blk.ffn {
-                BlockFfn::Dense(ff) => ff.forward(&h3)?,
-                BlockFfn::Moe(moe) => moe.forward(&h3)?,
+            s = match &blk.ffn {
+                BlockFfn::Dense(ff) => ff.forward_res(&h3, &s)?,
+                BlockFfn::Moe(moe) => s.add(&moe.forward(&h3)?)?,
             };
-            s = s.add(&ffn_out)?;
 
             if li < half_depth {
                 skips.push(s.clone());

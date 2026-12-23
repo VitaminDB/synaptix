@@ -419,6 +419,31 @@ __global__ void FSQ_BOUNDS flash_splitq_bf16_hd128_bshd(
   flash_splitq_impl<__nv_bfloat16, 128>(q, k, v, out, scale, B, NH, NKV, Tq, Tkv, causal, t_stride, 1);
 }
 
+__global__ void FSQ_BOUNDS flash_splitq_f16_hd64_varlen_bshd(
+    const __half* q, const __half* k, const __half* v, __half* out,
+    const unsigned int* tile_meta, float scale, int num_tiles, int NH, int NKV) {
+  flash_splitq_impl<__half, 64, FSQ_BM, FSQ_BN, FSQ_WARPS, 2, 0, 1>(
+      q, k, v, out, scale, num_tiles, NH, NKV, 0, 0, 0, 0, 1, 0, tile_meta);
+}
+__global__ void FSQ_BOUNDS flash_splitq_bf16_hd64_varlen_bshd(
+    const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* out,
+    const unsigned int* tile_meta, float scale, int num_tiles, int NH, int NKV) {
+  flash_splitq_impl<__nv_bfloat16, 64, FSQ_BM, FSQ_BN, FSQ_WARPS, 2, 0, 1>(
+      q, k, v, out, scale, num_tiles, NH, NKV, 0, 0, 0, 0, 1, 0, tile_meta);
+}
+__global__ void FSQ_BOUNDS flash_splitq_f16_hd128_varlen_bshd(
+    const __half* q, const __half* k, const __half* v, __half* out,
+    const unsigned int* tile_meta, float scale, int num_tiles, int NH, int NKV) {
+  flash_splitq_impl<__half, 128, FSQ_BM, FSQ_BN, FSQ_WARPS, 2, 0, 1>(
+      q, k, v, out, scale, num_tiles, NH, NKV, 0, 0, 0, 0, 1, 0, tile_meta);
+}
+__global__ void FSQ_BOUNDS flash_splitq_bf16_hd128_varlen_bshd(
+    const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* out,
+    const unsigned int* tile_meta, float scale, int num_tiles, int NH, int NKV) {
+  flash_splitq_impl<__nv_bfloat16, 128, FSQ_BM, FSQ_BN, FSQ_WARPS, 2, 0, 1>(
+      q, k, v, out, scale, num_tiles, NH, NKV, 0, 0, 0, 0, 1, 0, tile_meta);
+}
+
 __global__ void FSQ_BOUNDS flash_splitq_bf16_hd128_win(
     const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
     __nv_bfloat16* out, float scale,
