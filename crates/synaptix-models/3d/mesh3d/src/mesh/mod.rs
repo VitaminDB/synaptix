@@ -202,7 +202,12 @@ impl Mesh3dData {
         }
         let mut directed: HashMap<(u32, u32), bool> = HashMap::new();
         let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut existing_tris: std::collections::HashSet<[u32; 3]> =
+            std::collections::HashSet::with_capacity(self.indices.len() / 3);
         for tri in self.indices.chunks_exact(3) {
+            let mut key_tri = [tri[0], tri[1], tri[2]];
+            key_tri.sort_unstable();
+            existing_tris.insert(key_tri);
             for k in 0..3 {
                 let a = tri[k];
                 let b = tri[(k + 1) % 3];
@@ -263,7 +268,14 @@ impl Mesh3dData {
                     continue;
                 }
                 if loop_v.len() == 3 {
-                    self.indices.extend_from_slice(&[loop_v[0], loop_v[1], loop_v[2]]);
+                    let mut kt = [loop_v[0], loop_v[1], loop_v[2]];
+                    kt.sort_unstable();
+                    if existing_tris.contains(&kt) {
+                        continue;
+                    }
+                    existing_tris.insert(kt);
+                    self.indices
+                        .extend_from_slice(&[loop_v[0], loop_v[1], loop_v[2]]);
                     added = true;
                 } else {
                     let mut c = [0.0f32; 3];
@@ -284,7 +296,8 @@ impl Mesh3dData {
                     }
                     let n = loop_v.len();
                     for i in 0..n {
-                        self.indices.extend_from_slice(&[loop_v[i], loop_v[(i + 1) % n], cid]);
+                        self.indices
+                            .extend_from_slice(&[loop_v[i], loop_v[(i + 1) % n], cid]);
                     }
                     added = true;
                 }
@@ -1105,7 +1118,7 @@ pub fn extract_grid_surface_nets(
         uvs: Vec::new(),
         indices,
     };
+    mesh.fill_small_holes(32);
     mesh.recompute_normals();
-    mesh.unwrap_triplanar_atlas();
     mesh
 }

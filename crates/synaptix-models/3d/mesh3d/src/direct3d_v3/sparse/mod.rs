@@ -203,54 +203,63 @@ pub fn voxelize_mesh_patches(
         .max(bmax[1] - bmin[1])
         .max(bmax[2] - bmin[2])
         .max(1e-5);
-    let norm_scale = 1.9 / ext;
-    let res_f = resolution as f32;
+    let base_scale = 1.9 / ext;
+    let res_f = (resolution - 1) as f32;
+    let res_max = resolution as i32 - 1;
     let ps = patch_size as i32;
+    let dilate = 2i32;
 
-    let mut occupied: HashSet<[i32; 3]> = HashSet::new();
-    let to_vox = |p: [f32; 3]| -> [f32; 3] {
-        [
-            (((p[0] - ctr[0]) * norm_scale) * 0.5 + 0.5) * res_f,
-            (((p[1] - ctr[1]) * norm_scale) * 0.5 + 0.5) * res_f,
-            (((p[2] - ctr[2]) * norm_scale) * 0.5 + 0.5) * res_f,
-        ]
-    };
+    let mut scale = 1.0f32;
+    loop {
+        let norm_scale = base_scale * scale;
+        let mut occupied: HashSet<[i32; 3]> = HashSet::new();
+        let to_vox = |p: [f32; 3]| -> [f32; 3] {
+            [
+                (((p[0] - ctr[0]) * norm_scale) * 0.5 + 0.5) * res_f,
+                (((p[1] - ctr[1]) * norm_scale) * 0.5 + 0.5) * res_f,
+                (((p[2] - ctr[2]) * norm_scale) * 0.5 + 0.5) * res_f,
+            ]
+        };
 
-    for tri in mesh.indices.chunks_exact(3) {
-        let v0 = to_vox(mesh.positions[tri[0] as usize]);
-        let v1 = to_vox(mesh.positions[tri[1] as usize]);
-        let v2 = to_vox(mesh.positions[tri[2] as usize]);
-        let tmin = [
-            v0[0].min(v1[0]).min(v2[0]),
-            v0[1].min(v1[1]).min(v2[1]),
-            v0[2].min(v1[2]).min(v2[2]),
-        ];
-        let tmax = [
-            v0[0].max(v1[0]).max(v2[0]),
-            v0[1].max(v1[1]).max(v2[1]),
-            v0[2].max(v1[2]).max(v2[2]),
-        ];
-        let px0 = ((tmin[0].floor() as i32).clamp(0, resolution as i32 - 1) / ps).clamp(0, grid - 1);
-        let px1 = (((tmax[0].ceil() as i32 + 1).clamp(0, resolution as i32 - 1)) / ps).clamp(0, grid - 1);
-        let py0 = ((tmin[1].floor() as i32).clamp(0, resolution as i32 - 1) / ps).clamp(0, grid - 1);
-        let py1 = (((tmax[1].ceil() as i32 + 1).clamp(0, resolution as i32 - 1)) / ps).clamp(0, grid - 1);
-        let pz0 = ((tmin[2].floor() as i32).clamp(0, resolution as i32 - 1) / ps).clamp(0, grid - 1);
-        let pz1 = (((tmax[2].ceil() as i32 + 1).clamp(0, resolution as i32 - 1)) / ps).clamp(0, grid - 1);
-        for px in px0..=px1 {
-            for py in py0..=py1 {
-                for pz in pz0..=pz1 {
-                    occupied.insert([px, py, pz]);
+        for tri in mesh.indices.chunks_exact(3) {
+            let v0 = to_vox(mesh.positions[tri[0] as usize]);
+            let v1 = to_vox(mesh.positions[tri[1] as usize]);
+            let v2 = to_vox(mesh.positions[tri[2] as usize]);
+            let tmin = [
+                v0[0].min(v1[0]).min(v2[0]),
+                v0[1].min(v1[1]).min(v2[1]),
+                v0[2].min(v1[2]).min(v2[2]),
+            ];
+            let tmax = [
+                v0[0].max(v1[0]).max(v2[0]),
+                v0[1].max(v1[1]).max(v2[1]),
+                v0[2].max(v1[2]).max(v2[2]),
+            ];
+            let px0 = (((tmin[0].floor() as i32 - dilate).clamp(0, res_max)) / ps).clamp(0, grid - 1);
+            let px1 = (((tmax[0].ceil() as i32 + dilate).clamp(0, res_max)) / ps).clamp(0, grid - 1);
+            let py0 = (((tmin[1].floor() as i32 - dilate).clamp(0, res_max)) / ps).clamp(0, grid - 1);
+            let py1 = (((tmax[1].ceil() as i32 + dilate).clamp(0, res_max)) / ps).clamp(0, grid - 1);
+            let pz0 = (((tmin[2].floor() as i32 - dilate).clamp(0, res_max)) / ps).clamp(0, grid - 1);
+            let pz1 = (((tmax[2].ceil() as i32 + dilate).clamp(0, res_max)) / ps).clamp(0, grid - 1);
+            for px in px0..=px1 {
+                for py in py0..=py1 {
+                    for pz in pz0..=pz1 {
+                        occupied.insert([px, py, pz]);
+                    }
                 }
             }
         }
-    }
 
-    let mut coords: Vec<[i32; 3]> = occupied.into_iter().collect();
-    coords.sort();
-    if coords.len() > max_tokens {
-        coords.truncate(max_tokens);
+        if occupied.len() <= max_tokens || scale < 1.0 / (resolution as f32 - 1.0) {
+            let mut coords: Vec<[i32; 3]> = occupied.into_iter().collect();
+            coords.sort();
+            if coords.len() > max_tokens {
+                coords.truncate(max_tokens);
+            }
+            return coords;
+        }
+        scale *= 0.99;
     }
-    coords
 }
 
 pub fn extract_sparse_sdf_surface_nets(

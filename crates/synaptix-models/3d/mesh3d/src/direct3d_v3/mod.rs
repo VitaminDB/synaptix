@@ -278,9 +278,9 @@ impl Direct3dV3Model {
                 p,
                 stage.cfg.mc_threshold,
             );
-            cur_mesh.fill_small_holes(32);
         }
 
+        cur_mesh.unwrap_triplanar_atlas();
         Ok(cur_mesh)
     }
 
