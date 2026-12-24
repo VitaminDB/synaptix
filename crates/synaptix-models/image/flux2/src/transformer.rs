@@ -138,13 +138,32 @@ fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     xf.broadcast_mul(cos)?.add(&rot.broadcast_mul(sin)?)?.to_dtype(x.dtype())
 }
 
-/// SDPA без маски, scale 1/√D. q/k/v `[B,S,H,D]` → `[B,S,H·D]`.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let d = q.dims();
     let (b, s, h, hd) = (d[0], d[1], d[2], d[3]);
     let scale = 1.0 / (hd as f32).sqrt();
-    // FP8-внимание читает BSHD как есть — без транспозиций q/k/v и выхода.
     if synaptix_core::precision::attention_fp8() && q.device().is_cuda() {
+        if s > TOKEN_CHUNK {
+            let _kv_cache = synaptix_core::precision::FlashFp8KvGuard::new();
+            let base_sp = synaptix_core::precision::attention_sparse();
+            let mut parts = Vec::with_capacity(s.div_ceil(TOKEN_CHUNK));
+            let mut off = 0usize;
+            while off < s {
+                let len = TOKEN_CHUNK.min(s - off);
+                let qc = q.narrow(1, off, len)?.contiguous()?;
+                let _sp_off = base_sp.map(|mut sp| {
+                    sp.q_offset = off;
+                    synaptix_core::precision::AttentionSparseGuard::new(Some(sp))
+                });
+                let oc = qc.flash_attention_bshd(k, v, scale, false)?;
+                drop(_sp_off);
+                drop(qc);
+                parts.push(oc.reshape((b, len, h * hd))?);
+                off += len;
+            }
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            return Tensor::cat(&refs, 1);
+        }
         if let Ok(o) = q.flash_attention_bshd(k, v, scale, false) {
             return o.reshape((b, s, h * hd));
         }

@@ -47,9 +47,9 @@ pub const DESKTOP_MARGIN: usize = 1_000_000_000;
 pub fn dit_activation_bytes(tokens: usize, inner: usize, mlp_hidden: usize) -> usize {
     let chunk = tokens.min(16_384);
     let row = 3 * inner + 2 * mlp_hidden;
-    let steady = tokens * (2 * (6 * inner + mlp_hidden));
+    let steady = tokens * (2 * (10 * inner + mlp_hidden));
     let peak_chunk = chunk * (2 * (row + 2 * mlp_hidden + inner));
-    steady + peak_chunk + 512 * (1 << 20)
+    steady + peak_chunk + (1 << 30)
 }
 
 /// Блок DiT, который умеет переехать на другое устройство целиком.
