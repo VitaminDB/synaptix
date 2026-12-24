@@ -32,6 +32,13 @@ pub struct Mesh3dArgs {
     pub mesh: Option<PathBuf>,
     pub resolution: usize,
     pub steps: usize,
+    pub view_size: u32,
+    pub mr_view_size: u32,
+    pub texture_size: u32,
+    pub paint_steps: usize,
+    pub mr_steps: usize,
+    pub max_tokens: usize,
+    pub sparse_keep: f32,
     pub seed: u64,
     pub device: String,
 }
@@ -69,7 +76,7 @@ fn paint_mesh_dispatch(
     paint_path: &Path,
     mesh: &mut Mesh3dData,
     img: &synaptix_3d::RgbImage,
-    seed: u64,
+    args: &Mesh3dArgs,
     y_up: bool,
     dev: Device,
 ) -> R<PbrTextureSet> {
@@ -79,7 +86,14 @@ fn paint_mesh_dispatch(
             mesh,
             img,
             &UltraTexParams {
-                seed,
+                view_size: args.view_size,
+                mr_view_size: args.mr_view_size,
+                texture_size: args.texture_size,
+                steps: args.paint_steps,
+                mr_steps: args.mr_steps,
+                max_tokens: args.max_tokens,
+                seed: args.seed,
+                sparse_keep: args.sparse_keep,
                 y_up,
                 ..Default::default()
             },
@@ -90,7 +104,7 @@ fn paint_mesh_dispatch(
             mesh,
             img,
             &HunyuanPaintParams {
-                seed,
+                seed: args.seed,
                 y_up,
                 ..Default::default()
             },
@@ -357,7 +371,7 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
 
             let obj_path = args.out_dir.join(format!("{}.obj", args.stem));
             if let Some(p_path) = paint_path {
-                let pbr = paint_mesh_dispatch(&p_path, &mut mesh, &img, args.seed, true, dev)?;
+                let pbr = paint_mesh_dispatch(&p_path, &mut mesh, &img, &args, true, dev)?;
                 pbr.save_dir(&args.out_dir, &args.stem)?;
                 mesh.save_obj_with_mtl(&obj_path, &args.stem)?;
             } else {
@@ -433,8 +447,8 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
                 .ok_or("branch 'ultratex' requires --mesh <path.obj>")?;
             let mut mesh = Mesh3dData::load_obj(mesh_path)?;
             let model = UltraTexModel::open(&args.model, dev)?;
-            let view_size = (args.resolution as u32).clamp(512, 2048);
-            let tex_size = if view_size >= 2048 { 4096 } else { 2048 };
+            let view_size = args.view_size.clamp(512, 2048);
+            let tex_size = args.texture_size.clamp(1024, 4096);
             let save_views_dir = if args.branch.eq_ignore_ascii_case("ultratex-views") {
                 Some(args.out_dir.join(format!("{}_views", args.stem)))
             } else {
@@ -442,9 +456,13 @@ pub fn run_mesh3d(args: Mesh3dArgs) -> R<()> {
             };
             let params = UltraTexParams {
                 view_size,
+                mr_view_size: args.mr_view_size,
                 texture_size: tex_size,
-                steps: args.steps.max(10),
+                steps: args.paint_steps.max(10),
+                mr_steps: args.mr_steps,
+                max_tokens: args.max_tokens,
                 seed: args.seed,
+                sparse_keep: args.sparse_keep,
                 save_views_dir,
                 ..Default::default()
             };

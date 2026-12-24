@@ -21,8 +21,11 @@ use synaptix_image_flux2::transformer::build_rope;
 #[derive(Clone, Debug)]
 pub struct UltraTexParams {
     pub view_size: u32,
+    pub mr_view_size: u32,
     pub texture_size: u32,
     pub steps: usize,
+    pub mr_steps: usize,
+    pub max_tokens: usize,
     pub seed: u64,
     pub sparse_keep: f32,
     pub profile: MaterialProfile,
@@ -30,16 +33,15 @@ pub struct UltraTexParams {
     pub save_views_dir: Option<PathBuf>,
 }
 
-const MAX_TOTAL_TOKENS: usize = 48_000;
-const MR_MAX_VIEW_SIZE: u32 = 1024;
-const MR_MAX_STEPS: usize = 14;
-
 impl Default for UltraTexParams {
     fn default() -> Self {
         Self {
             view_size: 2048,
+            mr_view_size: 1024,
             texture_size: 4096,
             steps: 20,
+            mr_steps: 14,
+            max_tokens: 48_000,
             seed: 42,
             sparse_keep: 0.15,
             profile: MaterialProfile::Gunmetal,
@@ -348,7 +350,7 @@ impl UltraTexModel {
         let mut rendered = render_six_canonical_views(&nmesh, &mesh.indices, &cameras, view_size);
         let (mut ref_sq, mut ref_mask_full) = prepare_reference_square(reference, view_size);
 
-        if view_size > MR_MAX_VIEW_SIZE {
+        if params.max_tokens > MAX_SEQ && view_size > 1024 {
             let vs = view_size as usize;
             let vmasks: Vec<Vec<u8>> = rendered.iter().map(|v| v.mask.clone()).collect();
             let n_fg_est = stitch_atlas_mask(&vmasks, vs, 16)
@@ -362,15 +364,16 @@ impl UltraTexModel {
                 .count()
                 .max(1);
             let est_total = MAX_SEQ + n_ref_est + 2 * n_fg_est;
-            if est_total > MAX_TOTAL_TOKENS {
-                let budget = (MAX_TOTAL_TOKENS - MAX_SEQ) as f64;
+            if est_total > params.max_tokens {
+                let budget = (params.max_tokens - MAX_SEQ) as f64;
                 let cur = (est_total - MAX_SEQ) as f64;
                 let ratio = (budget / cur).sqrt();
                 let scaled = (((view_size as f64 * ratio) as u32) / 64 * 64)
-                    .clamp(MR_MAX_VIEW_SIZE, view_size);
+                    .clamp(1024, view_size);
                 if scaled < view_size {
                     eprintln!(
-                        "[ultratex] auto-scaling view_size {view_size} -> {scaled} (est tokens {est_total} > {MAX_TOTAL_TOKENS})"
+                        "[ultratex] auto-scaling view_size {view_size} -> {scaled} (est tokens {est_total} > {})",
+                        params.max_tokens
                     );
                     view_size = scaled;
                     rendered =
@@ -419,8 +422,9 @@ impl UltraTexModel {
             params.sparse_keep,
         )?;
 
-        let mr_view_size = view_size.min(MR_MAX_VIEW_SIZE);
-        let mr_steps = params.steps.min(MR_MAX_STEPS);
+        let mr_req = ((params.mr_view_size.clamp(512, 2048)) / 64) * 64;
+        let mr_view_size = view_size.min(mr_req);
+        let mr_steps = params.mr_steps.max(1).min(params.steps);
         let mr_views = if mr_view_size < view_size {
             drop(albedo_in);
             release_pools(self.device);

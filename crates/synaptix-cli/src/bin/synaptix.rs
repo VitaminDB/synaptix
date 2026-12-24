@@ -1473,6 +1473,20 @@ enum Commands {
         resolution: usize,
         #[arg(long, default_value_t = 15)]
         steps: usize,
+        #[arg(long, default_value_t = 2048)]
+        view_size: u32,
+        #[arg(long, default_value_t = 1024)]
+        mr_view_size: u32,
+        #[arg(long, default_value_t = 4096)]
+        texture_size: u32,
+        #[arg(long, default_value_t = 20)]
+        paint_steps: usize,
+        #[arg(long, default_value_t = 14)]
+        mr_steps: usize,
+        #[arg(long, default_value_t = 48000)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.15)]
+        sparse_keep: f32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
         #[arg(long, default_value = "cuda")]
@@ -1870,10 +1884,12 @@ fn main() -> ExitCode {
         }
         Commands::Mesh3d {
             model, image, out_dir, stem, branch, refine_model, paint_model, no_paint, mesh,
-            resolution, steps, seed, device,
+            resolution, steps, view_size, mr_view_size, texture_size, paint_steps, mr_steps,
+            max_tokens, sparse_keep, seed, device,
         } => mesh3d::run_mesh3d(mesh3d::Mesh3dArgs {
             model, image, out_dir, stem, branch, refine_model, paint_model, no_paint, mesh,
-            resolution, steps, seed, device,
+            resolution, steps, view_size, mr_view_size, texture_size, paint_steps, mr_steps,
+            max_tokens, sparse_keep, seed, device,
         }),
         Commands::Pbr { input, out_dir, stem, profile, device } => {
             mesh3d::run_pbr(mesh3d::PbrArgs { input, out_dir, stem, profile, device })
