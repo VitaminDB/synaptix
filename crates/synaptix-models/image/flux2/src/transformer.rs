@@ -413,6 +413,40 @@ struct Ctx<'a> {
     sin: Tensor,
 }
 
+const TOKEN_CHUNK: usize = 16_384;
+
+fn ffn_chunked(
+    x: &Tensor,
+    scale: &Tensor,
+    shift: &Tensor,
+    eps: f32,
+    ff_in: &QuantLinear,
+    ff_out: &QuantLinear,
+) -> Result<Tensor> {
+    let s = x.dims()[1];
+    if s <= TOKEN_CHUNK {
+        let (n2, pq) = ada_ln_quant(x, scale, shift, eps, ff_in.quant_dtype())?;
+        return ff_out.forward(&swiglu(&lin_pq(ff_in, &n2, pq.as_ref())?)?);
+    }
+    let mut parts = Vec::with_capacity(s.div_ceil(TOKEN_CHUNK));
+    let mut off = 0usize;
+    while off < s {
+        let len = TOKEN_CHUNK.min(s - off);
+        let xc = x.narrow(1, off, len)?.contiguous()?;
+        let (nc, pq) = ada_ln_quant(&xc, scale, shift, eps, ff_in.quant_dtype())?;
+        drop(xc);
+        let h = lin_pq(ff_in, &nc, pq.as_ref())?;
+        drop((nc, pq));
+        let act = swiglu(&h)?;
+        drop(h);
+        parts.push(ff_out.forward(&act)?);
+        drop(act);
+        off += len;
+    }
+    let refs: Vec<&Tensor> = parts.iter().collect();
+    Tensor::cat(&refs, 1)
+}
+
 impl DoubleBlock {
     fn forward(&self, c: &Ctx<'_>, img: &Tensor, txt: &Tensor) -> Result<(Tensor, Tensor)> {
         let (h, hd, eps) = (c.cfg.num_heads, c.cfg.head_dim, c.cfg.eps);
@@ -427,7 +461,6 @@ impl DoubleBlock {
         let (eq, ek, ev) = (to_heads(&eq, h, hd)?, to_heads(&ek, h, hd)?, to_heads(&ev, h, hd)?);
         drop((nh, ne, pq_h, pq_e));
 
-        // qk-норма + RoPE (txt первым) — одним ядром, где есть.
         let q = match synaptix_ops::norm::rms_norm_rope_cat(&eq, &q, &self.norm_aq, &self.norm_q, &c.cos, &c.sin, eps)? {
             Some(q) => q,
             None => apply_rope(&Tensor::cat(&[&rms_norm(&eq, &self.norm_aq, eps)?, &rms_norm(&q, &self.norm_q, eps)?], 1)?, &c.cos, &c.sin)?,
@@ -445,13 +478,14 @@ impl DoubleBlock {
         drop(attn);
 
         let img = gate_add(img, mi.get(2), &img_attn)?;
-        let (n2, pq) = ada_ln_quant(&img, mi.get(4), mi.get(3), eps, self.ff_in.quant_dtype())?;
-        let ff = self.ff_out.forward(&swiglu(&lin_pq(&self.ff_in, &n2, pq.as_ref())?)?)?;
+        drop(img_attn);
+        let ff = ffn_chunked(&img, mi.get(4), mi.get(3), eps, &self.ff_in, &self.ff_out)?;
         let img = gate_add(&img, mi.get(5), &ff)?;
+        drop(ff);
 
         let txt = gate_add(txt, mt.get(2), &ctx_attn)?;
-        let (n2c, pqc) = ada_ln_quant(&txt, mt.get(4), mt.get(3), eps, self.ffc_in.quant_dtype())?;
-        let ffc = self.ffc_out.forward(&swiglu(&lin_pq(&self.ffc_in, &n2c, pqc.as_ref())?)?)?;
+        drop(ctx_attn);
+        let ffc = ffn_chunked(&txt, mt.get(4), mt.get(3), eps, &self.ffc_in, &self.ffc_out)?;
         let txt = gate_add(&txt, mt.get(5), &ffc)?;
         Ok((img, txt))
     }
@@ -462,32 +496,114 @@ impl SingleBlock {
         let (h, hd, eps) = (c.cfg.num_heads, c.cfg.head_dim, c.cfg.eps);
         let (inner, m) = (c.cfg.inner(), c.cfg.mlp_hidden());
         let ms = &c.m_single;
-        let (n, pq) = ada_ln_quant(x, ms.get(1), ms.get(0), eps, self.qkv_mlp.quant_dtype())?;
-        let p = lin_pq(&self.qkv_mlp, &n, pq.as_ref())?; // [1, S, 3·inner + 2·m]
-        drop((n, pq));
-        let part = |off: usize, len: usize| -> Result<Tensor> { p.narrow(2, off, len)?.contiguous() };
-        let qr = to_heads(&part(0, inner)?, h, hd)?;
-        let kr = to_heads(&part(inner, inner)?, h, hd)?;
-        let v = to_heads(&part(2 * inner, inner)?, h, hd)?;
-        let gate = part(3 * inner, m)?;
-        let up = part(3 * inner + m, m)?;
-        drop(p);
-        let q = match synaptix_ops::norm::rms_norm_rope_interleaved(&qr, &self.norm_q, &c.cos, &c.sin, 0, eps)? {
-            Some(q) => q,
-            None => apply_rope(&rms_norm(&qr, &self.norm_q, eps)?, &c.cos, &c.sin)?,
+        let s = x.dims()[1];
+        if s <= TOKEN_CHUNK {
+            let (n, pq) = ada_ln_quant(x, ms.get(1), ms.get(0), eps, self.qkv_mlp.quant_dtype())?;
+            let p = lin_pq(&self.qkv_mlp, &n, pq.as_ref())?;
+            drop((n, pq));
+            let part = |off: usize, len: usize| -> Result<Tensor> { p.narrow(2, off, len)?.contiguous() };
+            let qr = to_heads(&part(0, inner)?, h, hd)?;
+            let kr = to_heads(&part(inner, inner)?, h, hd)?;
+            let v = to_heads(&part(2 * inner, inner)?, h, hd)?;
+            let gate = part(3 * inner, m)?;
+            let up = part(3 * inner + m, m)?;
+            drop(p);
+            let q = match synaptix_ops::norm::rms_norm_rope_interleaved(&qr, &self.norm_q, &c.cos, &c.sin, 0, eps)? {
+                Some(q) => q,
+                None => apply_rope(&rms_norm(&qr, &self.norm_q, eps)?, &c.cos, &c.sin)?,
+            };
+            let k = match synaptix_ops::norm::rms_norm_rope_interleaved(&kr, &self.norm_k, &c.cos, &c.sin, 0, eps)? {
+                Some(k) => k,
+                None => apply_rope(&rms_norm(&kr, &self.norm_k, eps)?, &c.cos, &c.sin)?,
+            };
+            let attn = attention(&q, &k, &v)?;
+            drop((q, k, v));
+            let act = match gate.silu_and_mul(&up) {
+                Ok(y) => y,
+                Err(_) => gate.silu()?.mul(&up)?,
+            };
+            drop((gate, up));
+            let y = self.to_out.forward(&Tensor::cat(&[&attn, &act], 2)?)?;
+            return gate_add(x, ms.get(2), &y);
+        }
+
+        let n_chunks = s.div_ceil(TOKEN_CHUNK);
+        let mut qs = Vec::with_capacity(n_chunks);
+        let mut ks = Vec::with_capacity(n_chunks);
+        let mut vs = Vec::with_capacity(n_chunks);
+        let mut acts = Vec::with_capacity(n_chunks);
+        let mut off = 0usize;
+        while off < s {
+            let len = TOKEN_CHUNK.min(s - off);
+            let xc = x.narrow(1, off, len)?.contiguous()?;
+            let (nc, pq) = ada_ln_quant(&xc, ms.get(1), ms.get(0), eps, self.qkv_mlp.quant_dtype())?;
+            drop(xc);
+            let pc = lin_pq(&self.qkv_mlp, &nc, pq.as_ref())?;
+            drop((nc, pq));
+            let qr = to_heads(&pc.narrow(2, 0, inner)?.contiguous()?, h, hd)?;
+            let kr = to_heads(&pc.narrow(2, inner, inner)?.contiguous()?, h, hd)?;
+            let vc = to_heads(&pc.narrow(2, 2 * inner, inner)?.contiguous()?, h, hd)?;
+            let gate = pc.narrow(2, 3 * inner, m)?.contiguous()?;
+            let up = pc.narrow(2, 3 * inner + m, m)?.contiguous()?;
+            drop(pc);
+
+            let cos_c = c.cos.narrow(1, off, len)?.contiguous()?;
+            let sin_c = c.sin.narrow(1, off, len)?.contiguous()?;
+            let qc = match synaptix_ops::norm::rms_norm_rope_interleaved(&qr, &self.norm_q, &cos_c, &sin_c, 0, eps)? {
+                Some(q) => q,
+                None => apply_rope(&rms_norm(&qr, &self.norm_q, eps)?, &cos_c, &sin_c)?,
+            };
+            let kc = match synaptix_ops::norm::rms_norm_rope_interleaved(&kr, &self.norm_k, &cos_c, &sin_c, 0, eps)? {
+                Some(k) => k,
+                None => apply_rope(&rms_norm(&kr, &self.norm_k, eps)?, &cos_c, &sin_c)?,
+            };
+            drop((qr, kr, cos_c, sin_c));
+            let act_c = match gate.silu_and_mul(&up) {
+                Ok(y) => y,
+                Err(_) => gate.silu()?.mul(&up)?,
+            };
+            drop((gate, up));
+            qs.push(qc);
+            ks.push(kc);
+            vs.push(vc);
+            acts.push(act_c);
+            off += len;
+        }
+        let q = {
+            let refs: Vec<&Tensor> = qs.iter().collect();
+            Tensor::cat(&refs, 1)?
         };
-        let k = match synaptix_ops::norm::rms_norm_rope_interleaved(&kr, &self.norm_k, &c.cos, &c.sin, 0, eps)? {
-            Some(k) => k,
-            None => apply_rope(&rms_norm(&kr, &self.norm_k, eps)?, &c.cos, &c.sin)?,
+        drop(qs);
+        let k = {
+            let refs: Vec<&Tensor> = ks.iter().collect();
+            Tensor::cat(&refs, 1)?
         };
+        drop(ks);
+        let v = {
+            let refs: Vec<&Tensor> = vs.iter().collect();
+            Tensor::cat(&refs, 1)?
+        };
+        drop(vs);
         let attn = attention(&q, &k, &v)?;
         drop((q, k, v));
-        let act = match gate.silu_and_mul(&up) {
-            Ok(y) => y,
-            Err(_) => gate.silu()?.mul(&up)?,
+
+        let mut ys = Vec::with_capacity(n_chunks);
+        let mut off = 0usize;
+        for act_c in acts {
+            let len = act_c.dims()[1];
+            let ac = attn.narrow(1, off, len)?.contiguous()?;
+            let cat_c = Tensor::cat(&[&ac, &act_c], 2)?;
+            drop((ac, act_c));
+            ys.push(self.to_out.forward(&cat_c)?);
+            drop(cat_c);
+            off += len;
+        }
+        drop(attn);
+        let y = {
+            let refs: Vec<&Tensor> = ys.iter().collect();
+            Tensor::cat(&refs, 1)?
         };
-        drop((gate, up));
-        let y = self.to_out.forward(&Tensor::cat(&[&attn, &act], 2)?)?;
+        drop(ys);
         gate_add(x, ms.get(2), &y)
     }
 }

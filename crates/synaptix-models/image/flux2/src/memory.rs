@@ -44,13 +44,12 @@ pub fn host_available() -> Option<u64> {
 /// сотнях свободных мегабайт KWin начинает ронять atomic commit.
 pub const DESKTOP_MARGIN: usize = 1_000_000_000;
 
-/// Оценка пиковых активаций DiT на прогон в `tokens` токенов (текст +
-/// латент + референсы): самый широкий тензор — выход `to_qkv_mlp_proj`
-/// single-блока `[S, 3·inner + 2·mlp]` плюс его куски и конкатенация.
 pub fn dit_activation_bytes(tokens: usize, inner: usize, mlp_hidden: usize) -> usize {
-    let row = 3 * inner + 2 * mlp_hidden; // выход fused-проекции
-    let per_token = 2 * (2 * row + (inner + mlp_hidden) + 6 * inner);
-    tokens * per_token + 256 * (1 << 20)
+    let chunk = tokens.min(16_384);
+    let row = 3 * inner + 2 * mlp_hidden;
+    let steady = tokens * (2 * (6 * inner + mlp_hidden));
+    let peak_chunk = chunk * (2 * (row + 2 * mlp_hidden + inner));
+    steady + peak_chunk + 512 * (1 << 20)
 }
 
 /// Блок DiT, который умеет переехать на другое устройство целиком.
