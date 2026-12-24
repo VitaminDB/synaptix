@@ -5,9 +5,9 @@ use crate::pbr::{synthesize_pbr_maps_gpu, MaterialProfile, PbrMapSet};
 use crate::ultratex::render::{
     bake_ultratex_views, canonical_six_cameras, downsample_and_dilate_mask,
     normalize_mesh_ultratex, prepare_reference_square, render_six_canonical_views,
-    stitch_atlas_mask, ATLAS_ORDER,
+    stitch_atlas_mask, RenderedUltraView, ATLAS_ORDER,
 };
-use image::{ImageBuffer, Rgb, RgbImage, Rgba};
+use image::{imageops::FilterType, ImageBuffer, Rgb, RgbImage, Rgba};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use synaptix_core::device::Device;
@@ -30,19 +30,36 @@ pub struct UltraTexParams {
     pub save_views_dir: Option<PathBuf>,
 }
 
+const MAX_TOTAL_TOKENS: usize = 48_000;
+const MR_MAX_VIEW_SIZE: u32 = 1024;
+const MR_MAX_STEPS: usize = 14;
+
 impl Default for UltraTexParams {
     fn default() -> Self {
         Self {
             view_size: 2048,
             texture_size: 4096,
-            steps: 25,
+            steps: 20,
             seed: 42,
-            sparse_keep: 0.25,
+            sparse_keep: 0.15,
             profile: MaterialProfile::Gunmetal,
             y_up: true,
             save_views_dir: None,
         }
     }
+}
+
+struct PassInputs {
+    ref_cat: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    fg_idx: Vec<usize>,
+    bg_grid_lat: Vec<f32>,
+    view_masks: Vec<Vec<u8>>,
+    n_ref1: usize,
+    n_fg: usize,
+    total_tokens: usize,
+    lt: usize,
 }
 
 pub struct UltraTexModel {
@@ -201,46 +218,21 @@ impl UltraTexModel {
         Ok(Self { flux2, device })
     }
 
-    pub fn paint_mesh(
+    fn prepare_pass_inputs(
         &self,
-        mesh: &mut Mesh3dData,
-        reference: &RgbImage,
-        params: &UltraTexParams,
-    ) -> Result<PbrMapSet> {
-        let _ng = synaptix_core::grad::NoGradGuard::new();
-        let t_total = Instant::now();
-        mesh.unwrap_triplanar_atlas();
-
-        let view_size = ((params.view_size.clamp(512, 2048)) / 16) * 16;
+        rendered: &[RenderedUltraView],
+        ref_sq: &RgbImage,
+        ref_mask_full: &[u8],
+        view_size: u32,
+        ch: usize,
+    ) -> Result<PassInputs> {
         let vs = view_size as usize;
         let lt = vs / 16;
         let gh = lt * 2;
         let gw = lt * 3;
-        let ch = self.flux2.config().in_channels;
-
-        let cameras = canonical_six_cameras();
-        let nmesh = normalize_mesh_ultratex(mesh, params.y_up);
-        let t_ren = Instant::now();
-        let rendered = render_six_canonical_views(&nmesh, &mesh.indices, &cameras, view_size);
-        eprintln!(
-            "[ultratex] rendered 6x {}x{} canonical normal views in {:.2} s",
-            view_size,
-            view_size,
-            t_ren.elapsed().as_secs_f64()
-        );
-
-        let (ref_sq, ref_mask_full) = prepare_reference_square(reference, view_size);
         let view_masks: Vec<Vec<u8>> = rendered.iter().map(|v| v.mask.clone()).collect();
-        let depth_views: Vec<Vec<f32>> = rendered.iter().map(|v| v.depth.clone()).collect();
-
         let atlas_mask = stitch_atlas_mask(&view_masks, vs, 16);
-        let ref_mask = downsample_and_dilate_mask(&ref_mask_full, vs, vs, 16);
-
-        let cond = self.flux2.encode_prompt("", false).map_err(flux_err)?;
-        let txt = cond
-            .embeds
-            .to_device(self.device)?
-            .to_dtype(DType::BF16)?;
+        let ref_mask = downsample_and_dilate_mask(ref_mask_full, vs, vs, 16);
 
         let t_enc = Instant::now();
         let (normal_grid_lat, ref_rgb_lat, bg_grid_lat) = {
@@ -256,7 +248,7 @@ impl UltraTexModel {
                     .to_vec1::<f32>()?;
                 normal_tiles.push(lat);
             }
-            let ref_t = rgb_image_to_chw(&ref_sq)?;
+            let ref_t = rgb_image_to_chw(ref_sq)?;
             let ref_lat = vae_enc
                 .encode(&ref_t)?
                 .to_device(Device::Cpu)?
@@ -280,7 +272,7 @@ impl UltraTexModel {
             )
         };
         eprintln!(
-            "[ultratex] VAE encoded 6 normals + ref + bg in {:.2} s",
+            "[ultratex] VAE encoded 6x {view_size}x{view_size} normals + ref + bg in {:.2} s",
             t_enc.elapsed().as_secs_f64()
         );
 
@@ -293,7 +285,7 @@ impl UltraTexModel {
         let n_ref1 = ref1_ids.len();
         let total_tokens = MAX_SEQ + n_ref1 + n_fg + n_fg;
         eprintln!(
-            "[ultratex] BTD tokens: target_fg={n_fg}/{}, ref_rgb_fg={n_ref1}/{}, total={total_tokens}",
+            "[ultratex] BTD tokens ({view_size}px): target_fg={n_fg}/{}, ref_rgb_fg={n_ref1}/{}, total={total_tokens}",
             gh * gw,
             lt * lt
         );
@@ -322,47 +314,170 @@ impl UltraTexModel {
         let ref0_t = Tensor::from_vec(ref0_fg_vec, (1, n_fg, ch), self.device)?
             .to_dtype(DType::BF16)?;
         let ref_cat = Tensor::cat(&[&ref1_t, &ref0_t], 1)?;
-        drop((ref1_t, ref0_t));
 
-        let timesteps = uno_schedule(params.steps, vs);
-
-        let albedo_views = self.run_lora_pass(
-            "lora_albedo",
-            &txt,
-            &ref_cat,
-            &cos,
-            &sin,
-            &timesteps,
-            &fg_idx,
-            &bg_grid_lat,
-            &view_masks,
+        Ok(PassInputs {
+            ref_cat,
+            cos,
+            sin,
+            fg_idx,
+            bg_grid_lat,
+            view_masks,
             n_ref1,
             n_fg,
             total_tokens,
             lt,
+        })
+    }
+
+    pub fn paint_mesh(
+        &self,
+        mesh: &mut Mesh3dData,
+        reference: &RgbImage,
+        params: &UltraTexParams,
+    ) -> Result<PbrMapSet> {
+        let _ng = synaptix_core::grad::NoGradGuard::new();
+        let t_total = Instant::now();
+        mesh.unwrap_triplanar_atlas();
+
+        let mut view_size = ((params.view_size.clamp(512, 2048)) / 64) * 64;
+        let ch = self.flux2.config().in_channels;
+
+        let cameras = canonical_six_cameras();
+        let nmesh = normalize_mesh_ultratex(mesh, params.y_up);
+        let t_ren = Instant::now();
+        let mut rendered = render_six_canonical_views(&nmesh, &mesh.indices, &cameras, view_size);
+        let (mut ref_sq, mut ref_mask_full) = prepare_reference_square(reference, view_size);
+
+        if view_size > MR_MAX_VIEW_SIZE {
+            let vs = view_size as usize;
+            let vmasks: Vec<Vec<u8>> = rendered.iter().map(|v| v.mask.clone()).collect();
+            let n_fg_est = stitch_atlas_mask(&vmasks, vs, 16)
+                .into_iter()
+                .filter(|&m| m)
+                .count()
+                .max(1);
+            let n_ref_est = downsample_and_dilate_mask(&ref_mask_full, vs, vs, 16)
+                .into_iter()
+                .filter(|&m| m)
+                .count()
+                .max(1);
+            let est_total = MAX_SEQ + n_ref_est + 2 * n_fg_est;
+            if est_total > MAX_TOTAL_TOKENS {
+                let budget = (MAX_TOTAL_TOKENS - MAX_SEQ) as f64;
+                let cur = (est_total - MAX_SEQ) as f64;
+                let ratio = (budget / cur).sqrt();
+                let scaled = (((view_size as f64 * ratio) as u32) / 64 * 64)
+                    .clamp(MR_MAX_VIEW_SIZE, view_size);
+                if scaled < view_size {
+                    eprintln!(
+                        "[ultratex] auto-scaling view_size {view_size} -> {scaled} (est tokens {est_total} > {MAX_TOTAL_TOKENS})"
+                    );
+                    view_size = scaled;
+                    rendered =
+                        render_six_canonical_views(&nmesh, &mesh.indices, &cameras, view_size);
+                    let (rs, rm) = prepare_reference_square(reference, view_size);
+                    ref_sq = rs;
+                    ref_mask_full = rm;
+                }
+            }
+        }
+        eprintln!(
+            "[ultratex] rendered 6x {}x{} canonical normal views in {:.2} s",
+            view_size,
+            view_size,
+            t_ren.elapsed().as_secs_f64()
+        );
+
+        let depth_views: Vec<Vec<f32>> = rendered.iter().map(|v| v.depth.clone()).collect();
+
+        let cond = self.flux2.encode_prompt("", false).map_err(flux_err)?;
+        let txt = cond
+            .embeds
+            .to_device(self.device)?
+            .to_dtype(DType::BF16)?;
+
+        let albedo_in =
+            self.prepare_pass_inputs(&rendered, &ref_sq, &ref_mask_full, view_size, ch)?;
+        let timesteps = uno_schedule(params.steps, view_size as usize);
+
+        let albedo_views = self.run_lora_pass(
+            "lora_albedo",
+            &txt,
+            &albedo_in.ref_cat,
+            &albedo_in.cos,
+            &albedo_in.sin,
+            &timesteps,
+            &albedo_in.fg_idx,
+            &albedo_in.bg_grid_lat,
+            &albedo_in.view_masks,
+            albedo_in.n_ref1,
+            albedo_in.n_fg,
+            albedo_in.total_tokens,
+            albedo_in.lt,
             ch,
             params.seed,
             params.sparse_keep,
         )?;
 
-        let mr_views = self.run_lora_pass(
-            "lora_mr",
-            &txt,
-            &ref_cat,
-            &cos,
-            &sin,
-            &timesteps,
-            &fg_idx,
-            &bg_grid_lat,
-            &view_masks,
-            n_ref1,
-            n_fg,
-            total_tokens,
-            lt,
-            ch,
-            params.seed.wrapping_add(1),
-            params.sparse_keep,
-        )?;
+        let mr_view_size = view_size.min(MR_MAX_VIEW_SIZE);
+        let mr_steps = params.steps.min(MR_MAX_STEPS);
+        let mr_views = if mr_view_size < view_size {
+            drop(albedo_in);
+            release_pools(self.device);
+            let mr_rendered =
+                render_six_canonical_views(&nmesh, &mesh.indices, &cameras, mr_view_size);
+            let (mr_ref_sq, mr_ref_mask) = prepare_reference_square(reference, mr_view_size);
+            let mr_in = self.prepare_pass_inputs(
+                &mr_rendered,
+                &mr_ref_sq,
+                &mr_ref_mask,
+                mr_view_size,
+                ch,
+            )?;
+            let mr_timesteps = uno_schedule(mr_steps, mr_view_size as usize);
+            let small_mr = self.run_lora_pass(
+                "lora_mr",
+                &txt,
+                &mr_in.ref_cat,
+                &mr_in.cos,
+                &mr_in.sin,
+                &mr_timesteps,
+                &mr_in.fg_idx,
+                &mr_in.bg_grid_lat,
+                &mr_in.view_masks,
+                mr_in.n_ref1,
+                mr_in.n_fg,
+                mr_in.total_tokens,
+                mr_in.lt,
+                ch,
+                params.seed.wrapping_add(1),
+                params.sparse_keep,
+            )?;
+            small_mr
+                .into_iter()
+                .map(|img| image::imageops::resize(&img, view_size, view_size, FilterType::Triangle))
+                .collect()
+        } else {
+            let mr_timesteps = uno_schedule(mr_steps, view_size as usize);
+            self.run_lora_pass(
+                "lora_mr",
+                &txt,
+                &albedo_in.ref_cat,
+                &albedo_in.cos,
+                &albedo_in.sin,
+                &mr_timesteps,
+                &albedo_in.fg_idx,
+                &albedo_in.bg_grid_lat,
+                &albedo_in.view_masks,
+                albedo_in.n_ref1,
+                albedo_in.n_fg,
+                albedo_in.total_tokens,
+                albedo_in.lt,
+                ch,
+                params.seed.wrapping_add(1),
+                params.sparse_keep,
+            )?
+        };
 
         if let Some(dir) = &params.save_views_dir {
             let _ = std::fs::create_dir_all(dir);
