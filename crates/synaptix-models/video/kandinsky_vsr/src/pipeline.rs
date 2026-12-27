@@ -75,6 +75,11 @@ pub struct KandinskyVsr {
     dtype: DType,
     pub lq_noise_scale: f32,
     pub min_overlap: f32,
+    /// Сводить плитки в латенте и декодировать кадр один раз (плитками декодера с
+    /// малым перекрытием) вместо декодирования каждой плитки DiT целиком, как у
+    /// оригинала: там одна точка кадра декодируется 1,7–2,3 раза. Раскладка плиток
+    /// DiT при этом — с наименьшей суммарной площадью. См. [`Self::fast`].
+    pub latent_merge: bool,
 }
 
 const SNAP: usize = 16;
@@ -101,6 +106,30 @@ pub fn tile_positions(length: usize, tile: usize, min_overlap: f32, snap: usize)
     let max_stride = (((tile as f64) * (1.0 - min_overlap as f64) / snap as f64).floor() as usize).max(1);
     let count = span.div_ceil(max_stride) + 1;
     (0..count).map(|i| ((i * span) as f64 / (count - 1) as f64).round() as usize * snap).collect()
+}
+
+/// Сторона плитки декодера (в латенте) и перекрытие соседних. Декодер свёрточный,
+/// без глобального внимания и норм по кадру — вдали от края плитки выход тот же.
+const DEC_TILE: (usize, usize) = (40, 36);
+const DEC_OVERLAP: usize = 6;
+
+/// Плитки декодера по оси: (длина плитки, начала) — равные, не длиннее `max`.
+fn dec_tiles(len: usize, max: usize) -> (usize, Vec<usize>) {
+    if len <= max {
+        return (len, vec![0]);
+    }
+    let n = (len - DEC_OVERLAP).div_ceil(max - DEC_OVERLAP);
+    let tile = (len + (n - 1) * DEC_OVERLAP).div_ceil(n);
+    (tile, (0..n).map(|i| i * (len - tile) / (n - 1)).collect())
+}
+
+/// Вес плитки декодера по оси в пикселях: 1 внутри, линейный спад на перекрытии у
+/// внутренних краёв; крайние `SNAP` пикселей (дополнение свёрток) почти не весят.
+fn dec_ramp(tile: usize, first: bool, last: bool) -> Vec<f32> {
+    let n = tile * SNAP;
+    let r = ((DEC_OVERLAP - 1) * SNAP) as f32;
+    let side = |d: usize| ((d as f32 + 0.5 - SNAP as f32) / r).clamp(1e-3, 1.0);
+    (0..n).map(|i| (if first { 1.0 } else { side(i) }).min(if last { 1.0 } else { side(n - 1 - i) })).collect()
 }
 
 /// Окно Ханна без нулей по краям: `hann(n + 2)[1..n+1]` (periodic, как torch).
@@ -152,7 +181,16 @@ impl KandinskyVsr {
             dtype,
             lq_noise_scale: 0.7,
             min_overlap: 0.2,
+            latent_merge: false,
         })
+    }
+
+    /// Быстрый режим: сведение в латенте, перекрытие плиток DiT от 10 %.
+    /// Результат не побитно как у оригинала, работа — примерно вдвое меньше.
+    pub fn fast(mut self) -> Self {
+        self.latent_merge = true;
+        self.min_overlap = 0.1;
+        self
     }
 
     pub fn device(&self) -> Device {
@@ -254,12 +292,19 @@ impl KandinskyVsr {
         if (n - 1) % TEMPORAL != 0 {
             return Err(KandinskyVsrError::Config(format!("кадров {n}: нужно 1 + 4k")));
         }
+        let work = |&(bh, bw): &(usize, usize)| {
+            let (th, tw) = (bh / ts, bw / ts);
+            tile_positions(h.max(th), th, self.min_overlap, SNAP).len() * tile_positions(w.max(tw), tw, self.min_overlap, SNAP).len() * bh * bw
+        };
         let (bh, bw) = *self
             .dit
             .config()
             .tile_sizes
             .iter()
             .min_by(|a, b| {
+                if self.latent_merge && work(a) != work(b) {
+                    return work(a).cmp(&work(b));
+                }
                 let da = (a.1 as f64 / a.0 as f64 - w as f64 / h as f64).abs();
                 let db = (b.1 as f64 / b.0 as f64 - w as f64 / h as f64).abs();
                 da.partial_cmp(&db).unwrap()
@@ -305,6 +350,11 @@ impl KandinskyVsr {
             }
         }
         let mut acc = vec![0f32; 3 * n * oh * ow];
+        // Сведение в латенте: сумма [T, OH/16, OW/16, C] с окном Ханна по плитке.
+        let (lh, lw) = (oh / SNAP, ow / SNAP);
+        let (lwy, lwx) = (hann(bh / SNAP), hann(bw / SNAP));
+        let mut lacc: Vec<f32> = Vec::new();
+        let mut lweight = vec![0f32; if self.latent_merge { lh * lw } else { 0 }];
         let steps = schedule(&self.sched, 2);
         let up = self.upscaler(ts)?;
         let c1 = (1.0 - self.lq_noise_scale * self.lq_noise_scale).sqrt();
@@ -335,6 +385,32 @@ impl KandinskyVsr {
             trace("декод");
             sync(self.device);
             st.dit_ms += t2.elapsed().as_secs_f64() * 1e3;
+            if self.latent_merge {
+                let d = fin.dims().to_vec();
+                let (nt, th, tw, c) = (d[0], d[1], d[2], d[3]);
+                let host = fin.to_dtype(DType::F32)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                drop(fin);
+                lacc.resize(nt * lh * lw * c, 0.0);
+                let (y0, x0) = (top * ts / SNAP, left * ts / SNAP);
+                for y in 0..th {
+                    for x in 0..tw {
+                        lweight[(y0 + y) * lw + x0 + x] += lwy[y] * lwx[x];
+                    }
+                }
+                lacc.par_chunks_mut(lh * lw * c).enumerate().for_each(|(t, fr)| {
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let k = lwy[y] * lwx[x];
+                            let src = &host[((t * th + y) * tw + x) * c..][..c];
+                            for (o, v) in fr[((y0 + y) * lw + x0 + x) * c..][..c].iter_mut().zip(src) {
+                                *o += v * k;
+                            }
+                        }
+                    }
+                });
+                progress(ti + 1, grid.len());
+                continue;
+            }
             let t3 = Instant::now();
             let zdec = fin.permute(vec![3, 0, 1, 2])?.contiguous()?.unsqueeze(0)?.mul_scalar(1.0 / self.scaling)?;
             drop(fin);
@@ -346,25 +422,20 @@ impl KandinskyVsr {
                 let sd = seg.dims().to_vec();
                 let nf = sd[2];
                 let host = seg.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-                let plane = nf * bh * bw;
-                acc.par_chunks_mut(n * oh * ow).enumerate().for_each(|(ch, dst)| {
-                    for f in 0..nf {
-                        let fr = &mut dst[(f0 + f) * oh * ow..(f0 + f + 1) * oh * ow];
-                        for y in 0..bh {
-                            let src = &host[ch * plane + f * bh * bw + y * bw..][..bw];
-                            let row = &mut fr[(y0 + y) * ow + x0..][..bw];
-                            for x in 0..bw {
-                                row[x] += src[x] * wy[y] * wx[x];
-                            }
-                        }
-                    }
-                });
+                blend(&mut acc, (n, oh, ow), &host, (nf, bh, bw), (f0, y0, x0), &wy, &wx);
                 f0 += nf;
                 Ok(())
             })?;
             st.decode_ms += t3.elapsed().as_secs_f64() * 1e3;
             memory::release_pools(self.device);
             progress(ti + 1, grid.len());
+        }
+        if self.latent_merge {
+            let t3 = Instant::now();
+            memory::release_pools(self.device);
+            self.decode_merged(lacc, &lweight, (lh, lw), n, &mut acc, &mut weight)?;
+            st.decode_ms += t3.elapsed().as_secs_f64() * 1e3;
+            memory::release_pools(self.device);
         }
         acc.par_chunks_mut(oh * ow).for_each(|fr| {
             for (v, w) in fr.iter_mut().zip(&weight) {
@@ -374,6 +445,49 @@ impl KandinskyVsr {
         let out = Tensor::from_vec(acc, vec![1, 3, n, oh, ow], Device::Cpu)?;
         st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         Ok((out, st))
+    }
+
+    /// Декодировать сведённый латент (`lacc` — взвешенная сумма, `lweight` — веса)
+    /// плитками декодера в `acc [3, n, OH, OW]`; `weight` — новые веса пикселей.
+    fn decode_merged(&self, mut lacc: Vec<f32>, lweight: &[f32], (lh, lw): (usize, usize), n: usize, acc: &mut [f32], weight: &mut [f32]) -> Result<()> {
+        let nt = (n - 1) / TEMPORAL + 1;
+        let c = lacc.len() / (nt * lh * lw);
+        lacc.par_chunks_mut(lh * lw * c).for_each(|fr| {
+            for (px, w) in fr.chunks_exact_mut(c).zip(lweight) {
+                px.iter_mut().for_each(|v| *v /= w);
+            }
+        });
+        let z = Tensor::from_vec(lacc, vec![nt, lh, lw, c], Device::Cpu)?.to_device(self.device)?.to_dtype(self.dtype)?;
+        let (oh, ow) = (lh * SNAP, lw * SNAP);
+        let (th, ys) = dec_tiles(lh, DEC_TILE.0);
+        let (tw, xs) = dec_tiles(lw, DEC_TILE.1);
+        let (ph, pw) = (th * SNAP, tw * SNAP);
+        weight.fill(0.0);
+        for (yi, &ty) in ys.iter().enumerate() {
+            for (xi, &tx) in xs.iter().enumerate() {
+                let wy = dec_ramp(th, yi == 0, yi + 1 == ys.len());
+                let wx = dec_ramp(tw, xi == 0, xi + 1 == xs.len());
+                let (y0, x0) = (ty * SNAP, tx * SNAP);
+                for y in 0..ph {
+                    for x in 0..pw {
+                        weight[(y0 + y) * ow + x0 + x] += wy[y] * wx[x];
+                    }
+                }
+                let crop = z.narrow(1, ty, th)?.narrow(2, tx, tw)?.contiguous()?;
+                let zdec = crop.permute(vec![3, 0, 1, 2])?.contiguous()?.unsqueeze(0)?.mul_scalar(1.0 / self.scaling)?;
+                drop(crop);
+                let mut f0 = 0usize;
+                self.vae.decode_with(&zdec, &mut |seg| {
+                    let seg = seg.to_dtype(DType::F32)?.add_scalar(1.0)?.mul_scalar(128.0 / 127.5)?.add_scalar(-1.0)?.clamp(-1.0, 1.0)?;
+                    let nf = seg.dims()[2];
+                    let host = seg.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    blend(acc, (n, oh, ow), &host, (nf, ph, pw), (f0, y0, x0), &wy, &wx);
+                    f0 += nf;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Длинное видео — окнами по `window` кадров (`1 + 4k`, по умолчанию 121 —
@@ -511,6 +625,23 @@ impl KandinskyVsr {
     }
 }
 
+/// Прибавить плитку `host [3, nf, ph, pw]` с весами `wy·wx` в `acc [3, n, oh, ow]`.
+fn blend(acc: &mut [f32], (n, oh, ow): (usize, usize, usize), host: &[f32], (nf, ph, pw): (usize, usize, usize), (f0, y0, x0): (usize, usize, usize), wy: &[f32], wx: &[f32]) {
+    acc.par_chunks_mut(oh * ow).enumerate().for_each(|(i, fr)| {
+        let (ch, f) = (i / n, i % n);
+        if f < f0 || f >= f0 + nf {
+            return;
+        }
+        let src = &host[(ch * nf + f - f0) * ph * pw..][..ph * pw];
+        for y in 0..ph {
+            let row = &mut fr[(y0 + y) * ow + x0..][..pw];
+            for ((o, v), k) in row.iter_mut().zip(&src[y * pw..][..pw]).zip(wx) {
+                *o += v * k * wy[y];
+            }
+        }
+    });
+}
+
 /// Билинейная выборка канала из RGB8 (в [-1, 1]), координаты источника, края прижаты.
 fn bilinear(src: &[u8], stride_w: usize, ch: usize, sy: f32, sx: f32, w: usize, h: usize) -> f32 {
     let sy = sy.max(0.0);
@@ -534,5 +665,23 @@ mod tests {
         assert_eq!(tile_positions(256, 256, 0.2, 16), vec![0]);
         // span = (480 − 256)/16 = 14, max_stride = ⌊256·0,8/16⌋ = 12, count = 3.
         assert_eq!(tile_positions(480, 256, 0.2, 16), vec![0, 112, 224]);
+    }
+
+    #[test]
+    fn dec_tiles_cover_and_overlap() {
+        for (len, max) in [(16, 40), (40, 40), (41, 40), (68, 40), (90, 36), (135, 40), (240, 36), (300, 36)] {
+            let (t, p) = dec_tiles(len, max);
+            assert!(t <= max, "{len}: плитка {t}");
+            assert_eq!((p[0], p[p.len() - 1] + t), (0, len));
+            assert!(p.windows(2).all(|w| w[0] + t >= w[1] + DEC_OVERLAP), "{len}: {p:?} по {t}");
+            // веса нигде не обнуляются
+            let mut sum = vec![0f32; len * SNAP];
+            for (i, &s) in p.iter().enumerate() {
+                for (k, v) in dec_ramp(t, i == 0, i + 1 == p.len()).iter().enumerate() {
+                    sum[s * SNAP + k] += v;
+                }
+            }
+            assert!(sum.iter().all(|&v| v > 0.3), "{len}");
+        }
     }
 }

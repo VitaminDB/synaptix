@@ -48,7 +48,7 @@ impl Kandinsky {
         // без synaptix::init() у вызывающего (vexforge и др.): CPU-тензоры тоже
         synaptix_kernels_cpu::ensure_registered();
         synaptix_kernels_cuda::ensure_registered();
-        let m = KandinskyVsr::load(path, Device::Cuda(ordinal), DType::BF16).map_err(err)?;
+        let m = KandinskyVsr::load(path, Device::Cuda(ordinal), DType::BF16).map_err(err)?.fast();
         let window = std::env::var("VSR_WINDOW").ok().and_then(|s| s.parse().ok()).unwrap_or(121usize);
         Ok(Self {
             m: Some(m),

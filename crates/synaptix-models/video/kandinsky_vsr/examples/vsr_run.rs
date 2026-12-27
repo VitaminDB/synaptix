@@ -1,7 +1,8 @@
 //! Увеличение видеофайла Kandinsky 6 Video SR с замерами.
 //!
 //! `vsr_run model in.mp4 out.mp4 [масштаб=2] [зерно=1137]` — звук переносится из
-//! исходника. Env: `VSR_WINDOW` (кадров в окне, 121), `VSR_MAX_FRAMES`.
+//! исходника. Env: `VSR_WINDOW` (кадров в окне, 121), `VSR_MAX_FRAMES`,
+//! `VSR_FAST` (0 — плитки как у оригинала).
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -36,7 +37,11 @@ fn main() {
     let frames: Vec<Vec<u8>> = raw.chunks_exact(w * h * 3).take(max_frames).map(|c| c.to_vec()).collect();
     eprintln!("вход {w}×{h}, {} кадров, {fps} к/с, ×{scale}", frames.len());
     let t0 = std::time::Instant::now();
-    let m = KandinskyVsr::load(&a[1], Device::Cuda(0), DType::BF16).unwrap();
+    let mut m = KandinskyVsr::load(&a[1], Device::Cuda(0), DType::BF16).unwrap();
+    // VSR_FAST=0 — как у оригинала; 1 (по умолчанию) — сведение плиток в латенте
+    if std::env::var("VSR_FAST").as_deref() != Ok("0") {
+        m = m.fast();
+    }
     eprintln!("загрузка: {:.1} с", t0.elapsed().as_secs_f64());
     let v = VideoFrames { w, h, frames };
     let mut enc: Option<std::process::Child> = None;

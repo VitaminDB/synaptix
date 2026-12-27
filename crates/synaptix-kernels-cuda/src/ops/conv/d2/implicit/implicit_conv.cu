@@ -71,34 +71,60 @@ struct ConvParams {
   int M, K, Nb, H, W, C, Kh, Kw, P, Q, sh, sw, ph, pw;
 };
 
-template <typename T>
-__device__ __forceinline__ void load_a_conv(unsigned smem_addr,
-                                            const T *__restrict__ input, int m,
-                                            int kg, const ConvParams &cp) {
-  bool valid = (m < cp.M) && (kg < cp.K);
-  long long addr = 0;
-  if (valid) {
-    int q = m % cp.Q;
-    int mt = m / cp.Q;
-    int p = mt % cp.P;
-    int nb = mt / cp.P;
-    int c = kg % cp.C;
-    int kt = kg / cp.C;
-    int kw = kt % cp.Kw;
-    int kh = kt / cp.Kw;
-    int ih = p * cp.sh - cp.ph + kh;
-    int iw = q * cp.sw - cp.pw + kw;
-    if (ih >= 0 && ih < cp.H && iw >= 0 && iw < cp.W) {
-      addr = (((long long)nb * cp.H + ih) * cp.W + iw) * (long long)cp.C + c;
-    } else {
-      valid = false;
+// Бегущий адрес строки A = im2col(вход) по K: деления — один раз на поток, до
+// цикла; дальше шаг на 16 элементов K — сложения и сравнения. Раньше разбор
+// k → (kh, kw, c) и m → (nb, p, q) делился на каждую загрузку 16 байт.
+struct ACursor {
+  long long ptr; // адрес элемента (ih, iw, 0); вне кадра — не читается
+  int c, kw, kh; // канал и позиция в ядре
+  int ih, iw;
+  bool m_ok;
+};
+
+__device__ __forceinline__ void a_wrap(ACursor &a, const ConvParams &cp) {
+  while (a.c >= cp.C) {
+    a.c -= cp.C;
+    a.ptr += cp.C;
+    ++a.iw;
+    if (++a.kw == cp.Kw) {
+      a.kw = 0;
+      a.iw -= cp.Kw;
+      ++a.kh;
+      ++a.ih;
+      a.ptr += (long long)(cp.W - cp.Kw) * cp.C;
     }
   }
-  if (valid) {
-    CP_ASYNC_CG(smem_addr, &input[addr], 16);
+}
+
+__device__ __forceinline__ ACursor a_cursor(int m, int k0, const ConvParams &cp) {
+  ACursor a;
+  a.m_ok = m < cp.M;
+  int mt = m / cp.Q;
+  int q = m - mt * cp.Q;
+  int nb = mt / cp.P;
+  int p = mt - nb * cp.P;
+  a.ih = p * cp.sh - cp.ph;
+  a.iw = q * cp.sw - cp.pw;
+  a.kh = a.kw = 0;
+  a.c = k0;
+  a.ptr = (((long long)nb * cp.H + a.ih) * cp.W + a.iw) * (long long)cp.C;
+  a_wrap(a, cp);
+  return a;
+}
+
+// Загрузить 16 байт по текущему адресу и сдвинуться на 16 элементов K.
+template <typename T>
+__device__ __forceinline__ void load_a_conv(unsigned smem_addr,
+                                            const T *__restrict__ input,
+                                            ACursor &a, const ConvParams &cp) {
+  if (a.m_ok && a.kh < cp.Kh && (unsigned)a.ih < (unsigned)cp.H &&
+      (unsigned)a.iw < (unsigned)cp.W) {
+    CP_ASYNC_CG(smem_addr, &input[a.ptr + a.c], 16);
   } else {
     zero_smem16(smem_addr);
   }
+  a.c += 16;
+  a_wrap(a, cp);
 }
 
 // `valid` — строка весов в пределах N (PARTIAL), `kin` — 16 байт по K в пределах
@@ -186,6 +212,7 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
       return;
   }
   const bool b_valid = load_gmem_b_n < N;
+  ACursor a_cur = a_cursor(load_gmem_a_m, load_smem_a_k, cp);
 
   float RC[WARP_TILE_M][WARP_TILE_N][4];
 #pragma unroll
@@ -203,7 +230,6 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
 
 #pragma unroll
   for (int k = 0; k < (K_STAGE - 1); ++k) {
-    int load_gmem_a_k = k * BK * WARP_TILE_K + load_smem_a_k;
     int load_gmem_b_k = k * BK * WARP_TILE_K + load_smem_b_k;
     int load_gmem_b_addr = load_gmem_b_n * K + load_gmem_b_k;
 
@@ -212,14 +238,13 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
          (k * s_a_stage_offset + load_smem_a_m * (BK + A_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_a_m, load_smem_a_k)) *
              sizeof(T));
-    load_a_conv<T>(load_smem_a_ptr, A, load_gmem_a_m, load_gmem_a_k, cp);
+    load_a_conv<T>(load_smem_a_ptr, A, a_cur, cp);
     unsigned load_smem_a_mma_k_ptr =
         (smem_a_base_ptr + s_a_mma_k_store_offset * sizeof(T) +
          (k * s_a_stage_offset + load_smem_a_m * (BK + A_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_a_m, load_smem_a_k)) *
              sizeof(T));
-    load_a_conv<T>(load_smem_a_mma_k_ptr, A, load_gmem_a_m, load_gmem_a_k + 16,
-                   cp);
+    load_a_conv<T>(load_smem_a_mma_k_ptr, A, a_cur, cp);
 
     unsigned load_smem_b_ptr =
         (smem_b_base_ptr +
@@ -283,7 +308,6 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
     int smem_sel = (k + 1) % K_STAGE;
     int smem_sel_next = k % K_STAGE;
 
-    int load_gmem_a_k = k * BK * WARP_TILE_K + load_smem_a_k;
     int load_gmem_b_k = k * BK * WARP_TILE_K + load_smem_b_k;
     int load_gmem_b_addr = load_gmem_b_n * K + load_gmem_b_k;
 
@@ -292,14 +316,13 @@ implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
          (smem_sel_next * s_a_stage_offset + load_smem_a_m * (BK + A_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_a_m, load_smem_a_k)) *
              sizeof(T));
-    load_a_conv<T>(load_smem_a_ptr, A, load_gmem_a_m, load_gmem_a_k, cp);
+    load_a_conv<T>(load_smem_a_ptr, A, a_cur, cp);
     unsigned load_smem_a_mma_k_ptr =
         (smem_a_base_ptr + s_a_mma_k_store_offset * sizeof(T) +
          (smem_sel_next * s_a_stage_offset + load_smem_a_m * (BK + A_PAD) +
           swizzle_permuted_j<MMA_K>(load_smem_a_m, load_smem_a_k)) *
              sizeof(T));
-    load_a_conv<T>(load_smem_a_mma_k_ptr, A, load_gmem_a_m, load_gmem_a_k + 16,
-                   cp);
+    load_a_conv<T>(load_smem_a_mma_k_ptr, A, a_cur, cp);
 
     unsigned load_smem_b_ptr =
         (smem_b_base_ptr +
