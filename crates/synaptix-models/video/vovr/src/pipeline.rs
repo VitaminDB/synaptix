@@ -22,6 +22,10 @@ const ALIGN: usize = 16;
 const DINO_BATCH: usize = 8;
 /// Кусков за раз на плитку, когда кэш внимания живёт в памяти хоста.
 const HOST_CHUNKS: usize = 4;
+/// Рабочая память декодера и прочих стадий: байт на пиксель холста (замер: 3,4–4,6 КБ).
+const WORK_PER_PIXEL: usize = 4600;
+/// Паузы (с) перед повтором шага, когда видеопамять занял кто-то другой.
+const OOM_WAITS: [u64; 5] = [2, 10, 30, 60, 120];
 
 #[derive(Debug, Default, Clone)]
 pub struct VovrStats {
@@ -215,7 +219,12 @@ impl VovrStream {
         let c = &m.dit.cfg;
         let kv = tiles.len() * c.depth * 2 * CHUNK * (tile.0 / 16) * (tile.1 / 16) * c.dim * 2;
         let free = memory::free_vram(dev);
-        let host_cache = std::env::var_os("VOVR_HOST_CACHE").is_some() || kv > free.saturating_sub(2 << 30) * 2 / 3;
+        // VOVR_HOST_CACHE: 1 — кэш всегда в ОЗУ, 0 — на карте, пока хватает.
+        let host_cache = match std::env::var("VOVR_HOST_CACHE").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => kv + pad.0 * pad.1 * WORK_PER_PIXEL + (1 << 30) > free,
+        };
         let v16 = |v: &[f32]| Tensor::from_vec(v.to_vec(), vec![1, 1, 1, 16], dev);
         Ok(Self {
             dims: (h, w),
@@ -287,6 +296,33 @@ impl VovrStream {
         ms
     }
 
+    /// Выполнить шаг; не хватило видеопамяти — увести кэш внимания в ОЗУ и
+    /// повторить, дальше — ждать, пока память освободят другие программы.
+    /// `f` при ошибке не должен оставлять состояние изменённым.
+    fn retry<T>(&mut self, dev: Device, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let mut waits = OOM_WAITS.iter();
+        loop {
+            let e = match f(self) {
+                Err(e) if e.is_oom() => e,
+                r => return r,
+            };
+            if !self.host_cache {
+                eprintln!("vovr: не хватает видеопамяти — кэш внимания уходит в ОЗУ");
+                for t in &mut self.tiles {
+                    t.cache = t.cache.to_device(Device::Cpu)?;
+                }
+                self.host_cache = true;
+                self.stats.host_cache = true;
+            } else {
+                let Some(&s) = waits.next() else { return Err(e) };
+                eprintln!("vovr: не хватает видеопамяти, повтор шага через {s} с");
+                memory::release_pools(dev);
+                std::thread::sleep(std::time::Duration::from_secs(s));
+            }
+            memory::release_pools(dev);
+        }
+    }
+
     fn advance(&mut self, m: &Vovr, last: bool, emit: &mut dyn FnMut(RgbFrame)) -> Result<()> {
         let dev = m.device;
         let mut t = Instant::now();
@@ -294,32 +330,49 @@ impl VovrStream {
         // 1. Группа кадров → энкодер; первый кадр группы → признаки плиток.
         let frames = if self.group.len() == 4 {
             let g = std::mem::take(&mut self.group);
-            let mut v: Vec<Tensor> = Vec::new();
-            for (k, &i) in g.iter().enumerate() {
-                v.push(if k > 0 && g[k - 1] == i { v[k - 1].clone() } else { self.canvas(i)?.reshape(vec![1, ph, pw, 3])? });
-            }
-            Some(Tensor::cat(&v.iter().collect::<Vec<_>>(), 0)?.contiguous()?)
+            Some(self.retry(dev, |s| {
+                let mut v: Vec<Tensor> = Vec::new();
+                for (k, &i) in g.iter().enumerate() {
+                    v.push(if k > 0 && g[k - 1] == i { v[k - 1].clone() } else { s.canvas(i)?.reshape(vec![1, ph, pw, 3])? });
+                }
+                Ok(Tensor::cat(&v.iter().collect::<Vec<_>>(), 0)?.contiguous()?)
+            })?)
         } else {
             None
         };
         if let Some(f) = &frames {
-            let first = f.narrow(0, 0, 1)?.contiguous()?.reshape(vec![ph, pw, 3])?;
-            let n = m.dino.normalize(&first)?;
             let (th, tw) = self.tile;
-            for part in self.tiles.chunks_mut(DINO_BATCH) {
-                let crops = part
-                    .iter()
-                    .map(|t| t.dino.apply(&n.narrow(0, t.y, th)?.narrow(1, t.x, tw)?.contiguous()?))
-                    .collect::<synaptix_core::error::Result<Vec<_>>>()?;
-                let y = m.dino.forward(&crops)?;
-                for (k, t) in part.iter_mut().enumerate() {
-                    t.feats.push_back(y.narrow(0, k, 1)?.contiguous()?);
+            let feats = self.retry(dev, |s| {
+                let first = f.narrow(0, 0, 1)?.contiguous()?.reshape(vec![ph, pw, 3])?;
+                let n = m.dino.normalize(&first)?;
+                let mut feats = Vec::with_capacity(s.tiles.len());
+                for part in s.tiles.chunks(DINO_BATCH) {
+                    let crops = part
+                        .iter()
+                        .map(|t| t.dino.apply(&n.narrow(0, t.y, th)?.narrow(1, t.x, tw)?.contiguous()?))
+                        .collect::<synaptix_core::error::Result<Vec<_>>>()?;
+                    let y = m.dino.forward(&crops)?;
+                    for k in 0..part.len() {
+                        feats.push(y.narrow(0, k, 1)?.contiguous()?);
+                    }
                 }
+                Ok(feats)
+            })?;
+            for (t, y) in self.tiles.iter_mut().zip(feats) {
+                t.feats.push_back(y);
             }
         }
         self.stats.dino_ms += self.clock(&mut t, dev);
-        if let Some(z) = m.enc.step(&mut self.enc, frames.as_ref(), last)? {
-            let z = z.broadcast_sub(&self.mean)?.broadcast_mul(&self.std.recip()?)?;
+        let z = self.retry(dev, |s| {
+            let mut enc = s.enc.clone();
+            let z = match m.enc.step(&mut enc, frames.as_ref(), last)? {
+                Some(z) => Some(z.broadcast_sub(&s.mean)?.broadcast_mul(&s.std.recip()?)?),
+                None => None,
+            };
+            s.enc = enc;
+            Ok(z)
+        })?;
+        if let Some(z) = z {
             for i in 0..z.dims()[0] {
                 self.z.push_back(z.narrow(0, i, 1)?.contiguous()?);
             }
@@ -327,8 +380,12 @@ impl VovrStream {
         drop(frames);
         self.stats.encode_ms += self.clock(&mut t, dev);
         // 2. Полные куски — в DiT; в конце — и неполный.
-        let need = if self.host_cache { CHUNK * HOST_CHUNKS } else { CHUNK };
-        while self.z.len() >= need || (last && !self.z.is_empty()) {
+        loop {
+            // Кэш мог уйти в ОЗУ по ходу дела — тогда и куски крупнее.
+            let need = if self.host_cache { CHUNK * HOST_CHUNKS } else { CHUNK };
+            if self.z.len() < need && !(last && !self.z.is_empty()) {
+                break;
+            }
             let n = need.min(self.z.len());
             let z = self.denoise(m, n)?;
             self.stats.dit_ms += self.clock(&mut t, dev);
@@ -361,30 +418,35 @@ impl VovrStream {
         }
         let eps = Tensor::from_vec(nv, vec![n, lh, lw, 16], dev)?;
         let mut outs = Vec::with_capacity(self.tiles.len());
-        for t in &mut self.tiles {
-            let crop = |x: &Tensor| -> Result<Tensor> { Ok(x.narrow(1, t.y / 8, th)?.narrow(2, t.x / 8, tw)?.contiguous()?) };
-            let (zt, et) = (crop(&z)?, crop(&eps)?);
-            let inp = Tensor::cat(&[&zt, &et], 3)?.contiguous()?;
-            let mut cache = if self.host_cache { std::mem::take(&mut t.cache).to_device(dev)? } else { std::mem::take(&mut t.cache) };
-            for s in (0..n).step_by(CHUNK) {
-                let k = CHUNK.min(n - s);
-                // Содержание куска — среднее признаков его латентов и видимых прошлых.
-                let hist = CHUNK.min(first + s);
-                let f: Vec<Tensor> = t.feats.iter().take(hist + k).map(|x| x.to_dtype(DType::F32)).collect::<synaptix_core::error::Result<_>>()?;
-                let mut ctx = f[0].clone();
-                for x in &f[1..] {
-                    ctx = ctx.add(x)?;
+        for ti in 0..self.tiles.len() {
+            let (ys, cache, used) = self.retry(dev, |st| {
+                let t = &st.tiles[ti];
+                let crop = |x: &Tensor| -> Result<Tensor> { Ok(x.narrow(1, t.y / 8, th)?.narrow(2, t.x / 8, tw)?.contiguous()?) };
+                let (zt, et) = (crop(&z)?, crop(&eps)?);
+                let inp = Tensor::cat(&[&zt, &et], 3)?.contiguous()?;
+                let mut cache = if st.host_cache { t.cache.to_device(dev)? } else { t.cache.clone() };
+                let (mut ys, mut used) = (Vec::new(), 0);
+                for s in (0..n).step_by(CHUNK) {
+                    let k = CHUNK.min(n - s);
+                    // Содержание куска — среднее признаков его латентов и видимых прошлых.
+                    let hist = CHUNK.min(first + s);
+                    let f: Vec<Tensor> = t.feats.iter().skip(used).take(hist + k).map(|x| x.to_dtype(DType::F32)).collect::<synaptix_core::error::Result<_>>()?;
+                    let mut ctx = f[0].clone();
+                    for x in &f[1..] {
+                        ctx = ctx.add(x)?;
+                    }
+                    let ctx = ctx.mul_scalar(1.0 / f.len() as f32)?;
+                    let v = m.dit.forward(&inp.narrow(0, s, k)?.contiguous()?, &ctx, &mut cache)?;
+                    ys.push(et.narrow(0, s, k)?.contiguous()?.sub(&v.mul_scalar(m.dit.cfg.gan_t)?)?);
+                    // Следующему куску нужны только признаки этого.
+                    used += hist;
                 }
-                let ctx = ctx.mul_scalar(1.0 / f.len() as f32)?;
-                let v = m.dit.forward(&inp.narrow(0, s, k)?.contiguous()?, &ctx, &mut cache)?;
-                let y = et.narrow(0, s, k)?.contiguous()?.sub(&v.mul_scalar(m.dit.cfg.gan_t)?)?;
-                outs.push(y);
-                // Следующему куску нужны только признаки этого.
-                for _ in 0..hist {
-                    t.feats.pop_front();
-                }
-            }
-            t.cache = if self.host_cache { cache.to_device(Device::Cpu)? } else { cache };
+                Ok((ys, if st.host_cache { cache.to_device(Device::Cpu)? } else { cache }, used))
+            })?;
+            outs.extend(ys);
+            let t = &mut self.tiles[ti];
+            t.cache = cache;
+            t.feats.drain(..used);
         }
         // Сведение плиток на хосте: латент мал, выгрузка одна на все плитки.
         let flat = Tensor::cat(&outs.iter().collect::<Vec<_>>(), 0)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
@@ -417,6 +479,14 @@ impl VovrStream {
     }
 
     fn decode(&mut self, m: &Vovr, z: Option<&Tensor>, last: bool, emit: &mut dyn FnMut(RgbFrame)) -> Result<()> {
+        // Кадры отдаются после удачного шага: повтор не должен их удвоить.
+        self.retry(m.device, |s| s.decode_step(m, z, last))?.into_iter().for_each(emit);
+        Ok(())
+    }
+
+    fn decode_step(&mut self, m: &Vovr, z: Option<&Tensor>, last: bool) -> Result<Vec<RgbFrame>> {
+        let mut ready = Vec::new();
+        let mut dec = self.dec.clone();
         let (ph, pw) = self.pad;
         let (oh, ow) = self.out;
         let dev = m.device;
@@ -438,7 +508,7 @@ impl VovrStream {
         let mut seen = self.decoded;
         let mut emitted = self.emitted;
         let total = self.pushed;
-        m.dec.step(&mut self.dec, z, last, &mut lr, &mut |y| {
+        m.dec.step(&mut dec, z, last, &mut lr, &mut |y| {
             let v = y.narrow(1, 0, oh)?.narrow(2, 0, ow)?.contiguous()?.to_dtype(DType::F32)?.to_device(Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
             for f in v.chunks_exact(oh * ow * 3) {
                 seen += 1;
@@ -448,17 +518,18 @@ impl VovrStream {
                 let mut rgb = vec![0u8; f.len()];
                 rgb.par_chunks_mut(1 << 16).zip(f.par_chunks(1 << 16)).for_each(|(d, s)| d.iter_mut().zip(s).for_each(|(d, s)| *d = (s.clamp(0.0, 1.0) * 255.0).round() as u8));
                 emitted += 1;
-                emit(RgbFrame { w: ow, h: oh, rgb });
+                ready.push(RgbFrame { w: ow, h: oh, rgb });
             }
             Ok(())
         })?;
+        self.dec = dec;
         self.emitted = emitted;
         self.decoded = seen;
         self.stats.frames = emitted;
         // Кадры, чей выход отдан, больше не нужны (последний — образец дополнения).
         let keep = self.emitted.min(end);
         self.src = self.src.split_off(&keep);
-        Ok(())
+        Ok(ready)
     }
 }
 
