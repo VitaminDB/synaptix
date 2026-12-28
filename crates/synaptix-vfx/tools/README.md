@@ -17,3 +17,4 @@ vs-rife (MIT), в `arch/` без их загрузчиков. Запуск: `pyt
 | AnimeJaNai HD V3 (Compact/UltraCompact/SuperUltraCompact) | github.com/the-database/mpv-upscale-2x_animejanai 3.0.0 | CC-BY-NC-SA-4.0 |
 | realesr-animevideov3 (×4) | github.com/xinntao/Real-ESRGAN v0.2.5.0 | BSD-3-Clause |
 | RIFE 4.25 / 4.25.lite / 4.26 | github.com/HolyWu/vs-rife releases «model» | MIT |
+| VOVR Fast (×1…×4, `crates/synaptix-models/video/vovr/reference`) | huggingface.co/VCLab-PolyU/VOVR | MIT; части Wan и DINOv2 — Apache-2.0, TAEHV — MIT |

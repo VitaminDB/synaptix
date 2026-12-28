@@ -1,0 +1,22 @@
+[package]
+name = "synaptix-video-vovr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "VOVR: one-step diffusion video super-resolution (streaming TAE-bi encoder, window-causal DiT with KV cache, DINOv2 context, LR-conditioned decoder), native Rust port."
+
+[dependencies]
+synaptix-core       = { workspace = true }
+synaptix-ops        = { workspace = true }
+synaptix-nn         = { workspace = true }
+synaptix-image-qwen = { workspace = true }
+serde_json          = { workspace = true }
+thiserror           = { workspace = true }
+rayon               = { workspace = true }
+
+[dev-dependencies]
+synaptix-kernels-cpu  = { workspace = true }
+synaptix-kernels-cuda = { workspace = true }
+safetensors           = { workspace = true }
+image                 = { workspace = true }

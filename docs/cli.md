@@ -55,7 +55,7 @@
 |---|---|
 | `synaptix imagine <model> <prompt>` | Генерация и редактирование изображений (Qwen-Image 2.1, FLUX.1/2, SDXL) |
 | `synaptix depth <model> <image>` | Карта глубины (Depth Anything) |
-| `synaptix upscale-video <model> <in.mp4> -o out.mp4 -s 2` | Увеличение видео ×2 / ×2,25 / ×4 (Kandinsky 6 Video SR), звук сохраняется; длинное — окнами по 121 кадру |
+| `synaptix upscale-video <model> <in.mp4> -o out.mp4 -s 2` | Увеличение видео, звук сохраняется. Модель узнаётся по бандлу: Kandinsky 6 Video SR (×2 / ×2,25 / ×4, окнами по 121 кадру) или VOVR (×1…×4, потоком — память не зависит от длины; ×1 — только восстановление) |
 | `synaptix upscale <model> <image> -o out.png -f 4 -c 4` | Улучшение (×1) и увеличение ×2/×4 за один шаг (Kandinsky ImageSR 2.0); `-c` — креативность 0..8 |
 | `synaptix svg <model> <image> -o out.svg` | Картинка → редактируемый SVG (Unlimited-SVG; `--temperature 0` — схемы и логотипы, 0,5–0,8 — фото) |
 | `synaptix video <model> <prompt>` | Генерация видео LTX-2.3 / LTX-2.5 (DFR, диффузионный декодер, ключевые кадры) |

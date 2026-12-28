@@ -3032,6 +3032,44 @@ impl Tensor {
         Ok(Tensor::from_parts(Arc::new(storage), out_layout))
     }
 
+    /// Поканальная свёртка (groups == C) «каналы последними»: `self [B,H,W,C]`,
+    /// `weight [K·K,C]` → `[B,H,W,C]`, шаг 1, нули по краям `K/2`. CUDA — одно ядро
+    /// (K = 3/5/7, C кратно 8), иначе — сумма сдвигов.
+    pub fn dwconv2d_nhwc(&self, weight: &Tensor) -> Result<Self> {
+        let d = self.dims().to_vec();
+        let k = if weight.rank() == 2 { (weight.dims()[0] as f64).sqrt().round() as usize } else { 0 };
+        if d.len() != 4 || k % 2 == 0 || weight.dims() != [k * k, d[3]] || weight.dtype() != self.dtype() {
+            return Err(SynaptixError::Unsupported("dwconv2d: x [B,H,W,C], вес [K·K,C] того же типа"));
+        }
+        let x = if self.is_contiguous() { self.clone() } else { self.contiguous()? };
+        let wt = if weight.is_contiguous() { weight.clone() } else { weight.contiguous()? };
+        let backend = registry::backend_for(self.device())?;
+        let stream = Stream::default_for(self.device())?;
+        let layout = Layout::contiguous(self.shape().clone(), self.dtype());
+        let mut out = backend.alloc_uninit(self.dtype().bytes_for_numel(layout.numel()), self.device())?;
+        match backend.dwconv2d_nhwc((&x.storage, &x.layout), (&wt.storage, &wt.layout), (&mut out, &layout), k, &stream) {
+            Ok(()) => return Ok(Tensor::from_parts(Arc::new(out), layout)),
+            Err(SynaptixError::Unsupported(_)) | Err(SynaptixError::NonContiguous) => {}
+            Err(e) => return Err(e),
+        }
+        let (b, h, w, c) = (d[0], d[1], d[2], d[3]);
+        let p = k / 2;
+        let zh = Tensor::zeros(vec![b, p, w, c], self.dtype(), self.device())?;
+        let xh = Tensor::cat(&[&zh, &x, &zh], 1)?.contiguous()?;
+        let zw = Tensor::zeros(vec![b, h + 2 * p, p, c], self.dtype(), self.device())?;
+        let xp = Tensor::cat(&[&zw, &xh, &zw], 2)?.contiguous()?;
+        let mut acc: Option<Tensor> = None;
+        for i in 0..k * k {
+            let wi = wt.narrow(0, i, 1)?.contiguous()?.reshape(vec![1, 1, 1, c])?;
+            let t = xp.narrow(1, i / k, h)?.narrow(2, i % k, w)?.contiguous()?.broadcast_mul(&wi)?;
+            acc = Some(match acc {
+                Some(a) => a.add(&t)?,
+                None => t,
+            });
+        }
+        acc.ok_or(SynaptixError::Unsupported("dwconv2d: пустое ядро"))
+    }
+
     /// NHWC-насквозь conv3d (B=1, CUDA, F16/BF16, C%8): вход транспонируется в
     /// NHWC ОДИН раз, kd-слайсы — offset-view без копий, Σ_kd аккумулируется
     /// fused residual-эпилогом implicit-GEMM (bias на kd=0), kd-фильтры — из

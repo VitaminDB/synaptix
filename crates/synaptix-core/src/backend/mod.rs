@@ -2303,6 +2303,12 @@ pub trait Backend: Send + Sync + 'static {
         Err(SynaptixError::Unsupported("dwconv1d не поддержан этим backend"))
     }
 
+    /// Поканальная свёртка K×K «каналы последними»: `input [B,H,W,C]`, `weight [K·K,C]`
+    /// → `[B,H,W,C]`, шаг 1, нули по краям. Default `Unsupported`.
+    fn dwconv2d_nhwc(&self, _input: (&Storage, &Layout), _weight: (&Storage, &Layout), _out: (&mut Storage, &Layout), _k: usize, _stream: &Stream) -> Result<()> {
+        Err(SynaptixError::Unsupported("dwconv2d не поддержан этим backend"))
+    }
+
     /// im2col (row-tiled): `input[B,C_in,H,W]` (contiguous) → `col[m_count,K]`,
     /// `K = C_in*Kh*Kw`; логическая строка `r` ↔ глобальная `m = m_offset + r`
     /// (`m → (b,ho,wo)`). Питает conv2d-через-GEMM (`out[m,C_out] = col @ Wᵀ`).

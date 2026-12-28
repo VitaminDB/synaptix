@@ -1151,14 +1151,15 @@ enum Commands {
         #[arg(long, default_value = "cuda")]
         device: String,
     },
-    /// Увеличение видео Kandinsky 6 Video SR (×2, ×2,25, ×4); звук сохраняется.
+    /// Увеличение видео: Kandinsky 6 Video SR (×2, ×2,25, ×4) или VOVR (×1…×4,
+    /// потоком, в разы быстрее); звук сохраняется.
     UpscaleVideo {
-        /// Бандл kandinsky-6-vsr-2.0.syn (или каталог diffusers).
+        /// Бандл kandinsky-6-vsr-2.0.syn или vovr-fast.syn (или каталог модели).
         model: PathBuf,
         input: PathBuf,
         #[arg(short, long, default_value = "out.mp4")]
         output: PathBuf,
-        /// 2, 2.25 или 4.
+        /// Kandinsky — 2, 2.25 или 4; VOVR — 1 (восстановить без увеличения), 2, 3 или 4.
         #[arg(short, long, default_value_t = 2.0)]
         scale: f32,
         #[arg(long, default_value_t = 1137)]

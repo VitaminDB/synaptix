@@ -215,7 +215,7 @@ impl Tensor {
         // Источники: байты, начало и размер куска на одну внешнюю позицию.
         let mut srcs: Vec<(&[u8], usize, usize)> = Vec::with_capacity(tensors.len());
         for t in tensors {
-            if !t.is_contiguous() {
+            if !t.layout().strides().is_contiguous(t.shape()) {
                 return Err(SynaptixError::NonContiguous);
             }
             let src = match &*t.storage {
@@ -379,7 +379,7 @@ fn cat_cuda(tensors: &[&Tensor], dim: usize) -> Result<Tensor> {
         // блок тензора по dim. Сводит O(outer·N) launch'ей к O(N).
         let mut written = 0usize;
         for t in tensors {
-            if !t.is_contiguous() {
+            if !t.layout().strides().is_contiguous(t.shape()) {
                 return Err(SynaptixError::NonContiguous);
             }
             let src_buf = t

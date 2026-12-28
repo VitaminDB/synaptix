@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Видеофильтры на GPU в реальном времени: повышение разрешения (NanoVSR, SPAN, RealPLKSR, Compact) и интерполяция кадров (RIFE), офлайн — Kandinsky 6 Video SR — свои ядра CUDA, веса в .syn."
+description = "Видеофильтры на GPU в реальном времени: повышение разрешения (NanoVSR, SPAN, RealPLKSR, Compact) и интерполяция кадров (RIFE), диффузионные — Kandinsky 6 Video SR и VOVR — свои ядра CUDA, веса в .syn."
 
 [dependencies]
 synaptix-core         = { workspace = true }
@@ -18,13 +18,16 @@ memmap2               = { workspace = true }
 serde_json            = { workspace = true }
 thiserror             = { workspace = true }
 synaptix-video-kandinsky-vsr = { workspace = true, optional = true }
-# Kandinsky готовит кадры и латенты на CPU — нужен и CPU-бэкенд тензоров.
+synaptix-video-vovr = { workspace = true, optional = true }
+# Диффузионные модели готовят кадры и латенты на CPU — нужен и CPU-бэкенд тензоров.
 synaptix-kernels-cpu = { workspace = true, optional = true }
 
 [features]
-default = ["kandinsky"]
+default = ["kandinsky", "vovr"]
 # Kandinsky 6 Video SR (DiT + K-VAE, офлайн: окна по 121 кадру) — тянет движок synaptix-nn.
 kandinsky = ["dep:synaptix-video-kandinsky-vsr", "dep:synaptix-kernels-cpu"]
+# VOVR (одношаговая диффузия, потоком) — тоже движок synaptix-nn.
+vovr = ["dep:synaptix-video-vovr", "dep:synaptix-kernels-cpu"]
 
 [dev-dependencies]
 synaptix-kernels-cpu = { workspace = true }

@@ -226,6 +226,11 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.dwconv1d_impl(input, weight, bias, out, stride, padding, transpose, _stream)
     }
+    fn dwconv2d_nhwc(&self, input: (&Storage, &Layout), weight: (&Storage, &Layout), out: (&mut Storage, &Layout), k: usize, _stream: &Stream) -> Result<()> {
+        let ctx = input.0.as_cuda().ok_or(SynaptixError::Unsupported("dwconv2d: input non-cuda"))?.device().clone();
+        let kernels = crate::ops::conv::d2::dw::Dwconv2dKernels::for_context(&ctx)?;
+        crate::ops::conv::d2::dw::run_dwconv2d(&kernels, input, weight, out, k)
+    }
     fn linear_quant(
         &self,
         x: (&Storage, &Layout),

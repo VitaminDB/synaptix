@@ -44,6 +44,7 @@ synaptix depth depth-anything-v2/ photo.png -o depth.png
 synaptix svg unlimited-svg.syn logo.png -o logo.svg                 # raster → editable SVG (Unlimited-SVG)
 synaptix upscale kandinsky-imagesr-2.0.syn photo.png -o big.png -f 4 # one-step super-resolution ×1/×2/×4 (Kandinsky ImageSR 2.0)
 synaptix upscale-video kandinsky-6-vsr-2.0.syn in.mp4 -o out.mp4 -s 2 # video super-resolution ×2/×2.25/×4 (Kandinsky 6 VSR)
+synaptix upscale-video vovr-fast.syn in.mp4 -o out.mp4 -s 2           # one-step diffusion restoration/upscaling ×1…×4, streaming (VOVR)
 synaptix video ltx.syn "a paper boat in the rain" -o clip.mp4 --gemma ./gemma-3-12b --seed 7
 synaptix video ltx.syn "a singer on stage" --audio song.wav --upscaler up.syn   # audio→video
 synaptix h3 --model minimax-h3-fl2va.syn "waves at night" --first-frame shore.png
