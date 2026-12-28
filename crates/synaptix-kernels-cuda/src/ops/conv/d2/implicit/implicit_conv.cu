@@ -179,10 +179,14 @@ __device__ __forceinline__ void
 implicit_conv_impl(const T *__restrict__ A, const T *__restrict__ B,
                    T *__restrict__ C, int M, int N, int K, ConvParams cp,
                    ConvEpi epi) {
-  const int bx = ((int)BLOCK_SWIZZLE) * blockIdx.z * gridDim.x + blockIdx.x;
-  const int by = blockIdx.y;
+  // Ось z: слои перестановки по N, а поверх них — продолжение оси y, когда
+  // блоков по M больше предела сетки (65535).
+  const int n_swz = BLOCK_SWIZZLE ? (N + 2047) / 2048 : 1;
+  const int bx = (blockIdx.z % n_swz) * gridDim.x + blockIdx.x;
+  const int by = blockIdx.y + (blockIdx.z / n_swz) * gridDim.y;
   const int NUM_K_TILES = div_ceil(K, MMA_K * WARP_TILE_K);
   constexpr int BM = MMA_M * MMA_TILE_M * WARP_TILE_M;
+  if (by * BM >= M) return;
   constexpr int BN = MMA_N * MMA_TILE_N * WARP_TILE_N;
   constexpr int BK = MMA_K;
 

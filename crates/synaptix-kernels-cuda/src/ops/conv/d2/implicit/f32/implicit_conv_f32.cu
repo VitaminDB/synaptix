@@ -133,11 +133,14 @@ implicit_conv_f32_impl(const float *__restrict__ A, const float *__restrict__ B,
   constexpr int WARP_TILE_N = 4;
   constexpr int WARP_TILE_K = 2;
   constexpr int BM = MMA_M * MMA_TILE_M * WARP_TILE_M;
+  if (by * BM >= M) return;
   constexpr int BN = MMA_N * MMA_TILE_N * WARP_TILE_N;
   constexpr int BK = MMA_K;
 
-  const int bx = ((int)BLOCK_SWIZZLE) * blockIdx.z * gridDim.x + blockIdx.x;
-  const int by = blockIdx.y;
+  // Ось z — см. implicit_conv.cu: слои по N и продолжение оси y.
+  const int n_swz = BLOCK_SWIZZLE ? (N + 2047) / 2048 : 1;
+  const int bx = (blockIdx.z % n_swz) * gridDim.x + blockIdx.x;
+  const int by = blockIdx.y + (blockIdx.z / n_swz) * gridDim.y;
   const int NUM_K_TILES = div_ceil(K, MMA_K * WARP_TILE_K);
 
   extern __shared__ __align__(16) char smem_raw[];

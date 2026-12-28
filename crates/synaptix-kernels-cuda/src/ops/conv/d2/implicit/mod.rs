@@ -116,20 +116,19 @@ impl ImplicitConvKernels {
     }
 }
 
+/// Предел сетки CUDA по осям y и z.
+const MAX_GRID: u32 = 65535;
+
+/// Блоков по M бывает больше предела оси y (пакет кадров высокого разрешения,
+/// от 8,4 Мпикс) — остаток идёт слоями по z, ядро раскладывает их обратно.
 pub(super) fn launch_for(m: u32, n: u32, partial: bool, smem: u32) -> LaunchConfig {
-    if partial {
-        LaunchConfig {
-            grid_dim: (n.div_ceil(BN), m.div_ceil(BM), 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: smem,
-        }
-    } else {
-        let n_swz = n.div_ceil(SWIZZLE_STRIDE).max(1);
-        LaunchConfig {
-            grid_dim: (n.div_ceil(BN).div_ceil(n_swz), m.div_ceil(BM), n_swz),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: smem,
-        }
+    let rows = m.div_ceil(BM);
+    let layers = rows.div_ceil(MAX_GRID).max(1);
+    let n_swz = if partial { 1 } else { n.div_ceil(SWIZZLE_STRIDE).max(1) };
+    LaunchConfig {
+        grid_dim: (n.div_ceil(BN).div_ceil(n_swz), rows.div_ceil(layers), n_swz * layers),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: smem,
     }
 }
 
