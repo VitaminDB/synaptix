@@ -37,6 +37,14 @@ pub enum KandinskyVsrError {
     Cancelled,
 }
 
+impl KandinskyVsrError {
+    /// Не хватило видеопамяти (её могли занять и другие процессы) — можно повторить.
+    pub fn is_oom(&self) -> bool {
+        let s = self.to_string();
+        ["OUT_OF_MEMORY", "OOM", "out of memory"].iter().any(|p| s.contains(p))
+    }
+}
+
 impl From<synaptix_image_qwen::QwenImageError> for KandinskyVsrError {
     fn from(e: synaptix_image_qwen::QwenImageError) -> Self {
         use synaptix_image_qwen::QwenImageError as E;

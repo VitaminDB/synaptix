@@ -110,7 +110,9 @@ pub fn tile_positions(length: usize, tile: usize, min_overlap: f32, snap: usize)
 
 /// Сторона плитки декодера (в латенте) и перекрытие соседних. Декодер свёрточный,
 /// без глобального внимания и норм по кадру — вдали от края плитки выход тот же.
-const DEC_TILE: (usize, usize) = (40, 36);
+/// Ступени — от быстрой к экономной: видеопамять делят и другие процессы, при
+/// нехватке декодер переходит на следующую (см. [`KandinskyVsr::decode_merged`]).
+const DEC_TILES: [(usize, usize); 4] = [(40, 36), (28, 36), (28, 28), (20, 20)];
 const DEC_OVERLAP: usize = 6;
 
 /// Плитки декодера по оси: (длина плитки, начала) — равные, не длиннее `max`.
@@ -449,6 +451,7 @@ impl KandinskyVsr {
 
     /// Декодировать сведённый латент (`lacc` — взвешенная сумма, `lweight` — веса)
     /// плитками декодера в `acc [3, n, OH, OW]`; `weight` — новые веса пикселей.
+    /// Не хватило видеопамяти — заново плитками следующей ступени `DEC_TILES`.
     fn decode_merged(&self, mut lacc: Vec<f32>, lweight: &[f32], (lh, lw): (usize, usize), n: usize, acc: &mut [f32], weight: &mut [f32]) -> Result<()> {
         let nt = (n - 1) / TEMPORAL + 1;
         let c = lacc.len() / (nt * lh * lw);
@@ -458,10 +461,28 @@ impl KandinskyVsr {
             }
         });
         let z = Tensor::from_vec(lacc, vec![nt, lh, lw, c], Device::Cpu)?.to_device(self.device)?.to_dtype(self.dtype)?;
+        let first = std::env::var("VSR_DEC_STEP").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(DEC_TILES.len() - 1);
+        for (i, &tile) in DEC_TILES.iter().enumerate().skip(first) {
+            match self.decode_tiles(&z, tile, n, acc, weight) {
+                Err(e) if e.is_oom() && i + 1 < DEC_TILES.len() => {
+                    trace(&format!("декодер: плитка {tile:?} не поместилась, меньше"));
+                    memory::release_pools(self.device);
+                }
+                r => return r,
+            }
+        }
+        unreachable!("последняя ступень возвращает результат")
+    }
+
+    /// Декодировать латент `z [T, lh, lw, C]` плитками не больше `max`; `acc` и
+    /// `weight` считаются с нуля.
+    fn decode_tiles(&self, z: &Tensor, max: (usize, usize), n: usize, acc: &mut [f32], weight: &mut [f32]) -> Result<()> {
+        let (lh, lw) = (z.dims()[1], z.dims()[2]);
         let (oh, ow) = (lh * SNAP, lw * SNAP);
-        let (th, ys) = dec_tiles(lh, DEC_TILE.0);
-        let (tw, xs) = dec_tiles(lw, DEC_TILE.1);
+        let (th, ys) = dec_tiles(lh, max.0);
+        let (tw, xs) = dec_tiles(lw, max.1);
         let (ph, pw) = (th * SNAP, tw * SNAP);
+        acc.fill(0.0);
         weight.fill(0.0);
         for (yi, &ty) in ys.iter().enumerate() {
             for (xi, &tx) in xs.iter().enumerate() {
@@ -669,7 +690,8 @@ mod tests {
 
     #[test]
     fn dec_tiles_cover_and_overlap() {
-        for (len, max) in [(16, 40), (40, 40), (41, 40), (68, 40), (90, 36), (135, 40), (240, 36), (300, 36)] {
+        let sides = DEC_TILES.iter().flat_map(|&(a, b)| [a, b]);
+        for (len, max) in sides.flat_map(|m| [16, 40, 41, 68, 90, 135, 240, 300].map(|l| (l, m))) {
             let (t, p) = dec_tiles(len, max);
             assert!(t <= max, "{len}: плитка {t}");
             assert_eq!((p[0], p[p.len() - 1] + t), (0, len));

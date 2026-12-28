@@ -36,6 +36,15 @@ pub struct Kandinsky {
     name: String,
 }
 
+/// Паузы (с) перед повтором окна, которому не хватило видеопамяти.
+const OOM_WAITS: [u64; 5] = [2, 10, 30, 60, 120];
+
+/// Вернуть драйверу свободное во всех пулах устройства.
+fn release(ordinal: usize) {
+    let _ = synaptix_core::device::cuda::synchronize_all(ordinal);
+    let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(ordinal);
+}
+
 fn err(e: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("kandinsky-vsr: {e}"))
 }
@@ -86,7 +95,22 @@ impl Kandinsky {
         }
         let clip = VideoFrames { w: self.w, h: self.h, frames: std::mem::take(&mut self.buf) };
         let m = self.m.as_ref().ok_or_else(|| err("модель закрыта"))?;
-        let (out, _) = m.upscale(&clip, self.scale as f32, self.seed, &mut |_, _| {}).map_err(err)?;
+        let mut waits = OOM_WAITS.iter();
+        let (out, _) = loop {
+            match m.upscale(&clip, self.scale as f32, self.seed, &mut |_, _| {}) {
+                // память занял другой процесс (служба моделей и т. п.): окно — это
+                // минуты счёта, весь поток — часы, поэтому подождать и повторить
+                Err(e) if e.is_oom() => match waits.next() {
+                    Some(&s) => {
+                        eprintln!("kandinsky-vsr: не хватает видеопамяти, повтор окна через {s} с ({e})");
+                        release(self.ordinal);
+                        std::thread::sleep(std::time::Duration::from_secs(s));
+                    }
+                    None => return Err(err(e)),
+                },
+                r => break r.map_err(err)?,
+            }
+        };
         self.seed = self.seed.wrapping_add(1);
         self.out_w = out.w as u32;
         self.out_h = out.h as u32;
@@ -174,7 +198,6 @@ impl Drop for Kandinsky {
     /// процесс (служба, редактор) держал бы их до выхода.
     fn drop(&mut self) {
         drop(self.m.take());
-        let _ = synaptix_core::device::cuda::synchronize_all(self.ordinal);
-        let _ = synaptix_core::memory::cuda_pool::hard_trim_all_pools_device(self.ordinal);
+        release(self.ordinal);
     }
 }
